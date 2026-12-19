@@ -417,33 +417,44 @@ def _is_tg_conn_error(exc) -> bool:
 
 async def _reset_tg_client_session(client):
     """
-    Evicts dead Pyrogram media_sessions and rebuilds main session in-place if stopped.
+    Evicts dead Pyrogram media_sessions and rebuilds main session in-place if stopped or wedged.
     Never calls client.disconnect() so in_memory=True MemoryStorage is preserved.
     """
     if client is None:
         return
     lock = _TG_SESSION_RESET_LOCKS.setdefault(id(client), asyncio.Lock())
     async with lock:
-        # 1. Evict all cached DC media_sessions so next upload/download opens a fresh one
+        # 1. Evict all cached DC media_sessions (handles single Session or list/pool values)
         ms = getattr(client, "media_sessions", None)
         cleared = 0
         if isinstance(ms, dict) and ms:
-            for dc_id, sess in list(ms.items()):
+            for dc_id, sess_val in list(ms.items()):
                 ms.pop(dc_id, None)
-                cleared += 1
-                try:
-                    await asyncio.wait_for(sess.stop(), timeout=3)
-                except Exception:
-                    pass
+                items = sess_val if isinstance(sess_val, (list, tuple, set)) else [sess_val]
+                for sess in items:
+                    cleared += 1
+                    try:
+                        await asyncio.wait_for(sess.stop(), timeout=3)
+                    except Exception:
+                        pass
         if cleared:
             logger.info(f"🧹 [SessionGuard] Cleared {cleared} stale media_session(s) on {getattr(client, 'name', 'client')}.")
 
-        # 2. Rebuild main session in-place ONLY if it died (keeps MemoryStorage intact)
+        # 2. Properly check asyncio.Event.is_set() and rebuild main session if dead OR if no media_sessions existed
         main_sess = getattr(client, "session", None)
+        is_started_attr = getattr(main_sess, "is_started", None) if main_sess is not None else None
+        if isinstance(is_started_attr, asyncio.Event):
+            sess_running = is_started_attr.is_set()
+        elif is_started_attr is None:
+            sess_running = False
+        else:
+            sess_running = bool(is_started_attr)
+
         main_dead = (
             main_sess is None
-            or not getattr(main_sess, "is_started", True)
+            or not sess_running
             or not getattr(client, "is_connected", False)
+            or cleared == 0
         )
         if main_dead:
             if main_sess is not None:
