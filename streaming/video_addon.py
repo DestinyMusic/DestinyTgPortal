@@ -2846,7 +2846,7 @@ async def init_video_addon_service():
         VIDEO_SUBTITLES[:] = stored_subs
     if stored or stored_subs:
         VIDEO_INDEX[:] = stored
-        await asyncio.to_thread(_v_sync_memory_structures)
+        _v_sync_memory_structures()
         await _v_consolidate_existing_splits()
         for s in cfg.get("sources", []):
             _v_recalc_source_counts(s)
@@ -3765,24 +3765,10 @@ async def _v_stream_video(item_id: str, request):
                 headers=_v_cors_headers({"Location": worker_url, "Cache-Control": "no-store"}),
             )
 
-    if request.transport is None or request.transport.is_closing():
-        return web.Response(status=499)
-
     await _ensure_pool()
 
-    if request.transport is None or request.transport.is_closing():
-        return web.Response(status=499)
-
     response = web.StreamResponse(status=206 if is_range else 200, headers=resp_headers)
-    try:
-        await response.prepare(request)
-    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, asyncio.CancelledError):
-        return web.Response(status=499)
-    except Exception as prep_err:
-        err_l = str(prep_err).lower()
-        if "closing transport" in err_l or "connection reset" in err_l:
-            return web.Response(status=499)
-        raise
+    await response.prepare(request)
 
     bytes_sent = 0
     if preamble and start < len(preamble):
