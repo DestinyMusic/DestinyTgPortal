@@ -33,6 +33,11 @@ from pyrogram.session import Auth as _TgAuth, Session as _TgSession
 from pyrogram.errors import AuthBytesInvalid as _TgAuthBytesInvalid, FloodWait as _TgFloodWait
 
 _TG_MEDIA_SESSION_LOCKS = {}
+_TG_BOT_INFLIGHT = {}      # id(client) -> active raw GetFile count across ALL apps
+_TG_BOT_COOLDOWN = {}      # id(client) -> monotonic timestamp until healthy
+_TG_BOT_FAILURES = {}      # id(client) -> rolling error count (decays on success)
+_TG_CLIENT_DC_MAP = {}     # id(client) -> home Telegram DC ID for DC affinity
+_TG_BOT_RR = [0]           # global round-robin counter so idle probes spread across all bots
 _TG_FILE_LOC_CACHE = {}
 _TG_FILE_LOC_CACHE_MAX = 4096
 
@@ -54,15 +59,18 @@ def _tg_session_alive(sess) -> bool:
 
 async def _tg_safe_stop_session(sess):
     try:
-        await sess.stop()
+        await asyncio.wait_for(sess.stop(), timeout=3.0)
     except Exception:
         pass
 
 
 async def _tg_get_media_session(client, dc_id: int):
-    """Persistent DC media session cache (matches Telegram-Stremio ByteStreamer)."""
-    if not getattr(client, "is_connected", False):
-        await client.connect()
+    """Persistent DC media session cache with bounded handshakes & clean Session flags."""
+    if not getattr(client, "is_connected", False) or not _tg_session_alive(getattr(client, "session", None)):
+        if "_reset_tg_client_session" in globals():
+            await _reset_tg_client_session(client)
+        else:
+            await asyncio.wait_for(client.connect(), timeout=15.0)
 
     sessions = getattr(client, "media_sessions", None)
     if sessions is None:
@@ -78,35 +86,77 @@ async def _tg_get_media_session(client, dc_id: int):
         sess = sessions.get(dc_id)
         if _tg_session_alive(sess):
             return sess
+        if sess is not None:
+            sessions.pop(dc_id, None)
+            asyncio.create_task(_tg_safe_stop_session(sess))
 
         current_dc = await client.storage.dc_id()
+        _TG_CLIENT_DC_MAP[id(client)] = int(current_dc)
         test_mode = await client.storage.test_mode()
 
         if dc_id != current_dc:
-            auth_key = await _TgAuth(client, dc_id, test_mode).create()
+            auth_key = await asyncio.wait_for(_TgAuth(client, dc_id, test_mode).create(), timeout=15.0)
             sess = _TgSession(client, dc_id, auth_key, test_mode, is_media=True)
-            await sess.start()
-            send_fn = getattr(sess, "send", None) or sess.invoke
-            for _ in range(6):
-                exported = await client.invoke(_tg_raw.functions.auth.ExportAuthorization(dc_id=dc_id))
-                try:
-                    await send_fn(
-                        _tg_raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)
-                    )
-                    break
-                except _TgAuthBytesInvalid:
-                    continue
-            else:
+            sess.no_updates = True
+            sess.timeout = 30
+            sess.sleep_threshold = 60
+            try:
+                await asyncio.wait_for(sess.start(), timeout=15.0)
+                send_fn = getattr(sess, "send", None) or sess.invoke
+                imported = False
+                for _ in range(6):
+                    try:
+                        exported = await asyncio.wait_for(
+                            client.invoke(_tg_raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
+                            timeout=12.0,
+                        )
+                        await asyncio.wait_for(
+                            send_fn(
+                                _tg_raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)
+                            ),
+                            timeout=12.0,
+                        )
+                        imported = True
+                        break
+                    except _TgAuthBytesInvalid:
+                        await asyncio.sleep(0.5)
+                    except OSError:
+                        await asyncio.sleep(1.0)
+                if not imported:
+                    raise RuntimeError(f"Failed to import auth for DC {dc_id}")
+            except Exception:
                 await _tg_safe_stop_session(sess)
-                raise RuntimeError(f"Failed to import auth for DC {dc_id}")
+                raise
         else:
             auth_key = await client.storage.auth_key()
             sess = _TgSession(client, dc_id, auth_key, test_mode, is_media=True)
-            await sess.start()
+            sess.no_updates = True
+            sess.timeout = 30
+            sess.sleep_threshold = 60
+            try:
+                await asyncio.wait_for(sess.start(), timeout=15.0)
+            except Exception:
+                await _tg_safe_stop_session(sess)
+                raise
 
         sessions[dc_id] = sess
         return sess
 
+
+async def tg_prewarm_bot_sessions(client):
+    """Pre-warms home DC on <=1.5GB RAM VPS and common DCs [1,2,4,5] on larger servers."""
+    try:
+        current_dc = int(await client.storage.dc_id())
+        _TG_CLIENT_DC_MAP[id(client)] = current_dc
+        ram_gb = float(globals().get("_total_ram_gb", 2.0) or 2.0)
+        target_dcs = [current_dc] if ram_gb <= 1.5 else [current_dc] + [d for d in (1, 2, 4, 5) if d != current_dc]
+        for dc in target_dcs:
+            try:
+                await _tg_get_media_session(client, dc)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 async def _tg_get_file_location(client, chat_id, msg_id, force_refresh: bool = False):
     """Cached (dc_id, InputFileLocation) per (client, chat_id, msg_id)."""
@@ -160,10 +210,24 @@ async def _tg_get_file_location(client, chat_id, msg_id, force_refresh: bool = F
     return res
 
 
-async def _tg_raw_get_file(client, chat_id, msg_id, aligned_offset: int, chunk_limit: int, timeout_sec: float = 12.0) -> bytes:
+async def _tg_raw_get_file(
+    client,
+    chat_id,
+    msg_id,
+    aligned_offset: int,
+    chunk_limit: int,
+    timeout_sec: float = 12.0,
+    retry_on_timeout: bool = False,
+) -> bytes:
     """Direct raw upload.GetFile RPC over a persistent DC media session."""
     refreshed = False
     override_dc = None
+
+    def _evict_dc_session(target_dc, target_sess):
+        sessions = getattr(client, "media_sessions", None)
+        if isinstance(sessions, dict) and sessions.get(target_dc) is target_sess:
+            sessions.pop(target_dc, None)
+        asyncio.create_task(_tg_safe_stop_session(target_sess))
 
     for attempt in range(2):
         dc_id, loc = await _tg_get_file_location(client, chat_id, msg_id, force_refresh=refreshed)
@@ -188,6 +252,11 @@ async def _tg_raw_get_file(client, chat_id, msg_id, aligned_offset: int, chunk_l
                 await asyncio.sleep(e.value + 0.5)
                 continue
             raise
+        except (asyncio.TimeoutError, TimeoutError):
+            _evict_dc_session(dc_id, sess)
+            if retry_on_timeout and attempt == 0:
+                continue
+            raise
         except Exception as e:
             err_u = str(e).upper()
             if "FILE_REFERENCE" in err_u and not refreshed:
@@ -201,11 +270,14 @@ async def _tg_raw_get_file(client, chat_id, msg_id, aligned_offset: int, chunk_l
                 if new_dc and attempt == 0:
                     override_dc = int(new_dc)
                     continue
-            if any(x in err_u for x in ("AUTH_KEY", "CONNECTION", "BROKEN PIPE", "RESET BY PEER", "CLOSED", "EOF")):
-                sessions = getattr(client, "media_sessions", None)
-                if isinstance(sessions, dict) and sessions.get(dc_id) is sess:
-                    sessions.pop(dc_id, None)
-                asyncio.create_task(_tg_safe_stop_session(sess))
+            is_sock_err = isinstance(e, (ConnectionError, OSError)) or any(
+                x in err_u for x in (
+                    "AUTH_KEY", "CONNECTION", "BROKEN PIPE", "RESET",
+                    "CLOSED", "EOF", "STOPPED", "DESYNCHRON", "TIMED OUT",
+                )
+            )
+            if is_sock_err:
+                _evict_dc_session(dc_id, sess)
                 if attempt == 0:
                     continue
             raise
@@ -230,7 +302,9 @@ async def fetch_single_chunk(client, chat_id, msg_id, offset, limit):
     out = bytearray()
 
     while aligned_off < part_end:
-        raw_bytes = await _tg_raw_get_file(client, chat_id, msg_id, aligned_off, chunk_sz, timeout_sec=15.0)
+        raw_bytes = await _tg_raw_get_file(
+            client, chat_id, msg_id, aligned_off, chunk_sz, timeout_sec=15.0, retry_on_timeout=True
+        )
         if not raw_bytes:
             break
         s_start = max(0, part_start - aligned_off)
@@ -290,12 +364,15 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
     if not working_pool:
         working_pool = [fallback_client] if fallback_client else [app]
 
-    # Match Telegram-Stremio: max 1 concurrent 1MB GetFile per bot (cap 6) to avoid socket stalls & FloodWait
+    # Unlimited bots: use every connected Stream Bot in working_pool (no artificial cap)
     target_conc = max(1, len(working_pool))
     if concurrency is not None:
         target_conc = min(max(1, int(concurrency)), target_conc)
-    max_parallel = min(6, target_conc)
-    logger.info(f"⚡ [TG RAW] chat={chat_id} bots={len(working_pool)} parallel={max_parallel} bytes={total_length}")
+    max_parallel = target_conc
+    if total_length >= 512 * 1024:
+        logger.info(f"⚡ [TG RAW] chat={chat_id} bots={len(working_pool)} parallel={max_parallel} bytes={total_length}")
+    else:
+        logger.debug(f"⚡ [TG RAW] probe chat={chat_id} bots={len(working_pool)} bytes={total_length}")
 
     range_start = int(start_byte)
     range_end = range_start + int(total_length)
@@ -333,17 +410,30 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
         return
 
     n_bots = len(working_pool)
-    bot_inflight = [0] * n_bots
-    bot_cooldown = [0.0] * n_bots
     access_err_tokens = ("CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID", "USER_NOT_PARTICIPANT")
 
-    def _pick_bot(tried_set, tie_break):
+    def _pick_bot(tried_set, tie_break, target_msg_id):
         now = time.monotonic()
+        _TG_BOT_RR[0] = (_TG_BOT_RR[0] + 1) & 0xFFFF
+        rr = _TG_BOT_RR[0] + tie_break
+        target_dc = None
+        for c in working_pool:
+            cached_loc = _TG_FILE_LOC_CACHE.get((id(c), chat_id, int(target_msg_id)))
+            if cached_loc is not None:
+                target_dc = cached_loc[0]
+                break
         candidates = [i for i in range(n_bots) if i not in tried_set] or list(range(n_bots))
-        return min(
-            candidates,
-            key=lambda i: (1 if bot_cooldown[i] > now else 0, bot_inflight[i], (i + tie_break) % n_bots),
-        )
+
+        def _score(i):
+            cid = id(working_pool[i])
+            cooling = 1 if _TG_BOT_COOLDOWN.get(cid, 0.0) > now else 0
+            inflight = _TG_BOT_INFLIGHT.get(cid, 0)
+            fails = min(_TG_BOT_FAILURES.get(cid, 0), 5)
+            bot_dc = _TG_CLIENT_DC_MAP.get(cid)
+            dc_mismatch = 0 if (target_dc is None or bot_dc == target_dc) else 1
+            return (cooling, inflight + fails * 2, dc_mismatch, (i + rr) % n_bots)
+
+        return min(candidates, key=_score)
 
     async def _fetch_unit(unit_idx, unit):
         part, aligned_off, unit_sz, s_start, s_end = unit
@@ -351,40 +441,53 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
         last_exc = None
 
         for attempt in range(max(3, n_bots * 2)):
-            bot_idx = _pick_bot(tried, unit_idx + attempt)
+            bot_idx = _pick_bot(tried, unit_idx + attempt, part["msg_id"])
             tried.add(bot_idx)
             client = working_pool[bot_idx]
-            bot_inflight[bot_idx] += 1
+            cid = id(client)
+            _TG_BOT_INFLIGHT[cid] = _TG_BOT_INFLIGHT.get(cid, 0) + 1
+            req_timeout = 12.0 if (n_bots > 1 and attempt < n_bots) else 20.0
             try:
                 raw_bytes = await _tg_raw_get_file(
-                    client, chat_id, part["msg_id"], aligned_off, unit_sz, timeout_sec=20.0
+                    client, chat_id, part["msg_id"], aligned_off, unit_sz, timeout_sec=req_timeout
                 )
+                prev_f = _TG_BOT_FAILURES.get(cid, 0)
+                if prev_f > 1:
+                    _TG_BOT_FAILURES[cid] = prev_f - 1
+                elif prev_f == 1:
+                    _TG_BOT_FAILURES.pop(cid, None)
                 if not raw_bytes:
                     return unit_idx, b""
                 return unit_idx, raw_bytes[s_start:min(len(raw_bytes), s_end)]
             except _TgFloodWait as fw:
                 last_exc = fw
                 logger.warning(f"⚠️ [TG RAW] FloodWait {fw.value}s on bot#{bot_idx} chat={chat_id}")
-                bot_cooldown[bot_idx] = time.monotonic() + min(fw.value + 1.0, 60.0)
+                _TG_BOT_COOLDOWN[cid] = time.monotonic() + min(fw.value + 1.0, 60.0)
                 if n_bots == 1 or attempt >= n_bots:
                     await asyncio.sleep(min(fw.value + 0.5, 15.0))
             except Exception as exc:
                 last_exc = exc
                 logger.warning(f"⚠️ [TG RAW] Chunk err on bot#{bot_idx} chat={chat_id}: {type(exc).__name__}: {exc}")
                 is_conn_err = _is_tg_conn_error(exc) if "_is_tg_conn_error" in globals() else isinstance(exc, (ConnectionError, TimeoutError, OSError))
-                bot_cooldown[bot_idx] = time.monotonic() + (10.0 if is_conn_err else 3.0)
+                _TG_BOT_COOLDOWN[cid] = time.monotonic() + (8.0 if is_conn_err else 3.0)
+                _TG_BOT_FAILURES[cid] = min(_TG_BOT_FAILURES.get(cid, 0) + 1, 5)
                 if is_conn_err and "_reset_tg_client_session" in globals():
-                    if n_bots > 1:
-                        asyncio.create_task(_reset_tg_client_session(client))
-                    else:
-                        await _reset_tg_client_session(client)
+                    if not getattr(client, "is_connected", False) or not _tg_session_alive(getattr(client, "session", None)):
+                        if n_bots > 1:
+                            asyncio.create_task(_reset_tg_client_session(client))
+                        else:
+                            await _reset_tg_client_session(client)
                 err_u = str(exc).upper()
                 if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
                     await _invalidate_tg_access(user_id, chat_id, part["msg_id"], client)
                 if attempt >= n_bots:
                     await asyncio.sleep(min(0.5 * (attempt - n_bots + 1), 3.0))
             finally:
-                bot_inflight[bot_idx] = max(0, bot_inflight[bot_idx] - 1)
+                rem_inf = _TG_BOT_INFLIGHT.get(cid, 1) - 1
+                if rem_inf <= 0:
+                    _TG_BOT_INFLIGHT.pop(cid, None)
+                else:
+                    _TG_BOT_INFLIGHT[cid] = rem_inf
 
         raise last_exc or RuntimeError("Telegram chunk fetch failed across all bots")
 
@@ -395,10 +498,13 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
             yield data
         return
 
-    # Decoupled FIRST_COMPLETED producer + bounded asyncio.Queue (matches Telegram-Stremio without OOM risk)
+    # Decoupled FIRST_COMPLETED producer + bounded asyncio.Queue (flushes cleanly without capping bots)
+    ram_gb = float(globals().get("_total_ram_gb", 2.0) or 2.0)
+    buf_extra = 2 if ram_gb <= 1.5 else 4
+    q_size = 2 if ram_gb <= 1.5 else 4
     total_units = len(units)
-    max_in_memory = max_parallel + 4
-    q = asyncio.Queue(maxsize=4)
+    max_in_memory = max_parallel + buf_extra
+    q = asyncio.Queue(maxsize=q_size)
     scheduled = {}
     results_buffer = {}
     next_to_schedule = 0
@@ -451,13 +557,21 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
             for t in scheduled.values():
                 if not t.done():
                     t.cancel()
+                else:
+                    try:
+                        t.exception()
+                    except Exception:
+                        pass
             scheduled.clear()
             results_buffer.clear()
 
     producer_task = asyncio.create_task(_producer())
     try:
         while True:
-            chunk_bytes, err = await q.get()
+            try:
+                chunk_bytes, err = await asyncio.wait_for(q.get(), timeout=60.0)
+            except asyncio.TimeoutError:
+                raise TimeoutError(f"Telegram stream producer stalled (60s) on chat={chat_id}")
             if err is not None:
                 raise err
             if chunk_bytes is None:
