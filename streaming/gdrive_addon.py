@@ -846,42 +846,74 @@ async def _gd_sync_single_account(account: dict):
                     seen_sids.add(fid)
                     filtered_subs.append(f)
 
-            # 2. Lazily resolve ONLY the parent folders of videos/subs we actually found
+        # 2. Diff against cached videos & subtitles FIRST so unchanged items trigger zero folder/API/DB work
+        existing_sub_by_id = {
+            s["id"]: s for s in VIDEO_SUBTITLES if s.get("source_key") == source_key
+        }
+        new_items = []
+        seen_ids = set()
+        dirty_videos = []
+        for f in filtered_videos:
+            iid = _gd_make_item_id(acc_id, str(f["id"]))
+            existing = VIDEO_BY_ID.get(iid)
+            fname_clean = str(f.get("name") or f"{f['id']}.mkv").strip()
+            if (
+                existing
+                and existing.get("gdrive_folder_path")
+                and int(existing.get("sizeBytes") or 0) == int(f.get("size") or 0)
+                and str(existing.get("fileName") or "").strip() == fname_clean
+            ):
+                seen_ids.add(existing["id"])
+                new_items.append(existing)
+                GDRIVE_STATE["progress"]["scanned"] += 1
+                GDRIVE_STATE["progress"]["indexed"] += 1
+            else:
+                dirty_videos.append(f)
+
+        new_subs = []
+        seen_sub_ids = set()
+        dirty_subs = []
+        for sf in filtered_subs:
+            sid = f"gdsub_{hashlib.md5(f'{acc_id}:{sf[\"id\"]}'.encode('utf-8')).hexdigest()[:16]}"
+            existing_sub = existing_sub_by_id.get(sid)
+            sf_name = str(sf.get("name") or f"sub_{sf['id']}.srt").strip()
+            if existing_sub and str(existing_sub.get("fileName") or "").strip() == sf_name:
+                seen_sub_ids.add(sid)
+                new_subs.append(existing_sub)
+                GDRIVE_STATE["progress"]["subtitles"] += 1
+            else:
+                dirty_subs.append(sf)
+
+        # Lazily resolve parent folders ONLY for new/changed videos & subtitles
+        if not selected_folders and (dirty_videos or dirty_subs):
             parent_ids = {
                 (f.get("parents") or [None])[0]
-                for f in (filtered_videos + filtered_subs)
+                for f in (dirty_videos + dirty_subs)
                 if f.get("parents")
             }
             parent_ids.discard(None)
             await _gd_resolve_parents_lazy(account, parent_ids, folder_map, drive_names, acc_label, max_depth=4)
 
-        # 3. Enrich & catalog videos concurrently in batches of 10 (live DB + UI updates)
-        new_items = []
-        seen_ids = set()
-        total_v = len(filtered_videos)
-        logger.info(f"☁️ [GDrive] '{acc_label}': discovered {total_v} video(s), {len(filtered_subs)} subtitle(s). Enriching...")
+        # 3. Enrich & catalog ONLY new/changed videos concurrently in batches of 10
+        total_dirty_v = len(dirty_videos)
+        added_v_count = 0
+        if dirty_videos or dirty_subs:
+            logger.info(
+                f"☁️ [GDrive] '{acc_label}': {len(filtered_videos)} video(s) ({total_dirty_v} new/changed), "
+                f"{len(filtered_subs)} subtitle(s) ({len(dirty_subs)} new/changed). Enriching..."
+            )
 
         async def _process_video(f: dict):
-            iid = _gd_make_item_id(acc_id, str(f["id"]))
-            existing = VIDEO_BY_ID.get(iid)
-            if (
-                existing
-                and existing.get("matched")
-                and existing.get("gdrive_folder_path")
-                and int(existing.get("sizeBytes") or 0) == int(f.get("size") or 0)
-            ):
-                return existing, False
             path_parts = _gd_resolve_folder_path(f.get("parents") or [], folder_map, drive_names, f.get("driveId") or "")
-            item = await _gd_build_catalog_item(account, f, path_parts)
-            return item, True
+            return await _gd_build_catalog_item(account, f, path_parts)
 
         batch_upsert = []
-        for start_i in range(0, total_v, 10):
+        for start_i in range(0, total_dirty_v, 10):
             if GDRIVE_STATE["stop_requested"]:
                 break
-            slice_v = filtered_videos[start_i:start_i + 10]
+            slice_v = dirty_videos[start_i:start_i + 10]
             GDRIVE_STATE["current_item"] = (
-                f"[{acc_label}] Cataloging {min(start_i + len(slice_v), total_v)}/{total_v} • "
+                f"[{acc_label}] Cataloging {min(start_i + len(slice_v), total_dirty_v)}/{total_dirty_v} • "
                 f"{str(slice_v[0].get('name') or '')[:44]}"
             )
             results = await asyncio.gather(*(_process_video(f) for f in slice_v), return_exceptions=True)
@@ -889,25 +921,22 @@ async def _gd_sync_single_account(account: dict):
                 GDRIVE_STATE["progress"]["scanned"] += 1
                 if isinstance(res, Exception) or not res:
                     continue
-                item, is_dirty = res
-                seen_ids.add(item["id"])
-                new_items.append(item)
+                seen_ids.add(res["id"])
+                new_items.append(res)
+                added_v_count += 1
                 GDRIVE_STATE["progress"]["indexed"] += 1
-                if is_dirty:
-                    batch_upsert.append(_v_strip_internal(item))
+                batch_upsert.append(_v_strip_internal(res))
 
-            if len(batch_upsert) >= 20:
+            if len(batch_upsert) >= 50:
                 await db.bulk_upsert_video_items(batch_upsert)
-                # Update in-memory index live so dashboard counts climb during sync
-                by_new = {x["id"]: x for x in new_items}
-                VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] not in by_new] + list(by_new.values())
-                _v_sync_memory_structures()
                 batch_upsert.clear()
+                await asyncio.sleep(0)
 
         if batch_upsert:
             await db.bulk_upsert_video_items(batch_upsert)
             batch_upsert.clear()
 
+        stale_ids = []
         if not GDRIVE_STATE["stop_requested"]:
             stale_ids = [
                 v["id"] for v in VIDEO_INDEX
@@ -916,17 +945,15 @@ async def _gd_sync_single_account(account: dict):
             if stale_ids:
                 await db.delete_video_items(stale_ids)
 
-            VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v.get("source_key") != source_key]
-            VIDEO_INDEX.extend(new_items)
-
-        # 4. Subtitles
-        new_subs = []
+        # 4. Enrich ONLY new/changed subtitles & delete ONLY removed ones
         sub_upsert = []
-        for start_i in range(0, len(filtered_subs), 10):
+        for start_i in range(0, len(dirty_subs), 10):
             if GDRIVE_STATE["stop_requested"]:
                 break
-            slice_s = filtered_subs[start_i:start_i + 10]
-            GDRIVE_STATE["current_item"] = f"[{acc_label}] Matching subtitles {min(start_i + len(slice_s), len(filtered_subs))}/{len(filtered_subs)}..."
+            slice_s = dirty_subs[start_i:start_i + 10]
+            GDRIVE_STATE["current_item"] = (
+                f"[{acc_label}] Matching subtitles {min(start_i + len(slice_s), len(dirty_subs))}/{len(dirty_subs)}..."
+            )
             s_results = await asyncio.gather(
                 *(
                     _gd_build_subtitle_item(
@@ -940,23 +967,38 @@ async def _gd_sync_single_account(account: dict):
             )
             for sub_doc in s_results:
                 if isinstance(sub_doc, dict) and sub_doc:
+                    seen_sub_ids.add(sub_doc["id"])
                     new_subs.append(sub_doc)
                     sub_upsert.append(_v_strip_internal(sub_doc))
                     GDRIVE_STATE["progress"]["subtitles"] += 1
 
         if sub_upsert:
-            await db.delete_video_subtitles_by_source(source_key)
             await db.bulk_upsert_video_subtitles(sub_upsert)
+
+        stale_sub_ids = []
+        if not GDRIVE_STATE["stop_requested"]:
+            stale_sub_ids = [sid for sid in existing_sub_by_id if sid not in seen_sub_ids]
+            if stale_sub_ids:
+                await db.db.video_subtitles.delete_many({"id": {"$in": stale_sub_ids}})
+
+        # 5. Rebuild in-memory Stremio/WebDAV structures off-thread ONLY if anything actually changed
+        any_changes = bool(added_v_count or stale_ids or sub_upsert or stale_sub_ids)
+        if any_changes and not GDRIVE_STATE["stop_requested"]:
+            VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v.get("source_key") != source_key]
+            VIDEO_INDEX.extend(new_items)
             VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s.get("source_key") != source_key]
             VIDEO_SUBTITLES.extend(new_subs)
+            await asyncio.to_thread(_v_sync_memory_structures)
 
-        _v_sync_memory_structures()
         await db.update_gdrive_account(acc_id, {
             "item_count": len(new_items),
             "last_sync_at": int(time.time()),
             "last_error": "",
         })
-        logger.info(f"☁️ [GDrive] Synced '{acc_label}': {len(new_items)} video(s), {len(new_subs)} subtitle(s).")
+        logger.info(
+            f"☁️ [GDrive] Synced '{acc_label}': {len(new_items)} video(s) (+{added_v_count}/-{len(stale_ids)}), "
+            f"{len(new_subs)} subtitle(s) (+{len(sub_upsert)}/-{len(stale_sub_ids)})."
+        )
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
         logger.error(f"[GDrive] Sync failed for '{acc_label}': {err_msg}", exc_info=True)
