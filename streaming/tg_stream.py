@@ -371,7 +371,13 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
             except Exception as exc:
                 last_exc = exc
                 logger.warning(f"⚠️ [TG RAW] Chunk err on bot#{bot_idx} chat={chat_id}: {type(exc).__name__}: {exc}")
-                bot_cooldown[bot_idx] = time.monotonic() + 3.0
+                is_conn_err = _is_tg_conn_error(exc) if "_is_tg_conn_error" in globals() else isinstance(exc, (ConnectionError, TimeoutError, OSError))
+                bot_cooldown[bot_idx] = time.monotonic() + (10.0 if is_conn_err else 3.0)
+                if is_conn_err and "_reset_tg_client_session" in globals():
+                    if n_bots > 1:
+                        asyncio.create_task(_reset_tg_client_session(client))
+                    else:
+                        await _reset_tg_client_session(client)
                 err_u = str(exc).upper()
                 if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
                     await _invalidate_tg_access(user_id, chat_id, part["msg_id"], client)
