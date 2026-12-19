@@ -874,9 +874,10 @@ async def _gd_sync_single_account(account: dict):
         seen_sub_ids = set()
         dirty_subs = []
         for sf in filtered_subs:
-            sid = f"gdsub_{hashlib.md5(f'{acc_id}:{sf[\"id\"]}'.encode('utf-8')).hexdigest()[:16]}"
+            sf_id = str(sf["id"])
+            sid = f"gdsub_{hashlib.md5(f'{acc_id}:{sf_id}'.encode('utf-8')).hexdigest()[:16]}"
             existing_sub = existing_sub_by_id.get(sid)
-            sf_name = str(sf.get("name") or f"sub_{sf['id']}.srt").strip()
+            sf_name = str(sf.get("name") or f"sub_{sf_id}.srt").strip()
             if existing_sub and str(existing_sub.get("fileName") or "").strip() == sf_name:
                 seen_sub_ids.add(sid)
                 new_subs.append(existing_sub)
