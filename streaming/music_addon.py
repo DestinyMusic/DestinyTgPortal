@@ -4075,10 +4075,24 @@ async def _music_stream_audio(track_id, request):
         if bg and not bg.done():
             bg.cancel()
 
+    if request.transport is None or request.transport.is_closing():
+        return web.Response(status=499)
+
     await _ensure_pool()
 
+    if request.transport is None or request.transport.is_closing():
+        return web.Response(status=499)
+
     response = web.StreamResponse(status=206 if is_range else 200, headers=resp_headers)
-    await response.prepare(request)
+    try:
+        await response.prepare(request)
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, asyncio.CancelledError):
+        return web.Response(status=499)
+    except Exception as prep_err:
+        err_l = str(prep_err).lower()
+        if "closing transport" in err_l or "connection reset" in err_l:
+            return web.Response(status=499)
+        raise
 
     bytes_sent = 0
     if preamble and start < len(preamble):
