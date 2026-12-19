@@ -2450,7 +2450,7 @@ USER_STREAM_BOTS = defaultdict(list)
 USER_TASK_BOTS = defaultdict(list)
 
 async def init_worker_bots(user_id=None):
-    """Initializes isolated bot clients for streaming vs tasks."""
+    """Initializes isolated bot clients for streaming vs tasks concurrently with DC affinity & prewarm."""
     user_ids_to_init = [user_id] if user_id else []
     if not user_id:
         # 🟢 FIX: Check all 3 arrays so it boots up perfectly on startup
@@ -2461,19 +2461,28 @@ async def init_worker_bots(user_id=None):
         ]})
         async for u in cursor:
             user_ids_to_init.append(u["id"])
-            
+
+    def _forget_bot_state(client_obj):
+        cid = id(client_obj)
+        for gname in ("_TG_CLIENT_DC_MAP", "_TG_BOT_INFLIGHT", "_TG_BOT_COOLDOWN", "_TG_BOT_FAILURES"):
+            gdict = globals().get(gname)
+            if isinstance(gdict, dict):
+                gdict.pop(cid, None)
+
     for uid in user_ids_to_init:
         if not uid or int(uid) <= 0:
             continue
         # Stop existing Stream Bots
         for c in USER_STREAM_BOTS.get(uid, []):
-            try: await c.stop()
+            _forget_bot_state(c)
+            try: await asyncio.wait_for(c.stop(), timeout=3)
             except Exception: pass
         USER_STREAM_BOTS[uid].clear()
         
         # Stop existing Task Bots
         for c in USER_TASK_BOTS.get(uid, []):
-            try: await c.stop()
+            _forget_bot_state(c)
+            try: await asyncio.wait_for(c.stop(), timeout=3)
             except Exception: pass
         USER_TASK_BOTS[uid].clear()
         
@@ -2500,46 +2509,80 @@ async def init_worker_bots(user_id=None):
         if not low_ram and "_total_ram_gb" in globals() and _total_ram_gb < 1.0:
             low_ram = True
 
-        # 1. Initialize Stream Bots
-        s_workers = 6 if low_ram else 16
-        for idx, token in enumerate(stream_tokens, start=1):
-            try:
+        async def _start_one_bot(kind: str, idx: int, token: str, workers_n: int):
+            tok = str(token or "").strip()
+            if not tok:
+                return idx, None
+            extra = get_transmission_kwargs(workers=workers_n, is_bot=True) if kind == "stream" else {}
+            for attempt in range(2):
                 bot_client = Client(
-                    f"stream_bot_{uid}_{idx}",
+                    f"{kind}_bot_{uid}_{idx}",
                     api_id=API_ID,
                     api_hash=API_HASH,
-                    bot_token=token.strip(),
+                    bot_token=tok,
                     in_memory=True,
-                    workers=s_workers,
+                    workers=workers_n,
                     no_updates=True,
+                    sleep_threshold=100,
                     ipv6=False,
-                    **get_transmission_kwargs(workers=s_workers, is_bot=True),
+                    **extra,
                 )
-                await bot_client.start()
-                USER_STREAM_BOTS[uid].append(bot_client)
-                logger.info(f"🚀 Stream Bot {idx} active for user {uid} (workers={s_workers})")
-            except Exception as e:
-                logger.warning(f"Failed to load stream token {idx} for {uid}: {e}")
+                try:
+                    await asyncio.wait_for(bot_client.start(), timeout=30.0)
+                    dc_str = ""
+                    try:
+                        dc_val = int(await bot_client.storage.dc_id())
+                        dc_map = globals().get("_TG_CLIENT_DC_MAP")
+                        if isinstance(dc_map, dict):
+                            dc_map[id(bot_client)] = dc_val
+                        dc_str = f", DC {dc_val}"
+                    except Exception:
+                        pass
+                    label = "Stream Bot" if kind == "stream" else "Task Bot"
+                    logger.info(f"🚀 {label} {idx} active for user {uid} (workers={workers_n}{dc_str})")
+                    return idx, bot_client
+                except FloodWait as fw:
+                    try: await bot_client.stop()
+                    except Exception: pass
+                    wait_s = int(getattr(fw, "value", 0) or 0)
+                    if attempt == 0 and wait_s <= 60:
+                        logger.warning(f"⏳ {kind}_bot_{idx} FloodWait {wait_s}s on startup — retrying...")
+                        await asyncio.sleep(wait_s + 1)
+                        continue
+                    logger.warning(f"Failed to load {kind} token {idx} for {uid}: {fw}")
+                    return idx, None
+                except Exception as e:
+                    try: await bot_client.stop()
+                    except Exception: pass
+                    if attempt == 0 and isinstance(e, (OSError, TimeoutError, asyncio.TimeoutError)):
+                        logger.warning(f"⚠️ {kind}_bot_{idx} transient startup error ({e}) — retrying in 3s...")
+                        await asyncio.sleep(3.0)
+                        continue
+                    logger.warning(f"Failed to load {kind} token {idx} for {uid}: {e}")
+                    return idx, None
+            return idx, None
 
-        # 2. Initialize Task Bots
+        # 1. Initialize Stream Bots concurrently (scales cleanly to unlimited bots)
+        s_workers = 6 if low_ram else 16
+        if stream_tokens:
+            s_results = await asyncio.gather(
+                *(_start_one_bot("stream", idx, tok, s_workers) for idx, tok in enumerate(stream_tokens, start=1))
+            )
+            for _, bc in sorted(s_results, key=lambda x: x[0]):
+                if bc is not None:
+                    USER_STREAM_BOTS[uid].append(bc)
+                    if "tg_prewarm_bot_sessions" in globals():
+                        asyncio.create_task(tg_prewarm_bot_sessions(bc))
+
+        # 2. Initialize Task Bots concurrently
         t_workers = 4 if low_ram else 16
-        for idx, token in enumerate(task_tokens, start=1):
-            try:
-                bot_client = Client(
-                    f"task_bot_{uid}_{idx}",
-                    api_id=API_ID,
-                    api_hash=API_HASH,
-                    bot_token=token.strip(),
-                    in_memory=True,
-                    workers=t_workers,
-                    no_updates=True,
-                    ipv6=False,
-                )
-                await bot_client.start()
-                USER_TASK_BOTS[uid].append(bot_client)
-                logger.info(f"🚀 Task Bot {idx} active for user {uid} (workers={t_workers})")
-            except Exception as e:
-                logger.warning(f"Failed to load task token {idx} for {uid}: {e}")
+        if task_tokens:
+            t_results = await asyncio.gather(
+                *(_start_one_bot("task", idx, tok, t_workers) for idx, tok in enumerate(task_tokens, start=1))
+            )
+            for _, bc in sorted(t_results, key=lambda x: x[0]):
+                if bc is not None:
+                    USER_TASK_BOTS[uid].append(bc)
 
 async def _api_get_worker_tokens(request):
     uid = request["authenticated_user_id"]
@@ -4835,16 +4878,41 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                 if ak:
                     return base64.b64encode(ak).decode("ascii")
 
+            from pyrogram.errors import AuthBytesInvalid
             test_mode = await client.storage.test_mode()
-            auth_key = await Auth(client, dc_id, test_mode).create()
-            exported = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
+            auth_key = await asyncio.wait_for(Auth(client, dc_id, test_mode).create(), timeout=15.0)
             sess = Session(client, dc_id, auth_key, test_mode, is_media=True)
-            await sess.start()
-            import_call = raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)
-            if hasattr(sess, "invoke"):
-                await sess.invoke(import_call)
-            else:
-                await sess.send(import_call)
+            sess.no_updates = True
+            sess.timeout = 30
+            sess.sleep_threshold = 60
+            try:
+                await asyncio.wait_for(sess.start(), timeout=15.0)
+                send_fn = getattr(sess, "send", None) or sess.invoke
+                imported = False
+                for _ in range(6):
+                    try:
+                        exported = await asyncio.wait_for(
+                            client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
+                            timeout=12.0,
+                        )
+                        await asyncio.wait_for(
+                            send_fn(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)),
+                            timeout=12.0,
+                        )
+                        imported = True
+                        break
+                    except AuthBytesInvalid:
+                        await asyncio.sleep(0.5)
+                    except OSError:
+                        await asyncio.sleep(1.0)
+                if not imported:
+                    raise RuntimeError(f"CF DC {dc_id} auth import failed")
+            except Exception:
+                try:
+                    await asyncio.wait_for(sess.stop(), timeout=3.0)
+                except Exception:
+                    pass
+                raise
             if media_sessions is not None:
                 media_sessions[dc_id] = sess
             return base64.b64encode(auth_key).decode("ascii")
