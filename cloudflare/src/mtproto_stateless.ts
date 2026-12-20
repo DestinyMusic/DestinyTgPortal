@@ -45,8 +45,12 @@ const CID_BAD_MSG_NOTIF = 0xa7eff811;
 const CID_NEW_SESSION = 0x9ec20908;
 
 // Isolate-level caches (zero DO cost, survives across requests in warm isolate)
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 const _saltCache = new Map<string, bigint>();
 const _authKeyIdCache = new Map<string, Uint8Array<ArrayBuffer>>();
+const _decodedKeyCache = new Map<string, Uint8Array<ArrayBuffer>>();
+const _decodedRefCache = new Map<string, Uint8Array<ArrayBuffer>>();
 let _clockOffsetSec = 0;
 
 export class MtprotoRpcError extends Error {
@@ -142,7 +146,35 @@ function encodeTlBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
 }
 
 function encodeTlString(s: string): Uint8Array<ArrayBuffer> {
-  return encodeTlBytes(new TextEncoder().encode(s));
+  return encodeTlBytes(TEXT_ENCODER.encode(s));
+}
+
+const TL_EMPTY_STR = encodeTlString("");
+const TL_INIT_CONN_META = concatBytes(
+  encodeTlString("DestinyEdge"),
+  encodeTlString("Cloudflare"),
+  encodeTlString("5.0"),
+  encodeTlString("en"),
+  TL_EMPTY_STR,
+  encodeTlString("en")
+);
+
+function getDecodedKey(b64: string): Uint8Array<ArrayBuffer> {
+  let hit = _decodedKeyCache.get(b64);
+  if (hit) return hit;
+  hit = b64ToBytes(b64);
+  if (_decodedKeyCache.size >= 64) _decodedKeyCache.clear();
+  _decodedKeyCache.set(b64, hit);
+  return hit;
+}
+
+function getDecodedRef(b64: string): Uint8Array<ArrayBuffer> {
+  let hit = _decodedRefCache.get(b64);
+  if (hit) return hit;
+  hit = b64ToBytes(b64);
+  if (_decodedRefCache.size >= 256) _decodedRefCache.clear();
+  _decodedRefCache.set(b64, hit);
+  return hit;
 }
 
 function decodeTlBytes(buf: Uint8Array, offset: number): { bytes: Uint8Array; next: number } {
@@ -176,7 +208,7 @@ function i64le(val: bigint): Uint8Array<ArrayBuffer> {
 }
 
 function buildUploadGetFileTl(part: ResolvedPart, offset: number, limit: number): Uint8Array<ArrayBuffer> {
-  const fileRef = b64ToBytes(part.ref);
+  const fileRef = getDecodedRef(part.ref);
   return concatBytes(
     u32le(CID_UPLOAD_GET_FILE),
     u32le(1), // flags: bit 0 = precise
@@ -184,7 +216,7 @@ function buildUploadGetFileTl(part: ResolvedPart, offset: number, limit: number)
     i64le(BigInt(part.id)),
     i64le(BigInt(part.ah)),
     encodeTlBytes(fileRef),
-    encodeTlString(""), // thumb_size
+    TL_EMPTY_STR, // thumb_size
     i64le(BigInt(offset)),
     u32le(limit)
   );
@@ -197,12 +229,7 @@ function wrapInitConnection(apiId: number, query: Uint8Array): Uint8Array<ArrayB
     u32le(CID_INIT_CONNECTION),
     u32le(0), // flags
     u32le(apiId),
-    encodeTlString("DestinyEdge"),
-    encodeTlString("Cloudflare"),
-    encodeTlString("5.0"),
-    encodeTlString("en"),
-    encodeTlString(""),
-    encodeTlString("en"),
+    TL_INIT_CONN_META,
     query
   );
 }
@@ -219,6 +246,7 @@ async function gunzip(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
 class FramedTcpReader {
   private reader: ReadableStreamDefaultReader<Uint8Array>;
   private chunks: Uint8Array[] = [];
+  private headIdx = 0;
   private headOff = 0;
   private buffered = 0;
 
@@ -239,7 +267,7 @@ class FramedTcpReader {
     const out = new Uint8Array(n);
     let written = 0;
     while (written < n) {
-      const head = this.chunks[0];
+      const head = this.chunks[this.headIdx];
       const avail = head.byteLength - this.headOff;
       const take = Math.min(avail, n - written);
       out.set(head.subarray(this.headOff, this.headOff + take), written);
@@ -247,9 +275,16 @@ class FramedTcpReader {
       this.buffered -= take;
       this.headOff += take;
       if (this.headOff >= head.byteLength) {
-        this.chunks.shift();
+        this.headIdx += 1;
         this.headOff = 0;
       }
+    }
+    if (this.headIdx >= this.chunks.length) {
+      this.chunks.length = 0;
+      this.headIdx = 0;
+    } else if (this.headIdx >= 32 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
     }
     return out;
   }
@@ -266,6 +301,7 @@ class FramedTcpReader {
 
   close() {
     this.chunks.length = 0;
+    this.headIdx = 0;
     this.buffered = 0;
     this.headOff = 0;
     this.reader.cancel().catch(() => {});
@@ -449,7 +485,7 @@ class EphemeralDcSession {
         const errDv = new DataView(resBody.buffer, resBody.byteOffset, resBody.byteLength);
         const code = errDv.getInt32(4, true);
         const { bytes: msgBytes } = decodeTlBytes(resBody, 8);
-        const msg = new TextDecoder().decode(msgBytes);
+        const msg = TEXT_DECODER.decode(msgBytes);
         this.pendingResults.set(reqMsgId, new MtprotoRpcError(code, msg));
       } else {
         this.pendingResults.set(reqMsgId, resBody);
@@ -561,7 +597,7 @@ export async function* streamTelegramStateless(
     if (sess) return sess;
     const keyB64 = bundle.dcKeys[String(dc)];
     if (!keyB64) throw new Error(`Missing MTProto auth_key for DC ${dc}`);
-    sess = new EphemeralDcSession(dc, bundle.botId, bundle.apiId, b64ToBytes(keyB64));
+    sess = new EphemeralDcSession(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
     await sess.open();
     openSessions.set(dc, sess);
     return sess;
@@ -580,17 +616,28 @@ export async function* streamTelegramStateless(
       let remaining = partEndExcl - partStart;
       if (remaining <= 0) continue;
 
-      const alignedStart = Math.floor(partStart / chunkSize) * chunkSize;
+      // Use smaller Telegram blocks for header/tail probes so a 64KB probe never decrypts 1MB
+      let effChunkSize = chunkSize;
+      if (remaining <= 65536 && Math.floor(partStart / 65536) === Math.floor((partEndExcl - 1) / 65536)) {
+        effChunkSize = 65536;
+      } else if (remaining <= 262144 && Math.floor(partStart / 262144) === Math.floor((partEndExcl - 1) / 262144)) {
+        effChunkSize = 262144;
+      } else if (remaining <= 524288 && Math.floor(partStart / 524288) === Math.floor((partEndExcl - 1) / 524288)) {
+        effChunkSize = 524288;
+      }
+
+      const alignedStart = Math.floor(partStart / effChunkSize) * effChunkSize;
       let toSkip = partStart - alignedStart;
       const totalToRead = toSkip + remaining;
-      const numChunks = Math.ceil(totalToRead / chunkSize);
+      const numChunks = Math.ceil(totalToRead / effChunkSize);
 
       const sess = await getSession(part.dc);
 
-      const sendChunk = (idx: number) => sess.sendGetFile(part, alignedStart + idx * chunkSize, chunkSize);
+      const sendChunk = (idx: number) =>
+        sess.sendGetFile(part, alignedStart + idx * effChunkSize, effChunkSize);
       const inflight: Array<{ idx: number; msgId: bigint }> = [];
       let nextToSend = 0;
-      const PIPELINE = 4;
+      const PIPELINE = Math.min(3, numChunks);
 
       const fillPipeline = async (cap = PIPELINE) => {
         while (nextToSend < numChunks && inflight.length < cap && !signal?.aborted) {
