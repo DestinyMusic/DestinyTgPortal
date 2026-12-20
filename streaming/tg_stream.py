@@ -381,8 +381,9 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
     if not working_pool:
         working_pool = [fallback_client] if (fallback_client and hasattr(fallback_client, "get_messages")) else [app]
 
-    # Unlimited bots: use every connected bot in the caller's pool (no artificial cap)
-    target_conc = max(1, len(working_pool))
+    # Full-speed uncapped 2x pipelining per bot (no RAM cap)
+    n_pool = max(1, len(working_pool))
+    target_conc = n_pool * 2
     if concurrency is not None:
         target_conc = min(max(1, int(concurrency)), target_conc)
     max_parallel = target_conc
@@ -502,10 +503,9 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
             yield data
         return
 
-    # Decoupled FIRST_COMPLETED producer + bounded asyncio.Queue
-    ram_gb = float(globals().get("_total_ram_gb", 2.0) or 2.0)
-    buf_extra = 2 if ram_gb <= 1.5 else 4
-    q_size = 2 if ram_gb <= 1.5 else 4
+    # Decoupled FIRST_COMPLETED producer + full-speed asyncio.Queue (no RAM cap)
+    buf_extra = 4
+    q_size = 4
     total_units = len(units)
     max_in_memory = max_parallel + buf_extra
     q = asyncio.Queue(maxsize=q_size)
