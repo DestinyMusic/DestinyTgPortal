@@ -244,7 +244,7 @@ async def _tg_raw_get_file(
         sessions = getattr(client, "media_sessions", None)
         if isinstance(sessions, dict) and sessions.get(target_dc) is target_sess:
             sessions.pop(target_dc, None)
-        asyncio.create_task(_tg_safe_stop_session(target_sess))
+            asyncio.create_task(_tg_safe_stop_session(target_sess))
 
     for attempt in range(2):
         dc_id, loc = await _tg_get_file_location(client, chat_id, msg_id, force_refresh=refreshed)
