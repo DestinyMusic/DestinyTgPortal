@@ -4295,14 +4295,18 @@
 
                     <div class="card">
                         <h3 style="margin: 0 0 6px; font-size: 15.5px; color: var(--text);">🤖 Multi-Bot Worker Pools</h3>
-                        <p style="font-size: 12px; color: var(--subtext); margin: 0 0 14px;">Separate bot tokens for streaming vs. batch forwarding so heavy streams never slow down tasks. Never put the same token in both boxes.</p>
+                        <p style="font-size: 12px; color: var(--subtext); margin: 0 0 14px;">Isolated bot pools for Stremio/Theater, Music Server (constant connection), and Batch Tasks. Never put the same token in more than one box.</p>
                         <div class="srv-form-grid">
                             <div class="input-group" style="margin-bottom: 0;">
-                                <label>1. Streaming & Editor Bots (One per line)</label>
+                                <label>1. Stremio, Theater & Editor Bots (One per line)</label>
                                 <textarea id="stream-tokens-input" rows="3" placeholder="123456:ABC-DEF..." style="font-family: 'JetBrains Mono', monospace; font-size: 12px;"></textarea>
                             </div>
                             <div class="input-group" style="margin-bottom: 0;">
-                                <label>2. Task & Watcher Bots (One per line)</label>
+                                <label>2. Music Server Bots (Dedicated • Constant)</label>
+                                <textarea id="music-tokens-input" rows="3" placeholder="555123:MUS-IC..." style="font-family: 'JetBrains Mono', monospace; font-size: 12px;"></textarea>
+                            </div>
+                            <div class="input-group" style="margin-bottom: 0;">
+                                <label>3. Task & Watcher Bots (One per line)</label>
                                 <textarea id="task-tokens-input" rows="3" placeholder="987654:XYZ-UVW..." style="font-family: 'JetBrains Mono', monospace; font-size: 12px;"></textarea>
                             </div>
                         </div>
@@ -5170,8 +5174,9 @@
             if (bytesEl) bytesEl.innerText = _fmtNetBytes(data.total_bytes_24h || 0);
 
             const sBots = data.stream_bots_count ?? data.worker_bots_count ?? 0;
+            const mBots = data.music_bots_count ?? 0;
             const tBots = data.task_bots_count ?? 0;
-            document.getElementById('net-workers-count').innerText = `${sBots} Stream • ${tBots} Task`;
+            document.getElementById('net-workers-count').innerText = `${sBots} Stream • ${mBots} Music • ${tBots} Task`;
 
             const activeList = document.getElementById('network-active-list');
             if (!active.length) {
@@ -6186,20 +6191,31 @@
                 const data = await res.json();
                 if (data.status === 'success') {
                     const sEl = document.getElementById('stream-tokens-input');
+                    const mEl = document.getElementById('music-tokens-input');
                     const tEl = document.getElementById('task-tokens-input');
-                    // ✅ FIX: Use real newline character '\n'
                     if (sEl) sEl.value = (data.stream_tokens || []).join('\n');
+                    if (mEl) mEl.value = (data.music_tokens || []).join('\n');
                     if (tEl) tEl.value = (data.task_tokens || []).join('\n');
                 }
             } catch (_) {}
         }
 
         async function saveWorkerTokens() {
-            const sRaw = document.getElementById('stream-tokens-input').value;
-            const tRaw = document.getElementById('task-tokens-input').value;
-            // ✅ FIX: Use single \n so it splits on newlines, not the letter 'n'
-            const stream_tokens = sRaw.split(/[\n,]+/).map(t => t.trim()).filter(t => t.includes(':'));
-            const task_tokens = tRaw.split(/[\n,]+/).map(t => t.trim()).filter(t => t.includes(':'));
+            const parseToks = (id) => Array.from(new Set(
+                (document.getElementById(id)?.value || '').split(/[\n,]+/).map(t => t.trim()).filter(t => t.includes(':'))
+            ));
+            const stream_tokens = parseToks('stream-tokens-input');
+            const music_tokens = parseToks('music-tokens-input');
+            const task_tokens = parseToks('task-tokens-input');
+
+            // Prevent duplicate bot tokens across pools (causes Telegram session disconnects)
+            const sSet = new Set(stream_tokens);
+            const mSet = new Set(music_tokens);
+            const dup = music_tokens.find(t => sSet.has(t)) || task_tokens.find(t => sSet.has(t) || mSet.has(t));
+            if (dup) {
+                showToast("Duplicate bot token found across pools! Keep Stream, Music, and Task tokens separate.", "error");
+                return;
+            }
             
             const btn = document.querySelector('button[onclick="saveWorkerTokens()"]');
             const origText = btn.innerText;
@@ -6209,7 +6225,7 @@
                 const res = await fetch('/api/settings/tokens', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({user_id: currentUser, stream_tokens, task_tokens})
+                    body: JSON.stringify({user_id: currentUser, stream_tokens, music_tokens, task_tokens})
                 });
                 const data = await res.json();
                 showToast(data.message || "Tokens updated.", data.status === 'success' ? 'success' : 'error');
@@ -11530,7 +11546,9 @@
                 const errEl = document.getElementById('music-error-summary');
                 errEl.innerText = errCount > 0 ? `❌ ${errCount} Scan Error(s)` : '✅ 0 Scan Errors';
                 errEl.style.color = errCount > 0 ? '#fb7185' : '#10b981';
-                document.getElementById('music-pool-count').innerText = `${d.stream_bots_count || 0} bots • ${d.faststart_cached || 0} cached`;
+                const mBots = d.music_bots_count || 0;
+                const botLbl = mBots > 0 ? `${mBots} music bots` : `${d.stream_bots_count || 0} shared bots`;
+                document.getElementById('music-pool-count').innerText = `${botLbl} • ${d.faststart_cached || 0} cached`;
 
                 const liveItem = document.getElementById('music-live-item');
                 if (d.scanning && d.current_item) {
