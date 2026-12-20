@@ -28,6 +28,7 @@ async def get_client_msg(client, chat_id, msg_id):
                 pass
         return msg
 
+import random as _tg_random
 from collections import deque as _tg_deque
 from pyrogram import raw as _tg_raw
 from pyrogram.file_id import FileId as _TgFileId, FileType as _TgFileType
@@ -35,16 +36,36 @@ from pyrogram.session import Auth as _TgAuth, Session as _TgSession
 from pyrogram.errors import AuthBytesInvalid as _TgAuthBytesInvalid, FloodWait as _TgFloodWait
 
 _TG_MEDIA_SESSION_LOCKS = {}
-_TG_BOT_INFLIGHT = {}      # id(client) -> active GetFile count (naturally isolated per bot pool)
+_TG_BOT_INFLIGHT = {}      # id(client) -> active/queued GetFile count (isolated per bot pool)
 _TG_BOT_COOLDOWN = {}      # id(client) -> monotonic timestamp until healthy
 _TG_CLIENT_DC_MAP = {}     # id(client) -> home Telegram DC ID
 _TG_BOT_RR = [0]
 _TG_FILE_LOC_CACHE = {}
 _TG_FILE_LOC_CACHE_MAX = 4096
+_TG_BOT_BULK_SEMS = {}
+_TG_BOT_PROBE_SEMS = {}
+_TG_BOT_BULK_CAP = 4       # Max 4 concurrent 1MB chunks per bot across ALL streams
+_TG_BOT_PROBE_CAP = 2      # Separate fast lane for <=256KB header/seek probes
+
+
+def _tg_get_bot_sem(client, is_probe: bool) -> asyncio.Semaphore:
+    attr = "_tg_probe_sem" if is_probe else "_tg_bulk_sem"
+    cap = _TG_BOT_PROBE_CAP if is_probe else _TG_BOT_BULK_CAP
+    sem = getattr(client, attr, None)
+    if sem is None:
+        sem = asyncio.Semaphore(cap)
+        try:
+            setattr(client, attr, sem)
+        except Exception:
+            store = _TG_BOT_PROBE_SEMS if is_probe else _TG_BOT_BULK_SEMS
+            sem = store.setdefault(id(client), sem)
+    return sem
 
 
 def _tg_session_alive(sess) -> bool:
-    if sess is None:
+    if sess is None or getattr(sess, "_tg_evicted", False):
+        return False
+    if not getattr(sess, "auth_key", None):
         return False
     started = getattr(sess, "is_started", None)
     if started is not None:
@@ -55,8 +76,9 @@ def _tg_session_alive(sess) -> bool:
             return False
     if getattr(sess, "is_connected", True) is False:
         return False
+    if hasattr(sess, "connection") and sess.connection is None:
+        return False
     return True
-
 
 async def _tg_safe_stop_session(sess):
     try:
@@ -233,73 +255,102 @@ async def _tg_raw_get_file(
     msg_id,
     aligned_offset: int,
     chunk_limit: int,
-    timeout_sec: float = 12.0,
+    timeout_sec: float = 18.0,
     retry_on_timeout: bool = False,
+    retry_on_dead: bool = True,
 ) -> bytes:
-    """Direct raw upload.GetFile RPC over a persistent DC media session."""
+    """Direct raw upload.GetFile RPC over a persistent DC media session with per-bot throttling."""
     refreshed = False
     override_dc = None
+    sem = _tg_get_bot_sem(client, is_probe=(int(chunk_limit) <= 262144))
 
     def _evict_dc_session(target_dc, target_sess):
+        if target_sess is None or getattr(target_sess, "_tg_evicted", False):
+            return
+        try:
+            target_sess._tg_evicted = True
+        except Exception:
+            pass
         sessions = getattr(client, "media_sessions", None)
         if isinstance(sessions, dict) and sessions.get(target_dc) is target_sess:
             sessions.pop(target_dc, None)
-        asyncio.create_task(_tg_safe_stop_session(target_sess))
+        try:
+            asyncio.create_task(_tg_safe_stop_session(target_sess))
+        except RuntimeError:
+            pass
 
     for attempt in range(2):
         dc_id, loc = await _tg_get_file_location(client, chat_id, msg_id, force_refresh=refreshed)
         if override_dc is not None:
             dc_id = override_dc
-        sess = await _tg_get_media_session(client, dc_id)
-        send_fn = getattr(sess, "send", None) or sess.invoke
-        try:
-            r = await asyncio.wait_for(
-                send_fn(
-                    _tg_raw.functions.upload.GetFile(
-                        location=loc,
-                        offset=aligned_offset,
-                        limit=chunk_limit,
-                    )
-                ),
-                timeout=timeout_sec,
-            )
-            return getattr(r, "bytes", b"") or b""
-        except _TgFloodWait as e:
-            if e.value <= 4 and attempt == 0:
-                await asyncio.sleep(e.value + 0.5)
-                continue
-            raise
-        except (asyncio.TimeoutError, TimeoutError):
-            _evict_dc_session(dc_id, sess)
-            if retry_on_timeout and attempt == 0:
-                continue
-            raise
-        except Exception as e:
-            err_u = str(e).upper()
-            if "FILE_REFERENCE" in err_u and not refreshed:
-                refreshed = True
-                continue
-            if "FILE_MIGRATE" in err_u:
-                new_dc = getattr(e, "value", None)
-                if not isinstance(new_dc, int):
-                    m = re.search(r"FILE_MIGRATE_(\d+)", err_u)
-                    new_dc = int(m.group(1)) if m else None
-                if new_dc and attempt == 0:
-                    override_dc = int(new_dc)
-                    continue
-            is_dead_media = isinstance(e, (ConnectionError, OSError)) or any(
-                x in err_u for x in (
-                    "AUTH_KEY", "CONNECTION", "BROKEN PIPE", "RESET",
-                    "CLOSED", "EOF", "STOPPED", "DESYNCHRON", "TIMED OUT",
-                )
-            )
-            if is_dead_media:
-                _evict_dc_session(dc_id, sess)
-                if attempt == 0:
-                    continue
-            raise
-    return b""
+        sleep_before_retry = 0.0
 
+        # Acquire per-bot slot BEFORE starting timeout so queue wait never triggers false TimeoutErrors
+        async with sem:
+            sess = await _tg_get_media_session(client, dc_id)
+            send_fn = getattr(sess, "send", None) or sess.invoke
+            rpc_call = _tg_raw.functions.upload.GetFile(
+                location=loc,
+                offset=aligned_offset,
+                limit=chunk_limit,
+            )
+            try:
+                try:
+                    coro = send_fn(rpc_call, timeout=timeout_sec)
+                except TypeError:
+                    coro = send_fn(rpc_call)
+                r = await asyncio.wait_for(coro, timeout=timeout_sec + 2.0)
+                try:
+                    sess._tg_consec_timeouts = 0
+                except Exception:
+                    pass
+                return getattr(r, "bytes", b"") or b""
+            except _TgFloodWait as e:
+                if e.value <= 4 and attempt == 0:
+                    sleep_before_retry = e.value + 0.5
+                else:
+                    raise
+            except (asyncio.TimeoutError, TimeoutError):
+                consec = getattr(sess, "_tg_consec_timeouts", 0) + 1
+                try:
+                    sess._tg_consec_timeouts = consec
+                except Exception:
+                    pass
+                # Only tear down shared socket after consecutive timeouts (don't kill healthy sibling chunks)
+                if consec >= 2 or not _tg_session_alive(sess):
+                    _evict_dc_session(dc_id, sess)
+                if not (retry_on_timeout and attempt == 0):
+                    raise
+            except Exception as e:
+                err_u = str(e).upper()
+                if "FILE_REFERENCE" in err_u and not refreshed and attempt == 0:
+                    refreshed = True
+                elif "FILE_MIGRATE" in err_u:
+                    new_dc = getattr(e, "value", None)
+                    if not isinstance(new_dc, int):
+                        m = re.search(r"FILE_MIGRATE_(\d+)", err_u)
+                        new_dc = int(m.group(1)) if m else None
+                    if new_dc and attempt == 0:
+                        override_dc = int(new_dc)
+                    else:
+                        raise
+                else:
+                    is_dead_media = isinstance(e, (ConnectionError, OSError)) or any(
+                        x in err_u for x in (
+                            "AUTH_KEY", "CONNECTION", "BROKEN PIPE", "RESET",
+                            "CLOSED", "EOF", "STOPPED", "DESYNCHRON", "TIMED OUT",
+                        )
+                    )
+                    if is_dead_media:
+                        _evict_dc_session(dc_id, sess)
+                        if not (retry_on_dead and attempt == 0):
+                            raise
+                    else:
+                        raise
+
+        if sleep_before_retry > 0:
+            await asyncio.sleep(sleep_before_retry)
+    return b""
 
 async def fetch_single_chunk(client, chat_id, msg_id, offset, limit):
     """Fetches [offset, offset + limit) via aligned raw upload.GetFile calls."""
@@ -463,10 +514,16 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
             client = working_pool[bot_idx]
             cid = id(client)
             _TG_BOT_INFLIGHT[cid] = _TG_BOT_INFLIGHT.get(cid, 0) + 1
-            req_timeout = 15.0 if (n_bots > 1 and attempt < n_bots) else 20.0
+            req_timeout = 18.0 if (n_bots > 1 and attempt < n_bots) else 25.0
             try:
                 raw_bytes = await _tg_raw_get_file(
-                    client, chat_id, part["msg_id"], aligned_off, unit_sz, timeout_sec=req_timeout
+                    client,
+                    chat_id,
+                    part["msg_id"],
+                    aligned_off,
+                    unit_sz,
+                    timeout_sec=req_timeout,
+                    retry_on_dead=(n_bots == 1),
                 )
                 if not raw_bytes:
                     return unit_idx, b""
@@ -481,12 +538,12 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
                 last_exc = exc
                 logger.warning(f"⚠️ [TG RAW] Chunk err on bot#{bot_idx} chat={chat_id}: {type(exc).__name__}: {exc}")
                 is_conn_err = isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError))
-                _TG_BOT_COOLDOWN[cid] = time.monotonic() + (8.0 if is_conn_err else 3.0)
+                _TG_BOT_COOLDOWN[cid] = time.monotonic() + (4.0 if (is_conn_err and n_bots <= 2) else (8.0 if is_conn_err else 3.0))
                 err_u = str(exc).upper()
                 if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
                     await _invalidate_tg_access(user_id, chat_id, part["msg_id"], client)
                 if attempt >= n_bots:
-                    await asyncio.sleep(min(0.5 * (attempt - n_bots + 1), 3.0))
+                    await asyncio.sleep(min(0.4 * (attempt - n_bots + 1), 2.5) + _tg_random.uniform(0.05, 0.25))
             finally:
                 rem_inf = _TG_BOT_INFLIGHT.get(cid, 1) - 1
                 if rem_inf <= 0:
@@ -503,9 +560,10 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
             yield data
         return
 
-    # Decoupled FIRST_COMPLETED producer + full-speed asyncio.Queue (no RAM cap)
-    buf_extra = 4
-    q_size = 4
+    # Decoupled FIRST_COMPLETED producer + memory-aware asyncio.Queue
+    is_bulk_video = total_length >= 100 * 1024 * 1024
+    buf_extra = 4 if is_bulk_video else 2
+    q_size = 4 if is_bulk_video else 2
     total_units = len(units)
     max_in_memory = max_parallel + buf_extra
     q = asyncio.Queue(maxsize=q_size)
