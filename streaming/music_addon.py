@@ -1124,6 +1124,39 @@ async def _music_sniff_once(client, chat_id, msg_id, offset, limit):
     await asyncio.wait_for(_pull(), timeout=45.0)
     return bytes(data[:limit])
 
+_MUSIC_BOT_CHAT_ACCESS = {}  # (id(client), chat_id) -> bool
+
+
+async def _music_get_bot_pool(owner_id, chat_id, msg_id):
+    """Uses dedicated USER_MUSIC_BOTS exclusively (unlimited bots, full speed); falls back only if empty/inaccessible."""
+    music_map = globals().get("USER_MUSIC_BOTS") or {}
+    candidates = [
+        c for c in list(music_map.get(owner_id, []))
+        if hasattr(c, "get_messages") and getattr(c, "is_connected", False)
+    ]
+    if candidates:
+        cid_key = int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
+        unknown = [c for c in candidates if (id(c), cid_key) not in _MUSIC_BOT_CHAT_ACCESS]
+        if unknown:
+            async def _probe_one(c):
+                try:
+                    await asyncio.wait_for(get_client_msg(c, chat_id, msg_id), timeout=10.0)
+                    _MUSIC_BOT_CHAT_ACCESS[(id(c), cid_key)] = True
+                except Exception as exc:
+                    err_u = str(exc).upper()
+                    if any(t in err_u for t in (
+                        "CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID",
+                        "USER_NOT_PARTICIPANT", "CHAT_ADMIN_REQUIRED",
+                    )):
+                        _MUSIC_BOT_CHAT_ACCESS[(id(c), cid_key)] = False
+            await asyncio.gather(*(_probe_one(c) for c in unknown), return_exceptions=True)
+
+        valid = [c for c in candidates if _MUSIC_BOT_CHAT_ACCESS.get((id(c), cid_key), True)]
+        if valid:
+            return valid, False
+    return await _get_working_tg_pool(owner_id, chat_id, msg_id)
+
+
 async def _music_sniff_chunk_with_pool(owner_id, chat_id, msg_id, offset, limit, fallback_client):
     """Bot-first header sniffer with CF-bot isolation, FloodWait rotation & safe pacing."""
     global _MUSIC_SNIFF_RR_IDX
@@ -1131,7 +1164,7 @@ async def _music_sniff_chunk_with_pool(owner_id, chat_id, msg_id, offset, limit,
 
     bots = []
     try:
-        working, _ = await _get_working_tg_pool(owner_id, chat_id, msg_id)
+        working, _ = await _music_get_bot_pool(owner_id, chat_id, msg_id)
         if working:
             bots = [c for c in working if c is not fallback_client]
     except Exception:
@@ -2586,10 +2619,11 @@ async def _music_resolve_source(raw_input: str):
                             pass
                         break
 
-        # 4. Fallback: check Main Bot / Stream Bots in case only a bot is inside
+        # 4. Fallback: check Music Bots / Main Bot / Stream Bots in case only a bot is inside
         if not title:
             owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
-            for bot_c in [app] + list(USER_STREAM_BOTS.get(owner_id, [])):
+            music_bots = list((globals().get("USER_MUSIC_BOTS") or {}).get(owner_id, []))
+            for bot_c in music_bots + [app] + list(USER_STREAM_BOTS.get(owner_id, [])):
                 for cand in candidates:
                     try:
                         cid, title, chat_type = await _try_get_chat(bot_c, cand)
@@ -3438,7 +3472,7 @@ async def _music_prewarm_preamble(track_id):
             total_size = int(track.get("sizeBytes") or 0)
             target_len = min(MUSIC_FAST_START_BYTES, total_size) if total_size > 0 else MUSIC_FAST_START_BYTES
             owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
-            pool, _ = await _get_working_tg_pool(owner_id, chat_id, msg_id)
+            pool, _ = await _music_get_bot_pool(owner_id, chat_id, msg_id)
             primary = pool[0] if pool else (await _music_get_history_client() or app)
             zip_offset = int(track.get("zip_data_offset") or 0)
             zip_method = int(track.get("zip_method") or 0)
@@ -3912,7 +3946,7 @@ async def _music_fetch_artwork_bytes(tid):
         return None
     chat_id, msg_id = int(track["chat_id"]), int(track["msg_id"])
     owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
-    pool, _ = await _get_working_tg_pool(owner_id, chat_id, msg_id)
+    pool, _ = await _music_get_bot_pool(owner_id, chat_id, msg_id)
     client = pool[0] if pool else (await _music_get_history_client() or app)
 
     # 1. If album cover exists inside the STORED or DEFLATE ZIP, stream/inflate those exact bytes
@@ -3981,7 +4015,7 @@ async def _music_stream_audio(track_id, request):
     async def _ensure_pool():
         nonlocal pool, primary
         if primary is None:
-            pool, _ = await _get_working_tg_pool(owner_id, chat_id, msg_id)
+            pool, _ = await _music_get_bot_pool(owner_id, chat_id, msg_id)
             primary = pool[0] if pool else (await _music_get_history_client() or app)
 
     zip_offset = int(track.get("zip_data_offset") or 0)
@@ -4075,10 +4109,24 @@ async def _music_stream_audio(track_id, request):
         if bg and not bg.done():
             bg.cancel()
 
+    if request.transport is None or request.transport.is_closing():
+        return web.Response(status=499)
+
     await _ensure_pool()
 
+    if request.transport is None or request.transport.is_closing():
+        return web.Response(status=499)
+
     response = web.StreamResponse(status=206 if is_range else 200, headers=resp_headers)
-    await response.prepare(request)
+    try:
+        await response.prepare(request)
+    except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, asyncio.CancelledError):
+        return web.Response(status=499)
+    except Exception as prep_err:
+        err_l = str(prep_err).lower()
+        if "closing transport" in err_l or "connection reset" in err_l:
+            return web.Response(status=499)
+        raise
 
     bytes_sent = 0
     if preamble and start < len(preamble):
@@ -4654,6 +4702,7 @@ async def _api_music_get_config(request):
         "recent_errors": MUSIC_STATE.get("recent_errors", [])[:30],
         "mongo_size_bytes": await _music_get_mongo_size_bytes(),
         "faststart_cached": len(MUSIC_FAST_START_CACHE),
+        "music_bots_count": len((globals().get("USER_MUSIC_BOTS") or {}).get(owner_id, [])),
         "stream_bots_count": len(USER_STREAM_BOTS.get(owner_id, [])),
         "manifest_url": f"{base}/manifest.json",
         "webdav_url": f"{root}/dav/" if has_auth else f"{base}/dav/",
