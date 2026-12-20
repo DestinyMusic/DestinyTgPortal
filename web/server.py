@@ -1674,7 +1674,7 @@ async def _api_sos_handler(request):
     bytes_sent_total = net.bytes_sent
     bytes_combined = bytes_recv_total + bytes_sent_total
 
-    worker_bots_count = len(USER_TASK_BOTS.get(uid, [])) + len(USER_STREAM_BOTS.get(uid, []))
+    worker_bots_count = len(USER_TASK_BOTS.get(uid, [])) + len(USER_STREAM_BOTS.get(uid, [])) + len(USER_MUSIC_BOTS.get(uid, []))
 
     return web.json_response({
         "status": "success",
@@ -2447,44 +2447,74 @@ async def _api_spectrogram_web_handler(request):
 from collections import defaultdict
 
 USER_STREAM_BOTS = defaultdict(list)
+USER_MUSIC_BOTS = defaultdict(list)
 USER_TASK_BOTS = defaultdict(list)
+_MUSIC_KEEPALIVE_TASKS = {}
+
+
+async def _music_bot_keepalive_loop(uid: int):
+    """Pings idle Music Bot media sockets every 45s so DC5/NAT never drops them between tracks."""
+    while True:
+        await asyncio.sleep(45.0)
+        bots = list(USER_MUSIC_BOTS.get(uid, []))
+        if not bots:
+            continue
+        for c in bots:
+            try:
+                if not getattr(c, "is_connected", False):
+                    await asyncio.wait_for(c.connect(), timeout=15.0)
+                if "tg_keepalive_client_media" in globals():
+                    await tg_keepalive_client_media(c)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
 
 async def init_worker_bots(user_id=None):
-    """Initializes isolated bot clients for streaming vs tasks."""
+    """Initializes isolated bot pools concurrently: Stream (Stremio/Theater), Music (constant), and Task."""
     user_ids_to_init = [user_id] if user_id else []
     if not user_id:
-        # 🟢 FIX: Check all 3 arrays so it boots up perfectly on startup
         cursor = db.col.find({"$or": [
-            {"stream_tokens": {"$exists": True, "$ne": []}}, 
+            {"stream_tokens": {"$exists": True, "$ne": []}},
+            {"music_tokens": {"$exists": True, "$ne": []}},
             {"task_tokens": {"$exists": True, "$ne": []}},
             {"bot_tokens": {"$exists": True, "$ne": []}}
         ]})
         async for u in cursor:
             user_ids_to_init.append(u["id"])
-            
+
+    def _forget_bot_state(client_obj):
+        cid = id(client_obj)
+        for gname in ("_TG_CLIENT_DC_MAP", "_TG_BOT_INFLIGHT", "_TG_BOT_COOLDOWN"):
+            gdict = globals().get(gname)
+            if isinstance(gdict, dict):
+                gdict.pop(cid, None)
+
     for uid in user_ids_to_init:
         if not uid or int(uid) <= 0:
             continue
-        # Stop existing Stream Bots
-        for c in USER_STREAM_BOTS.get(uid, []):
-            try: await c.stop()
-            except Exception: pass
-        USER_STREAM_BOTS[uid].clear()
-        
-        # Stop existing Task Bots
-        for c in USER_TASK_BOTS.get(uid, []):
-            try: await c.stop()
-            except Exception: pass
-        USER_TASK_BOTS[uid].clear()
+        old_ka = _MUSIC_KEEPALIVE_TASKS.pop(uid, None)
+        if old_ka and not old_ka.done():
+            old_ka.cancel()
+
+        for pool_map in (USER_STREAM_BOTS, USER_MUSIC_BOTS, USER_TASK_BOTS):
+            for c in pool_map.get(uid, []):
+                _forget_bot_state(c)
+                try: await asyncio.wait_for(c.stop(), timeout=3)
+                except Exception: pass
+            pool_map[uid].clear()
+
+        if "_MUSIC_BOT_CHAT_ACCESS" in globals():
+            _MUSIC_BOT_CHAT_ACCESS.clear()
         
         user_doc = await db.col.find_one({"id": uid})
         if not user_doc: continue
         
-        # 🟢 Migrate old tokens to stream array if necessary
         stream_tokens = user_doc.get("stream_tokens", [])
         if not stream_tokens and user_doc.get("bot_tokens"):
             stream_tokens = user_doc.get("bot_tokens")
-            
+        music_tokens = user_doc.get("music_tokens", [])
         task_tokens = user_doc.get("task_tokens", [])
         
         low_ram = os.environ.get("LOW_RAM_MODE", "").lower() in {"1", "true", "yes"}
@@ -2500,59 +2530,111 @@ async def init_worker_bots(user_id=None):
         if not low_ram and "_total_ram_gb" in globals() and _total_ram_gb < 1.0:
             low_ram = True
 
-        # 1. Initialize Stream Bots
-        s_workers = 6 if low_ram else 16
-        for idx, token in enumerate(stream_tokens, start=1):
-            try:
+        async def _start_one_bot(kind: str, idx: int, token: str, workers_n: int):
+            tok = str(token or "").strip()
+            if not tok:
+                return idx, None
+            extra = get_transmission_kwargs(workers=workers_n, is_bot=True) if kind in ("stream", "music") else {}
+            for attempt in range(2):
                 bot_client = Client(
-                    f"stream_bot_{uid}_{idx}",
+                    f"{kind}_bot_{uid}_{idx}",
                     api_id=API_ID,
                     api_hash=API_HASH,
-                    bot_token=token.strip(),
+                    bot_token=tok,
                     in_memory=True,
-                    workers=s_workers,
+                    workers=workers_n,
                     no_updates=True,
+                    sleep_threshold=100,
                     ipv6=False,
-                    **get_transmission_kwargs(workers=s_workers, is_bot=True),
+                    **extra,
                 )
-                await bot_client.start()
-                USER_STREAM_BOTS[uid].append(bot_client)
-                logger.info(f"🚀 Stream Bot {idx} active for user {uid} (workers={s_workers})")
-            except Exception as e:
-                logger.warning(f"Failed to load stream token {idx} for {uid}: {e}")
+                try:
+                    await asyncio.wait_for(bot_client.start(), timeout=30.0)
+                    dc_str = ""
+                    try:
+                        dc_val = int(await bot_client.storage.dc_id())
+                        dc_map = globals().get("_TG_CLIENT_DC_MAP")
+                        if isinstance(dc_map, dict):
+                            dc_map[id(bot_client)] = dc_val
+                        dc_str = f", DC {dc_val}"
+                    except Exception:
+                        pass
+                    if kind == "stream":
+                        logger.info(f"🚀 Stream Bot {idx} active for user {uid} (workers={workers_n}{dc_str})")
+                    elif kind == "music":
+                        logger.info(f"🎵 Music Bot {idx} active for user {uid} (workers={workers_n}{dc_str})")
+                    else:
+                        logger.info(f"🚀 Task Bot {idx} active for user {uid} (workers={workers_n}{dc_str})")
+                    return idx, bot_client
+                except FloodWait as fw:
+                    try: await bot_client.stop()
+                    except Exception: pass
+                    wait_s = int(getattr(fw, "value", 0) or 0)
+                    if attempt == 0 and wait_s <= 60:
+                        logger.warning(f"⏳ {kind}_bot_{idx} FloodWait {wait_s}s on startup — retrying...")
+                        await asyncio.sleep(wait_s + 1)
+                        continue
+                    logger.warning(f"Failed to load {kind} token {idx} for {uid}: {fw}")
+                    return idx, None
+                except Exception as e:
+                    try: await bot_client.stop()
+                    except Exception: pass
+                    if attempt == 0 and isinstance(e, (OSError, TimeoutError, asyncio.TimeoutError)):
+                        logger.warning(f"⚠️ {kind}_bot_{idx} transient startup error ({e}) — retrying in 3s...")
+                        await asyncio.sleep(3.0)
+                        continue
+                    logger.warning(f"Failed to load {kind} token {idx} for {uid}: {e}")
+                    return idx, None
+            return idx, None
 
-        # 2. Initialize Task Bots
+        # 1. Initialize Stream Bots concurrently (Stremio + Media Theater)
+        s_workers = 6 if low_ram else 16
+        if stream_tokens:
+            s_res = await asyncio.gather(
+                *(_start_one_bot("stream", idx, tok, s_workers) for idx, tok in enumerate(stream_tokens, start=1))
+            )
+            for _, bc in sorted(s_res, key=lambda x: x[0]):
+                if bc is not None:
+                    USER_STREAM_BOTS[uid].append(bc)
+                    if "tg_keepalive_client_media" in globals():
+                        asyncio.create_task(tg_keepalive_client_media(bc, warm_home=True))
+
+        # 2. Initialize Dedicated Music Bots concurrently (full workers for 2GB Hi-Res/DSD/Atmos)
+        m_workers = 6 if low_ram else 16
+        if music_tokens:
+            m_res = await asyncio.gather(
+                *(_start_one_bot("music", idx, tok, m_workers) for idx, tok in enumerate(music_tokens, start=1))
+            )
+            for _, bc in sorted(m_res, key=lambda x: x[0]):
+                if bc is not None:
+                    USER_MUSIC_BOTS[uid].append(bc)
+                    if "tg_keepalive_client_media" in globals():
+                        asyncio.create_task(tg_keepalive_client_media(bc, warm_home=True))
+            if USER_MUSIC_BOTS[uid]:
+                _MUSIC_KEEPALIVE_TASKS[uid] = asyncio.create_task(_music_bot_keepalive_loop(uid))
+
+        # 3. Initialize Task Bots concurrently
         t_workers = 4 if low_ram else 16
-        for idx, token in enumerate(task_tokens, start=1):
-            try:
-                bot_client = Client(
-                    f"task_bot_{uid}_{idx}",
-                    api_id=API_ID,
-                    api_hash=API_HASH,
-                    bot_token=token.strip(),
-                    in_memory=True,
-                    workers=t_workers,
-                    no_updates=True,
-                    ipv6=False,
-                )
-                await bot_client.start()
-                USER_TASK_BOTS[uid].append(bot_client)
-                logger.info(f"🚀 Task Bot {idx} active for user {uid} (workers={t_workers})")
-            except Exception as e:
-                logger.warning(f"Failed to load task token {idx} for {uid}: {e}")
+        if task_tokens:
+            t_res = await asyncio.gather(
+                *(_start_one_bot("task", idx, tok, t_workers) for idx, tok in enumerate(task_tokens, start=1))
+            )
+            for _, bc in sorted(t_res, key=lambda x: x[0]):
+                if bc is not None:
+                    USER_TASK_BOTS[uid].append(bc)
 
 async def _api_get_worker_tokens(request):
     uid = request["authenticated_user_id"]
     doc = await db.col.find_one({"id": uid})
         
-    # 🟢 FIX: Auto-load your old "bot_tokens" into the streaming box if you haven't saved new ones yet!
-    stream_tokens = doc.get("stream_tokens", [])
-    if not stream_tokens and doc.get("bot_tokens"):
+    stream_tokens = doc.get("stream_tokens", []) if doc else []
+    if not stream_tokens and doc and doc.get("bot_tokens"):
         stream_tokens = doc.get("bot_tokens")
         
     return web.json_response({
         "status": "success", 
         "stream_tokens": stream_tokens,
+        "music_tokens": doc.get("music_tokens", []) if doc else [],
         "task_tokens": doc.get("task_tokens", []) if doc else []
     })
 
@@ -2562,11 +2644,17 @@ async def _api_save_worker_tokens(request):
     
     stream_tokens = [t.strip() for t in data.get("stream_tokens", []) if ":" in t]
     task_tokens = [t.strip() for t in data.get("task_tokens", []) if ":" in t]
+    update_doc = {"stream_tokens": stream_tokens, "task_tokens": task_tokens}
+    if "music_tokens" in data:
+        music_tokens = [t.strip() for t in data.get("music_tokens", []) if ":" in t]
+        update_doc["music_tokens"] = music_tokens
+    else:
+        existing = await db.col.find_one({"id": uid}) or {}
+        music_tokens = existing.get("music_tokens", [])
     
-    # Save directly to the User's Database Object
     await db.col.update_one(
         {"id": uid}, 
-        {"$set": {"stream_tokens": stream_tokens, "task_tokens": task_tokens}}, 
+        {"$set": update_doc}, 
         upsert=True
     )
     asyncio.create_task(init_worker_bots(uid))
@@ -2574,10 +2662,14 @@ async def _api_save_worker_tokens(request):
     if wp is not None and getattr(wp, "_cfg", {}).get("workers"):
         asyncio.create_task(wp.sync_workers())
     
-    # Clear access cache so the new bots are used immediately
     TG_ACCESS_CACHE.clear()
+    if "_MUSIC_BOT_CHAT_ACCESS" in globals():
+        _MUSIC_BOT_CHAT_ACCESS.clear()
     
-    return web.json_response({"status": "success", "message": f"Saved {len(stream_tokens)} Stream Bots and {len(task_tokens)} Task Bots. Pools reloading."})
+    return web.json_response({
+        "status": "success",
+        "message": f"Saved {len(stream_tokens)} Stream, {len(music_tokens)} Music, and {len(task_tokens)} Task Bots. Pools reloading."
+    })
 
 # ==============================================================================
 # --- LIVE ACTIVITY & STREAM MONITOR (SESSION COALESCING + CLIENT AUDITING) ---
@@ -3024,6 +3116,7 @@ async def _api_network_stats(request):
 
     total_bytes_24h = sum(int(x.get("bytes_sent", 0)) for x in active_list) + sum(int(x.get("bytes_sent", 0)) for x in recent_list)
     stream_bots = len(USER_STREAM_BOTS.get(uid, []))
+    music_bots = len(USER_MUSIC_BOTS.get(uid, []))
     task_bots = len(USER_TASK_BOTS.get(uid, []))
 
     return web.json_response({
@@ -3032,11 +3125,11 @@ async def _api_network_stats(request):
         "recent": recent_list,
         "total_bytes_24h": total_bytes_24h,
         "stream_bots_count": stream_bots,
+        "music_bots_count": music_bots,
         "task_bots_count": task_bots,
-        "worker_bots_count": stream_bots + task_bots,
+        "worker_bots_count": stream_bots + music_bots + task_bots,
         "can_clear": is_admin,
     })
-
 
 async def _api_network_clear(request):
     uid = request["authenticated_user_id"]
@@ -4569,7 +4662,11 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
             clients_to_stop.append(app)
         for c in list(USER_CLIENTS.values()):
             clients_to_stop.append(c)
-        for pool in list(USER_STREAM_BOTS.values()) + list(USER_TASK_BOTS.values()):
+        for ka_task in list(_MUSIC_KEEPALIVE_TASKS.values()):
+            if ka_task and not ka_task.done():
+                ka_task.cancel()
+        _MUSIC_KEEPALIVE_TASKS.clear()
+        for pool in list(USER_STREAM_BOTS.values()) + list(USER_MUSIC_BOTS.values()) + list(USER_TASK_BOTS.values()):
             clients_to_stop.extend(pool)
 
         for c in clients_to_stop:
@@ -4835,16 +4932,41 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                 if ak:
                     return base64.b64encode(ak).decode("ascii")
 
+            from pyrogram.errors import AuthBytesInvalid
             test_mode = await client.storage.test_mode()
-            auth_key = await Auth(client, dc_id, test_mode).create()
-            exported = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
+            auth_key = await asyncio.wait_for(Auth(client, dc_id, test_mode).create(), timeout=15.0)
             sess = Session(client, dc_id, auth_key, test_mode, is_media=True)
-            await sess.start()
-            import_call = raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)
-            if hasattr(sess, "invoke"):
-                await sess.invoke(import_call)
-            else:
-                await sess.send(import_call)
+            sess.no_updates = True
+            sess.timeout = 30
+            sess.sleep_threshold = 60
+            try:
+                await asyncio.wait_for(sess.start(), timeout=15.0)
+                send_fn = getattr(sess, "send", None) or sess.invoke
+                imported = False
+                for _ in range(6):
+                    try:
+                        exported = await asyncio.wait_for(
+                            client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
+                            timeout=12.0,
+                        )
+                        await asyncio.wait_for(
+                            send_fn(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)),
+                            timeout=12.0,
+                        )
+                        imported = True
+                        break
+                    except AuthBytesInvalid:
+                        await asyncio.sleep(0.5)
+                    except OSError:
+                        await asyncio.sleep(1.0)
+                if not imported:
+                    raise RuntimeError(f"CF DC {dc_id} auth import failed")
+            except Exception:
+                try:
+                    await asyncio.wait_for(sess.stop(), timeout=3.0)
+                except Exception:
+                    pass
+                raise
             if media_sessions is not None:
                 media_sessions[dc_id] = sess
             return base64.b64encode(auth_key).decode("ascii")
@@ -4882,7 +5004,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                 seen_c.add(id(c))
                 candidates.append(c)
 
-        for bots in list(USER_STREAM_BOTS.values()):
+        for bots in list(USER_STREAM_BOTS.values()) + list(USER_MUSIC_BOTS.values()):
             for b in (bots or []):
                 _add_client(b)
         _add_client(app)
