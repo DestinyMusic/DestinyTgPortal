@@ -15,11 +15,15 @@ export interface Env {
 type TgPartTuple = [number, number];
 
 const WORKER_VERSION = 5;
-const DEFAULT_WINDOW_MB = 4; // Safe for Free-tier 10ms CPU; tune up to 6-8 MB via wrangler.toml
+const DEFAULT_WINDOW_MB = 3; // Aligned 3x1MB chunks stay safely under Free-tier 10ms CPU
 const EDGE_CACHE_MAX_BYTES = 1024 * 1024;
 const SYNC_MAX_AGE_SEC = 300;
 const RESOLVE_CACHE_TTL_MS = 25 * 60 * 1000;
 const RESOLVE_CACHE_MAX = 200;
+const PROXY_REDIRECT_TTL_MS = 5 * 60 * 1000;
+const PROXY_REDIRECT_MAX = 200;
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 
 let _isolateUtcDay = "";
 let _isolateReqCount = 0;
@@ -29,6 +33,7 @@ let _syncedPortalUrl = "";
 let _syncedBotCount = 0;
 
 const _resolveCache = new Map<string, { bundle: ResolvedMediaBundle; expiresAt: number }>();
+const _proxyRedirectCache = new Map<string, { kind: string; payload: any; expiresAt: number }>();
 const _botFloodUntil = new Map<string, number>();
 
 function utcDayNow(): string {
@@ -90,7 +95,7 @@ async function getHmacKey(secret: string): Promise<CryptoKey> {
   _cachedSecret = secret;
   _cachedHmacKey = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(secret),
+    TEXT_ENCODER.encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["verify", "sign"]
@@ -104,7 +109,7 @@ async function signPortalHeaders(secret: string, method: string, path: string, b
   const sigBuf = await crypto.subtle.sign(
     "HMAC",
     key,
-    new TextEncoder().encode(`${ts}\n${method.toUpperCase()} ${path}\n${bodyStr}`)
+    TEXT_ENCODER.encode(`${ts}\n${method.toUpperCase()} ${path}\n${bodyStr}`)
   );
   return { "X-CF-Time": ts, "X-CF-Sig": bytesToHex(sigBuf) };
 }
@@ -118,10 +123,10 @@ async function verifyToken(token: string, secret: string, expectedKind: string):
   const payloadB64 = token.slice(0, dot);
   const sigBytes = b64urlToBytes(token.slice(dot + 1));
   const key = await getHmacKey(secret);
-  const ok = await crypto.subtle.verify("HMAC", key, sigBytes, new TextEncoder().encode(payloadB64));
+  const ok = await crypto.subtle.verify("HMAC", key, sigBytes, TEXT_ENCODER.encode(payloadB64));
   if (!ok) throw { status: 403, msg: "Invalid signature." };
 
-  const payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(payloadB64)));
+  const payload = JSON.parse(TEXT_DECODER.decode(b64urlToBytes(payloadB64)));
   const nowSec = Math.floor(Date.now() / 1000);
   if (payload.exp && nowSec > Number(payload.exp)) throw { status: 403, msg: "Token expired." };
   if (expectedKind && payload.k !== expectedKind) throw { status: 403, msg: "Route mismatch." };
@@ -177,7 +182,38 @@ function getChunkBytes(env: Env): number {
   return Number(env.TG_CHUNK_KB || 512) === 1024 ? 1024 * 1024 : 512 * 1024;
 }
 
-function parseRange(rangeHeader: string, totalSize: number, windowBytes: number) {
+function alignClampedEnd(
+  start: number,
+  end: number,
+  totalSize: number,
+  windowBytes: number,
+  innerOffset = 0,
+  chunkSize = 0
+): number {
+  let clamped = Math.min(totalSize - 1, end);
+  if (windowBytes <= 0) return clamped;
+
+  if (chunkSize > 0 && clamped - start + 1 > chunkSize) {
+    const physStart = innerOffset + start;
+    const alignedPhysStart = Math.floor(physStart / chunkSize) * chunkSize;
+    const maxChunks = Math.max(1, Math.floor(windowBytes / chunkSize));
+    const maxLogicalEnd = alignedPhysStart + maxChunks * chunkSize - innerOffset - 1;
+    if (clamped > maxLogicalEnd) {
+      clamped = Math.max(start, maxLogicalEnd);
+    }
+  } else if (clamped - start + 1 > windowBytes) {
+    clamped = Math.min(totalSize - 1, start + windowBytes - 1);
+  }
+  return clamped;
+}
+
+function parseRange(
+  rangeHeader: string,
+  totalSize: number,
+  windowBytes: number,
+  innerOffset = 0,
+  chunkSize = 0
+) {
   if (!rangeHeader || !rangeHeader.toLowerCase().startsWith("bytes=")) return null;
   const spec = rangeHeader.slice(6).split(",")[0].trim();
   const dash = spec.indexOf("-");
@@ -203,9 +239,7 @@ function parseRange(rangeHeader: string, totalSize: number, windowBytes: number)
     }
   }
 
-  if (windowBytes > 0 && end - start + 1 > windowBytes) {
-    end = Math.min(totalSize - 1, start + windowBytes - 1);
-  }
+  end = alignClampedEnd(start, end, totalSize, windowBytes, innerOffset, chunkSize);
   return { start, end, length: end - start + 1 };
 }
 
@@ -331,6 +365,7 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
     if (rawPortal) _syncedPortalUrl = rawPortal;
     if (Array.isArray(parsed.bots)) _syncedBotCount = parsed.bots.length;
     _resolveCache.clear();
+    _proxyRedirectCache.clear();
     _botFloodUntil.clear();
     const portal = getPortalOrigin(env);
     return new Response(
@@ -375,11 +410,12 @@ async function handleTgStateless(
   }
 
   const windowBytes = clampWindowBytes(payload.w, env);
+  const chunkSize = getChunkBytes(env);
   const rangeHdr = request.headers.get("Range") || "";
-  const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, windowBytes) : null;
+  const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, windowBytes, innerOffset, chunkSize) : null;
   const cd = contentDispositionHeader(payload.n || "");
 
-  // Non-Range HEAD must report the full file size (200 OK), not the 4 MB window
+  // Non-Range HEAD must report the full file size (200 OK), not the clamped window
   if (request.method === "HEAD" && !parsed) {
     const headHeaders: Record<string, string> = {
       "Content-Type": payload.m || "application/octet-stream",
@@ -392,8 +428,10 @@ async function handleTgStateless(
   }
 
   const start = parsed ? parsed.start : 0;
-  // Clamp even non-Range GET requests to windowBytes so Free CPU never overflows
-  const end = parsed ? parsed.end : Math.min(totalSize - 1, windowBytes - 1);
+  // Clamp even non-Range GET requests to an aligned chunk boundary so Free CPU never overflows
+  const end = parsed
+    ? parsed.end
+    : alignClampedEnd(0, totalSize - 1, totalSize, windowBytes, innerOffset, chunkSize);
   const expectedLen = end - start + 1;
   const status: 200 | 206 = parsed || end < totalSize - 1 ? 206 : 200;
 
@@ -447,7 +485,6 @@ async function handleTgStateless(
     .filter((s) => s.end > physStart && s.start < physEndExcl)
     .map((s) => s.msgId);
 
-  const chunkSize = getChunkBytes(env);
   const excludeBots: string[] = [];
 
   // 3. Prime first chunk before sending HTTP headers so FILE_REFERENCE_EXPIRED / FLOOD_WAIT retry cleanly
@@ -644,6 +681,25 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
     return new Response("PORTAL_URL secret not configured on Worker.", { status: 503, headers: corsHeaders() });
   }
   const inUrl = new URL(request.url);
+  const isRead = request.method === "GET" || request.method === "HEAD";
+  const authSig = request.headers.get("Authorization") || "";
+  const redirectKey = isRead ? `${inUrl.pathname}${inUrl.search}|${authSig}` : "";
+
+  // Fast path: skip VPS completely for windows #2..#N on already-resolved stream URLs
+  if (redirectKey) {
+    const cached = _proxyRedirectCache.get(redirectKey);
+    if (cached) {
+      if (Date.now() < cached.expiresAt) {
+        if (cached.kind === "tg") return await handleTgStateless(request, cached.payload, env, ctx);
+        if (cached.kind === "http") return await handleHttp(request, cached.payload, env);
+        if (cached.kind === "vmap") return await handleVmap(request, cached.payload, env);
+        if (cached.kind === "img") return await handleImg(request, cached.payload);
+      } else {
+        _proxyRedirectCache.delete(redirectKey);
+      }
+    }
+  }
+
   const targetUrl = `${cleanOrigin}${inUrl.pathname}${inUrl.search}`;
   const fwdHeaders = new Headers(request.headers);
   fwdHeaders.set("X-Forwarded-Proto", inUrl.protocol.replace(":", ""));
@@ -651,14 +707,14 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
   fwdHeaders.delete("host");
 
   const init: RequestInit = { method: request.method, headers: fwdHeaders, redirect: "manual" };
-  if (request.method !== "GET" && request.method !== "HEAD") init.body = request.body;
+  if (!isRead) init.body = request.body;
 
   const up = await fetch(targetUrl, init);
 
-  // Zero-hop inline dispatch for /tg, /http, /vmap, /img redirects
+  // Zero-hop inline dispatch for /tg, /http, /vmap, /img redirects + isolate cache
   if (
     (up.status === 301 || up.status === 302 || up.status === 307 || up.status === 308) &&
-    (request.method === "GET" || request.method === "HEAD")
+    isRead
   ) {
     const loc = up.headers.get("Location");
     if (loc) {
@@ -670,6 +726,18 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
         if (locUrl.origin === inUrl.origin && kind) {
           const token = locUrl.searchParams.get("t") || "";
           const payload = await verifyToken(token, String(env.STREAM_SECRET || ""), kind);
+          if (redirectKey) {
+            const nowMs = Date.now();
+            const tokenExpMs = payload.exp ? Number(payload.exp) * 1000 - 5000 : nowMs + PROXY_REDIRECT_TTL_MS;
+            const expiresAt = Math.min(nowMs + PROXY_REDIRECT_TTL_MS, tokenExpMs);
+            if (expiresAt > nowMs) {
+              if (_proxyRedirectCache.size >= PROXY_REDIRECT_MAX) {
+                const oldest = _proxyRedirectCache.keys().next().value;
+                if (oldest) _proxyRedirectCache.delete(oldest);
+              }
+              _proxyRedirectCache.set(redirectKey, { kind, payload, expiresAt });
+            }
+          }
           if (kind === "tg") return await handleTgStateless(request, payload, env, ctx);
           if (kind === "http") return await handleHttp(request, payload, env);
           if (kind === "vmap") return await handleVmap(request, payload, env);
