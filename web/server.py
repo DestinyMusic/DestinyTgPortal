@@ -2471,6 +2471,98 @@ async def _music_bot_keepalive_loop(uid: int):
                 pass
 
 
+_DC_PREWARM_COMMON_DCS = (1, 2, 4, 5)
+
+
+async def prewarm_client_dcs(client, dcs=_DC_PREWARM_COMMON_DCS, per_dc_timeout: float = 15.0):
+    """Prewarms media sessions for common Telegram DCs on a single bot without leaking failed sockets."""
+    if client is None or not getattr(client, "is_connected", False):
+        return
+    media_sessions = getattr(client, "media_sessions", None)
+    if not isinstance(media_sessions, dict):
+        media_sessions = {}
+        try:
+            client.media_sessions = media_sessions
+        except Exception:
+            return
+
+    try:
+        from pyrogram.errors import AuthBytesInvalid
+        from pyrogram.session import Auth, Session
+
+        test_mode = await asyncio.wait_for(client.storage.test_mode(), timeout=10.0)
+        current_dc = int(await asyncio.wait_for(client.storage.dc_id(), timeout=10.0))
+    except Exception as exc:
+        logger.debug(f"[DCPrewarm] Skip {getattr(client, 'name', 'client')}: {exc}")
+        return
+
+    lock_map = getattr(client, "__dict__", None)
+    dc_lock = lock_map.setdefault("_dc_prewarm_lock", asyncio.Lock()) if isinstance(lock_map, dict) else None
+
+    async def _warm_one(dc_id: int):
+        dc_id = int(dc_id)
+        if dc_id in media_sessions:
+            return
+        session = None
+        try:
+            if dc_id == current_dc:
+                auth_key = await asyncio.wait_for(client.storage.auth_key(), timeout=per_dc_timeout)
+            else:
+                auth_key = await asyncio.wait_for(Auth(client, dc_id, test_mode).create(), timeout=per_dc_timeout)
+
+            session = Session(client, dc_id, auth_key, test_mode, is_media=True)
+            session.no_updates = True
+            session.timeout = 30
+            session.sleep_threshold = 0
+            await asyncio.wait_for(session.start(), timeout=per_dc_timeout)
+
+            imported = dc_id == current_dc
+            if not imported:
+                send_fn = getattr(session, "send", None) or session.invoke
+                for _ in range(6):
+                    try:
+                        exported = await asyncio.wait_for(
+                            client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
+                            timeout=12.0,
+                        )
+                        await asyncio.wait_for(
+                            send_fn(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)),
+                            timeout=12.0,
+                        )
+                        imported = True
+                        break
+                    except AuthBytesInvalid:
+                        await asyncio.sleep(0.5)
+                    except OSError:
+                        await asyncio.sleep(1.0)
+                    except Exception:
+                        break
+
+            if imported and dc_id not in media_sessions:
+                media_sessions[dc_id] = session
+            else:
+                await session.stop()
+        except Exception:
+            if session is not None and media_sessions.get(dc_id) is not session:
+                try:
+                    await asyncio.wait_for(session.stop(), timeout=3.0)
+                except Exception:
+                    pass
+
+    async def _run():
+        # Warm home DC first, then remaining DCs sequentially per bot to protect 0.9 GB RAM
+        ordered = [current_dc] + [d for d in dcs if int(d) != current_dc]
+        for dc_id in ordered:
+            await _warm_one(dc_id)
+            await asyncio.sleep(0.15)
+
+    if dc_lock is not None:
+        async with dc_lock:
+            await _run()
+    else:
+        await _run()
+
+
 async def init_worker_bots(user_id=None):
     """Initializes isolated bot pools concurrently: Stream (Stremio/Theater), Music (constant), and Task."""
     user_ids_to_init = [user_id] if user_id else []
@@ -2587,6 +2679,8 @@ async def init_worker_bots(user_id=None):
                     return idx, None
             return idx, None
 
+        warm_tasks = []
+
         # 1. Initialize Stream Bots concurrently (Stremio + Media Theater)
         s_workers = 16
         if stream_tokens:
@@ -2596,8 +2690,7 @@ async def init_worker_bots(user_id=None):
             for _, bc in sorted(s_res, key=lambda x: x[0]):
                 if bc is not None:
                     USER_STREAM_BOTS[uid].append(bc)
-                    if "tg_keepalive_client_media" in globals():
-                        asyncio.create_task(tg_keepalive_client_media(bc, warm_home=True))
+                    warm_tasks.append(prewarm_client_dcs(bc))
 
         # 2. Initialize Dedicated Music Bots concurrently (full workers for 2GB Hi-Res/DSD/Atmos)
         m_workers = 16
@@ -2608,8 +2701,7 @@ async def init_worker_bots(user_id=None):
             for _, bc in sorted(m_res, key=lambda x: x[0]):
                 if bc is not None:
                     USER_MUSIC_BOTS[uid].append(bc)
-                    if "tg_keepalive_client_media" in globals():
-                        asyncio.create_task(tg_keepalive_client_media(bc, warm_home=True))
+                    warm_tasks.append(prewarm_client_dcs(bc))
             if USER_MUSIC_BOTS[uid]:
                 _MUSIC_KEEPALIVE_TASKS[uid] = asyncio.create_task(_music_bot_keepalive_loop(uid))
 
@@ -2622,6 +2714,10 @@ async def init_worker_bots(user_id=None):
             for _, bc in sorted(t_res, key=lambda x: x[0]):
                 if bc is not None:
                     USER_TASK_BOTS[uid].append(bc)
+                    warm_tasks.append(prewarm_client_dcs(bc))
+
+        if warm_tasks:
+            asyncio.create_task(asyncio.gather(*warm_tasks, return_exceptions=True))
 
 async def _api_get_worker_tokens(request):
     uid = request["authenticated_user_id"]
