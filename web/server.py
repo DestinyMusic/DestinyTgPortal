@@ -2455,6 +2455,21 @@ _DC_HEAL_LAST_TRY = {}
 _WORKER_INIT_LOCK = asyncio.Lock()
 _DC_PREWARM_COMMON_DCS = (1, 2, 3, 4, 5)
 _DC_HEAL_COOLDOWN_SEC = 180.0
+_DC_KEEPALIVE_INTERVAL_SEC = 90.0
+_HOT_DC_TTL_SEC = 3600.0  # Keep ad-hoc Media Theater DCs live for 60 min after last play
+
+# Per-pool auto-detected DCs:
+#   _DC_CATALOG_CACHE[pool] = {"count": int, "dcs": set[int]}
+#   _HOT_DCS[pool]          = {dc_id: last_used_monotonic}
+_DC_CATALOG_CACHE = {
+    "stream": {"count": -1, "dcs": set()},
+    "music": {"count": -1, "dcs": set()},
+}
+_HOT_DCS = {
+    "stream": {},
+    "music": {},
+}
+_THEATER_PROBE_CACHE = {}  # (chat_id, msg_id) -> (dc_id, monotonic_ts)
 
 
 def _is_media_session_alive(sess) -> bool:
@@ -2472,6 +2487,7 @@ def _is_media_session_alive(sess) -> bool:
         return False
     return True
 
+
 async def _safe_stop_session(sess):
     if sess is None:
         return
@@ -2481,45 +2497,357 @@ async def _safe_stop_session(sess):
         pass
 
 
+def mark_hot_dc(pool: str, dc_id: int, uid: int = 0):
+    """Marks a DC as actively used (e.g. Media Theater / CF resolve) and warms it on that pool if cold."""
+    try:
+        dc = int(dc_id)
+    except (TypeError, ValueError):
+        return
+    if dc < 1 or dc > 5:
+        return
+    pool = "music" if pool == "music" else "stream"
+    bucket = _HOT_DCS[pool]
+    now_m = time.monotonic()
+    was_hot = (now_m - bucket.get(dc, 0.0)) < _HOT_DC_TTL_SEC
+    bucket[dc] = now_m
+    if not was_hot:
+        logger.info(f"[DCAuto] Hot DC {dc} registered for '{pool}' pool (TTL={int(_HOT_DC_TTL_SEC // 60)}m)")
+
+    # Background-warm this DC across the pool if any bot doesn't have it live yet
+    pool_map = USER_MUSIC_BOTS if pool == "music" else USER_STREAM_BOTS
+    targets = list(pool_map.get(uid, [])) if uid else [b for bots in pool_map.values() for b in bots]
+    cold_bots = [
+        b for b in targets
+        if getattr(b, "is_connected", False)
+        and not _is_media_session_alive((getattr(b, "media_sessions", None) or {}).get(dc))
+    ]
+    if cold_bots:
+        async def _warm_hot():
+            sem = asyncio.Semaphore(2)
+            async def _one(bot):
+                async with sem:
+                    await prewarm_client_dcs(bot, dcs=(dc,), per_dc_timeout=15.0, max_dc_attempts=2, quiet=True)
+            await asyncio.gather(*(_one(b) for b in cold_bots), return_exceptions=True)
+        try:
+            asyncio.create_task(_warm_hot())
+        except RuntimeError:
+            pass
+
+
+builtins.mark_hot_dc = mark_hot_dc
+
+
+async def _touch_theater_dc(uid: int, request):
+    """Non-blocking helper for Media Theater: detects the Telegram DC of a played link and marks it hot."""
+    try:
+        chat_id = None
+        msg_id = None
+        link = (request.query.get("link") or "").strip()
+        if link and "_is_tg_link" in globals() and _is_tg_link(link):
+            parsed = _parse_source_link(link)
+            chat_id = parsed.get("chat_id")
+            msg_id = parsed.get("msg_id")
+        else:
+            raw_cid = (request.query.get("chat_id") or "").strip()
+            raw_mid = (request.query.get("msg_id") or "").strip()
+            if raw_cid and raw_mid.isdigit():
+                chat_id = int(raw_cid) if raw_cid.lstrip("-").isdigit() else raw_cid
+                msg_id = int(raw_mid)
+        if not chat_id or not msg_id:
+            return
+
+        cache_key = (str(chat_id), int(msg_id))
+        now_m = time.monotonic()
+        cached = _THEATER_PROBE_CACHE.get(cache_key)
+        if cached and (now_m - cached[1]) < 300.0:
+            if cached[0]:
+                mark_hot_dc("stream", cached[0], uid=uid)
+            return
+
+        # Mark in-progress so parallel byte-range requests don't stampede Telegram
+        _THEATER_PROBE_CACHE[cache_key] = (0, now_m)
+        if len(_THEATER_PROBE_CACHE) > 200:
+            _THEATER_PROBE_CACHE.pop(next(iter(_THEATER_PROBE_CACHE)), None)
+
+        from pyrogram.file_id import FileId
+
+        candidates = list(USER_STREAM_BOTS.get(uid, []))
+        if "app" in globals() and app is not None:
+            candidates.append(app)
+        uclient = USER_CLIENTS.get(uid)
+        if uclient is not None:
+            candidates.append(uclient)
+
+        for c in candidates:
+            if not getattr(c, "is_connected", False):
+                continue
+            try:
+                if "get_client_msg" in globals():
+                    msg = await asyncio.wait_for(get_client_msg(c, chat_id, int(msg_id)), timeout=8.0)
+                else:
+                    msg = await asyncio.wait_for(c.get_messages(chat_id, int(msg_id)), timeout=8.0)
+                media = getattr(msg, "document", None) or getattr(msg, "video", None) or getattr(msg, "audio", None)
+                fid = getattr(media, "file_id", None) if media else None
+                if fid:
+                    dc = int(FileId.decode(fid).dc_id)
+                    _THEATER_PROBE_CACHE[cache_key] = (dc, time.monotonic())
+                    mark_hot_dc("stream", dc, uid=uid)
+                    return
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
+def _extract_item_dc(item, decode_fn):
+    """Returns int dc_id (1..5) directly from a catalog item if stored, else None."""
+    if not isinstance(item, dict):
+        return None
+    for key in ("dc_id", "dc"):
+        val = item.get(key)
+        if isinstance(val, int) and 1 <= val <= 5:
+            return val
+    fid = item.get("file_id") or item.get("fileId")
+    if isinstance(fid, str) and fid:
+        try:
+            dc = int(decode_fn(fid).dc_id)
+            if 1 <= dc <= 5:
+                return dc
+        except Exception:
+            pass
+    parts = item.get("parts")
+    if isinstance(parts, list):
+        for p in parts:
+            if isinstance(p, dict):
+                dc = _extract_item_dc(p, decode_fn)
+                if dc:
+                    return dc
+    return None
+
+
+def _extract_item_ref(item):
+    """Returns (chat_id, msg_id) from a catalog item if present, else (None, None)."""
+    if not isinstance(item, dict):
+        return None, None
+    cid = item.get("chat_id") or item.get("chatId") or item.get("source_chat_id") or item.get("channel_id")
+    mid = item.get("msg_id") or item.get("msgId") or item.get("message_id") or item.get("messageId")
+    if not mid and isinstance(item.get("parts"), list) and item["parts"]:
+        p0 = item["parts"][0]
+        if isinstance(p0, dict):
+            mid = p0.get("msg_id") or p0.get("message_id")
+            cid = cid or p0.get("chat_id")
+    try:
+        if cid is not None and mid is not None:
+            return int(cid), int(mid)
+    except (TypeError, ValueError):
+        pass
+    return None, None
+
+
+async def _refresh_catalog_dcs(pool: str, clients: list, uid: int) -> bool:
+    """Auto-detects which Telegram DCs a library (VideoAddon / MusicAddon) actually uses. Returns True if updated."""
+    catalog_name = "VIDEO_BY_ID" if pool == "stream" else "MUSIC_TRACK_BY_ID"
+    catalog = globals().get(catalog_name)
+    if not isinstance(catalog, dict) or not catalog:
+        return False
+
+    cur_len = len(catalog)
+    cache = _DC_CATALOG_CACHE[pool]
+    if cache["count"] == cur_len and cache["dcs"]:
+        return False
+
+    from pyrogram.file_id import FileId
+
+    found_dcs = set()
+    chat_mids = defaultdict(list)
+
+    for idx, item in enumerate(list(catalog.values())):
+        if idx and idx % 10000 == 0:
+            await asyncio.sleep(0)
+        dc = _extract_item_dc(item, FileId.decode)
+        if dc:
+            found_dcs.add(dc)
+        else:
+            cid, mid = _extract_item_ref(item)
+            if cid and mid:
+                chat_mids[cid].append(mid)
+
+    # If catalog only stores chat_id + msg_id (no dc_id/file_id), sample up to 5 evenly-spaced items per chat
+    if chat_mids:
+        probe_clients = [c for c in clients if getattr(c, "is_connected", False)]
+        if "app" in globals() and getattr(app, "is_connected", False):
+            probe_clients.append(app)
+        uc = USER_CLIENTS.get(uid)
+        if uc is not None and getattr(uc, "is_connected", False):
+            probe_clients.append(uc)
+
+        samples = []
+        for cid, mids in list(chat_mids.items())[:8]:
+            mids.sort()
+            n = len(mids)
+            if n <= 5:
+                picked = mids
+            else:
+                picked = [mids[0], mids[n // 4], mids[n // 2], mids[(3 * n) // 4], mids[-1]]
+            for m in dict.fromkeys(picked):
+                samples.append((cid, m))
+                if len(samples) >= 20:
+                    break
+
+        for cid, mid in samples:
+            for c in probe_clients:
+                try:
+                    if "get_client_msg" in globals():
+                        msg = await asyncio.wait_for(get_client_msg(c, cid, mid), timeout=8.0)
+                    else:
+                        msg = await asyncio.wait_for(c.get_messages(cid, mid), timeout=8.0)
+                    media = getattr(msg, "document", None) or getattr(msg, "video", None) or getattr(msg, "audio", None)
+                    fid = getattr(media, "file_id", None) if media else None
+                    if fid:
+                        dc = int(FileId.decode(fid).dc_id)
+                        if 1 <= dc <= 5:
+                            found_dcs.add(dc)
+                        break
+                except Exception:
+                    continue
+
+    changed = found_dcs != cache["dcs"]
+    cache["count"] = cur_len
+    if found_dcs:
+        cache["dcs"] = found_dcs
+        if changed:
+            logger.info(f"[DCAuto] {pool} pool detected active DCs={sorted(found_dcs)} (from {cur_len} catalog items)")
+    return changed
+
+
+def _get_active_dcs_for_bot(pool: str, home_dc: int, now_m: float) -> tuple:
+    """Returns sorted active DCs for a bot: home DC + catalog DCs + unexpired hot DCs."""
+    dcs = set()
+    if 1 <= int(home_dc or 0) <= 5:
+        dcs.add(int(home_dc))
+    dcs.update(_DC_CATALOG_CACHE.get(pool, {}).get("dcs", ()))
+
+    hot_bucket = _HOT_DCS.get(pool, {})
+    for dc_id, ts in list(hot_bucket.items()):
+        if (now_m - ts) < _HOT_DC_TTL_SEC:
+            dcs.add(int(dc_id))
+        else:
+            hot_bucket.pop(dc_id, None)
+    return tuple(sorted(dcs))
+
+
+async def _ping_client_media_sessions(client, active_dcs=None):
+    """Pings only active DCs on this bot and cleanly closes any expired idle sessions."""
+    media_sessions = getattr(client, "media_sessions", None)
+    if not isinstance(media_sessions, dict) or not media_sessions:
+        return
+    active_set = set(active_dcs) if active_dcs is not None else None
+
+    async def _handle_one(dc_id: int, sess):
+        # Evict expired hot DCs that are no longer needed
+        if active_set is not None and dc_id not in active_set:
+            if media_sessions.get(dc_id) is sess:
+                media_sessions.pop(dc_id, None)
+                await _safe_stop_session(sess)
+            return
+
+        if not _is_media_session_alive(sess):
+            return
+        rpc_fn = getattr(sess, "invoke", None) or getattr(sess, "send", None)
+        if rpc_fn is None:
+            return
+        try:
+            ping_id = (int(time.time() * 1000) ^ (dc_id << 20)) & 0x7FFFFFFFFFFFFFFF
+            await asyncio.wait_for(rpc_fn(raw.functions.Ping(ping_id=ping_id)), timeout=8.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            if media_sessions.get(dc_id) is sess:
+                media_sessions.pop(dc_id, None)
+                await _safe_stop_session(sess)
+
+    await asyncio.gather(
+        *(_handle_one(dc_id, sess) for dc_id, sess in list(media_sessions.items())),
+        return_exceptions=True,
+    )
+
+
 async def _music_bot_keepalive_loop(uid: int):
-    """Pings idle Stream & Music Bot media sockets every 45s and auto-heals dropped DCs."""
+    """Auto-discovers active Stream/Music DCs, pings only live DCs every 90s, and heals dropped active DCs."""
+    started_m = time.monotonic()
+    last_ping_m = started_m
+    dc_map = globals().get("_TG_CLIENT_DC_MAP")
+
     while True:
-        await asyncio.sleep(45.0)
-        seen_ids = set()
-        bots = []
-        for c in list(USER_STREAM_BOTS.get(uid, [])) + list(USER_MUSIC_BOTS.get(uid, [])):
-            if c is not None and id(c) not in seen_ids:
-                seen_ids.add(id(c))
-                bots.append(c)
-        if not bots:
+        # Poll faster (15s) during first 3 min until VideoAddon & MusicAddon finish loading from MongoDB
+        catalogs_pending = (
+            (not _DC_CATALOG_CACHE["stream"]["dcs"] or not _DC_CATALOG_CACHE["music"]["dcs"])
+            and (time.monotonic() - started_m) < 180.0
+        )
+        await asyncio.sleep(15.0 if catalogs_pending else _DC_KEEPALIVE_INTERVAL_SEC)
+
+        stream_bots = [c for c in list(USER_STREAM_BOTS.get(uid, [])) if c is not None]
+        music_bots = [c for c in list(USER_MUSIC_BOTS.get(uid, [])) if c is not None]
+        if not stream_bots and not music_bots:
             continue
 
+        # Skip while initial boot home-DC prewarm is still running
+        pw_task = _DC_PREWARM_TASKS.get(uid)
+        if pw_task is not None and not pw_task.done():
+            continue
+
+        # Auto-discover DCs whenever VideoAddon or MusicAddon finishes loading / rescanning
+        stream_updated = await _refresh_catalog_dcs("stream", stream_bots, uid)
+        music_updated = await _refresh_catalog_dcs("music", music_bots, uid)
+
         now_m = time.monotonic()
-        for c in bots:
+        do_ping = (now_m - last_ping_m) >= _DC_KEEPALIVE_INTERVAL_SEC
+        if do_ping:
+            last_ping_m = now_m
+
+        # Only run work on a ping tick or immediately after a catalog discovers new DCs
+        if not do_ping and not stream_updated and not music_updated:
+            continue
+
+        inflight_map = globals().get("_TG_BOT_INFLIGHT")
+        pool_entries = [(c, "stream") for c in stream_bots] + [(c, "music") for c in music_bots]
+        for c, pool in pool_entries:
             try:
+                cid = id(c)
+                if isinstance(inflight_map, dict) and inflight_map.get(cid, 0) > 0:
+                    continue
+
                 if not getattr(c, "is_connected", False):
                     await asyncio.wait_for(c.connect(), timeout=15.0)
-                if "tg_keepalive_client_media" in globals():
-                    await tg_keepalive_client_media(c)
 
-                # Skip auto-heal while initial prewarm for this user is still queued/running
-                pw_task = _DC_PREWARM_TASKS.get(uid)
-                if pw_task is not None and not pw_task.done():
-                    continue
                 dc_lock = getattr(c, "__dict__", {}).get("_dc_prewarm_lock")
                 if dc_lock is not None and dc_lock.locked():
                     continue
+
+                home_dc = dc_map.get(cid) if isinstance(dc_map, dict) else None
+                if not home_dc:
+                    try:
+                        home_dc = int(await asyncio.wait_for(c.storage.dc_id(), timeout=5.0))
+                        if isinstance(dc_map, dict):
+                            dc_map[cid] = home_dc
+                    except Exception:
+                        home_dc = 0
+
+                active_dcs = _get_active_dcs_for_bot(pool, home_dc, now_m)
+
+                if do_ping:
+                    await _ping_client_media_sessions(c, active_dcs=active_dcs)
 
                 media_sessions = getattr(c, "media_sessions", None)
                 if not isinstance(media_sessions, dict):
                     continue
 
-                cid = id(c)
+                force_new = (pool == "stream" and stream_updated) or (pool == "music" and music_updated)
                 tried_map = _DC_HEAL_LAST_TRY.setdefault(cid, {})
                 missing_dcs = [
-                    dc for dc in _DC_PREWARM_COMMON_DCS
+                    dc for dc in active_dcs
                     if not _is_media_session_alive(media_sessions.get(dc))
-                    and (now_m - tried_map.get(dc, 0.0)) >= _DC_HEAL_COOLDOWN_SEC
+                    and (force_new or (now_m - tried_map.get(dc, 0.0)) >= _DC_HEAL_COOLDOWN_SEC)
                 ]
                 if missing_dcs:
                     for dc in missing_dcs:
@@ -2528,14 +2856,13 @@ async def _music_bot_keepalive_loop(uid: int):
                         c,
                         dcs=tuple(missing_dcs),
                         per_dc_timeout=15.0,
-                        max_dc_attempts=1,
-                        quiet=True,
+                        max_dc_attempts=2 if force_new else 1,
+                        quiet=not force_new,
                     )
             except asyncio.CancelledError:
                 raise
             except Exception:
                 pass
-
 
 async def prewarm_client_dcs(
     client,
@@ -2680,15 +3007,14 @@ async def prewarm_client_dcs(
         )
         return False
 
-    warmed_any = False
+    warmed_dcs = []
 
     async def _run():
-        nonlocal warmed_any
         target_dcs = [int(d) for d in dcs]
         ordered = ([current_dc] if current_dc in target_dcs else []) + [d for d in target_dcs if d != current_dc]
         for dc_id in ordered:
             if await _warm_one(dc_id):
-                warmed_any = True
+                warmed_dcs.append(dc_id)
             await asyncio.sleep(0.2)
 
     if dc_lock is not None:
@@ -2697,10 +3023,12 @@ async def prewarm_client_dcs(
     else:
         await _run()
 
-    if not quiet or warmed_any:
+    if not quiet or warmed_dcs:
         live_dcs = sorted(k for k, s in media_sessions.items() if _is_media_session_alive(s))
-        tag = "[DCHeal]" if quiet else "[DCPrewarm]"
-        logger.info(f"{tag} {getattr(client, 'name', 'client')} media_sessions={live_dcs}")
+        if quiet:
+            logger.info(f"[DCHeal] {getattr(client, 'name', 'client')} healed={sorted(warmed_dcs)} media_sessions={live_dcs}")
+        else:
+            logger.info(f"[DCPrewarm] {getattr(client, 'name', 'client')} media_sessions={live_dcs}")
 
 async def init_worker_bots(user_id=None):
     """Serialized entry point so concurrent token saves cannot race bot teardown/prewarm."""
@@ -2869,24 +3197,32 @@ async def _init_worker_bots_locked(user_id=None):
         if USER_STREAM_BOTS[uid] or USER_MUSIC_BOTS[uid]:
             _MUSIC_KEEPALIVE_TASKS[uid] = asyncio.create_task(_music_bot_keepalive_loop(uid))
 
-        # Warm DCs in priority order (Stream -> Music -> Task) with bounded concurrency
-        warm_clients = (
-            list(USER_STREAM_BOTS[uid])
-            + list(USER_MUSIC_BOTS[uid])
-            + list(USER_TASK_BOTS[uid])
+        # Warm only home DC (+ any already-detected catalog/hot DCs) for Stream & Music bots; skip Task bots
+        warm_entries = (
+            [(c, "stream") for c in USER_STREAM_BOTS[uid]]
+            + [(c, "music") for c in USER_MUSIC_BOTS[uid]]
         )
-        if warm_clients:
-            async def _warm_all_worker_dcs(clients, max_parallel: int):
+        if warm_entries:
+            async def _warm_all_worker_dcs(entries, max_parallel: int):
                 sem = asyncio.Semaphore(max_parallel)
+                dc_map = globals().get("_TG_CLIENT_DC_MAP")
 
-                async def _bounded(c):
+                async def _bounded(c, pool):
                     async with sem:
-                        await prewarm_client_dcs(c)
+                        home_dc = dc_map.get(id(c)) if isinstance(dc_map, dict) else 0
+                        if not home_dc:
+                            try:
+                                home_dc = int(await asyncio.wait_for(c.storage.dc_id(), timeout=5.0))
+                            except Exception:
+                                home_dc = 0
+                        target_dcs = _get_active_dcs_for_bot(pool, home_dc, time.monotonic())
+                        if target_dcs:
+                            await prewarm_client_dcs(c, dcs=target_dcs)
 
-                await asyncio.gather(*(_bounded(c) for c in clients), return_exceptions=True)
+                await asyncio.gather(*(_bounded(c, pool) for c, pool in entries), return_exceptions=True)
 
             _DC_PREWARM_TASKS[uid] = asyncio.create_task(
-                _warm_all_worker_dcs(warm_clients, max_parallel=2 if low_ram else 3)
+                _warm_all_worker_dcs(warm_entries, max_parallel=2 if low_ram else 3)
             )
 
 async def _api_get_worker_tokens(request):
@@ -3321,6 +3657,14 @@ async def _stream_activity_middleware(request, handler):
     sess["last_seen"] = now
     if meta["user_label"] and sess.get("user_label") in ("Owner", ""):
         sess["user_label"] = meta["user_label"]
+
+    if meta["category"] == "theater":
+        try:
+            t_uid = int(meta.get("owner_uid") or 0)
+        except (TypeError, ValueError):
+            t_uid = 0
+        if t_uid > 0:
+            asyncio.create_task(_touch_theater_dc(t_uid, request))
 
     response = None
     succeeded = False
@@ -5277,6 +5621,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                         raise ValueError(f"Message {mid} has no document/video/audio media")
                     decoded = FileId.decode(media.file_id)
                     dc = int(decoded.dc_id)
+                    mark_hot_dc("stream", dc)
                     if str(dc) not in dc_keys:
                         dc_keys[str(dc)] = await _cf_get_dc_auth_key_b64(client, dc)
                     parts_out[str(mid)] = {
