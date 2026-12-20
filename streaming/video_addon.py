@@ -657,17 +657,24 @@ def _v_extract_caption_candidate(caption: str) -> str:
                     extra_se = f"S{int(sm.group(1)):02d}E{int(sm.group(2)):02d}"
         if _V_CAP_LABEL_RE.match(ln):
             val = _V_CAP_LABEL_RE.sub("", ln).strip()
-            if val and not explicit_title and re.search(r"[A-Za-z]{2,}", val):
+            if val and not explicit_title and re.search(r"[A-Za-z0-9]{2,}", val):
                 explicit_title = val
             continue
         if _V_CAP_META_SKIP_RE.match(ln):
             continue
-        if re.search(r"[A-Za-z]{2,}", ln):
+        if re.search(r"[A-Za-z0-9]{2,}", ln):
             clean_lines.append(ln)
 
     base = explicit_title or (clean_lines[0] if clean_lines else "")
     if not base:
         return ""
+    # Pick up bare year on line 2/3 (e.g. Line 1: "Movie Name", Line 2: "2008 1080p Bluray")
+    if not extra_year and not _RE_YEAR.search(base):
+        for nxt in clean_lines[1:3]:
+            ym2 = _RE_YEAR.search(nxt)
+            if ym2:
+                extra_year = ym2.group(1)
+                break
     if extra_year and extra_year not in base:
         base = f"{base} {extra_year}"
     if extra_se and not re.search(r"\bS\d{1,2}[._\s-]*E\d{1,3}\b", base, re.I):
@@ -677,7 +684,7 @@ def _v_extract_caption_candidate(caption: str) -> str:
 
 def _v_score_parsed_candidate(parsed: dict, raw_source: str, is_caption: bool = False) -> int:
     title = (parsed.get("clean_title") or "").strip()
-    if not title or _V_GENERIC_TITLE_RE.match(title) or len(re.findall(r"[A-Za-z]", title)) < 2:
+    if not title or _V_GENERIC_TITLE_RE.match(title) or len(re.findall(r"[A-Za-z0-9]", title)) < 2:
         return -100
     score = 20
     if parsed.get("year"):
@@ -1581,6 +1588,38 @@ def _v_is_subtitle_message(msg) -> bool:
     return _v_is_subtitle_filename(fname) and 0 < sz <= 10_000_000
 
 
+_V_NON_VIDEO_EXTS = frozenset({
+    "pdf", "epub", "apk", "exe", "dmg", "msi", "deb", "rpm", "iso", "img",
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "txt", "nfo", "srt",
+    "ass", "ssa", "vtt", "sub", "idx", "json", "xml", "html", "csv", "doc",
+    "docx", "xls", "xlsx", "ppt", "pptx", "tar", "gz", "bz2", "xz",
+})
+_V_VIDEO_HINT_RE = re.compile(
+    r"\b(?:2160p|1440p|1080p|720p|480p|4k|uhd|bluray|blu-?ray|bdrip|brrip|"
+    r"web-?dl|webrip|hdrip|hdtv|remux|x264|x265|h\.?264|h\.?265|hevc|av1|"
+    r"dual\s*audio|multi\s*audio|mkv|mp4|s\d{1,2}[._\s-]*e\d{1,3})\b",
+    re.I,
+)
+
+
+def _v_safe_ext(fname: str) -> str:
+    if not fname or "." not in fname:
+        return ""
+    tail = fname.rsplit(".", 1)[-1].strip().lower()
+    return tail if (1 <= len(tail) <= 6 and tail.isalnum()) else ""
+
+
+def _v_caption_looks_like_video(fname: str, cap: str, size_bytes: int, mime: str) -> bool:
+    if size_bytes < 20 * 1024 * 1024:
+        return False
+    if mime and not (mime.startswith("video/") or mime in ("application/octet-stream", "application/x-matroska", "binary/octet-stream")):
+        return False
+    ext = _v_safe_ext(fname)
+    if ext and (ext in VIDEO_AUDIO_ONLY_EXTS or ext in _V_NON_VIDEO_EXTS):
+        return False
+    return bool(_V_VIDEO_HINT_RE.search(f"{fname} {cap}"))
+
+
 def _v_is_video_message(msg) -> bool:
     if not msg or getattr(msg, "empty", False):
         return False
@@ -1593,14 +1632,15 @@ def _v_is_video_message(msg) -> bool:
     mime = (getattr(doc, "mime_type", None) or "").lower()
     fname = getattr(doc, "file_name", None) or ""
     cap = getattr(msg, "caption", None) or getattr(msg, "text", None) or ""
+    size_bytes = int(getattr(doc, "file_size", 0) or 0)
     if _v_is_split_video_any(fname, cap):
-        return int(getattr(doc, "file_size", 0) or 0) > 0
-    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+        return size_bytes > 0
+    ext = _v_safe_ext(fname)
     if ext in VIDEO_AUDIO_ONLY_EXTS:
         return False
-    if ext in VIDEO_FILE_EXTS or mime.startswith("video/"):
-        return int(getattr(doc, "file_size", 0) or 0) > 0
-    return False
+    if ext in VIDEO_FILE_EXTS or mime.startswith("video/") or mime == "application/x-matroska":
+        return size_bytes > 0
+    return _v_caption_looks_like_video(fname, cap, size_bytes, mime)
 
 
 def _v_raw_msg_is_candidate(rm) -> bool:
@@ -1610,6 +1650,7 @@ def _v_raw_msg_is_candidate(rm) -> bool:
         return False
     mime = (getattr(doc, "mime_type", None) or "").lower()
     cap = getattr(rm, "message", None) or ""
+    size_bytes = int(getattr(doc, "size", 0) or getattr(doc, "file_size", 0) or 0)
     attrs = getattr(doc, "attributes", None) or []
     fname = ""
     has_video_attr = False
@@ -1621,15 +1662,17 @@ def _v_raw_msg_is_candidate(rm) -> bool:
                 has_video_attr = True
     if _v_is_subtitle_filename(fname):
         return True
-    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+    ext = _v_safe_ext(fname)
     if ext in VIDEO_AUDIO_ONLY_EXTS:
         return False
     return (
         has_video_attr
         or mime.startswith("video/")
+        or mime == "application/x-matroska"
         or ext in VIDEO_FILE_EXTS
         or _v_is_split_video_any(fname, cap)
         or _v_is_zip_filename(fname, cap)
+        or _v_caption_looks_like_video(fname, cap, size_bytes, mime)
     )
 
 async def _v_get_history_client():
@@ -2027,7 +2070,11 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "duration": duration,
         "sizeBytes": size_bytes,
         "fileName": file_name,
-        "mimeType": VIDEO_EXT_TO_MIME.get(ext, getattr(media, "mime_type", None) or "video/x-matroska"),
+        "mimeType": (
+            VIDEO_EXT_TO_MIME[raw_ext]
+            if raw_ext in VIDEO_EXT_TO_MIME
+            else (getattr(media, "mime_type", None) if str(getattr(media, "mime_type", "") or "").startswith("video/") else "video/x-matroska")
+        ),
         "added_at": int(time.time()),
     }
     _v_refine_media_type(item, source_category)
@@ -2891,6 +2938,28 @@ async def _video_re_enrich_unmatched():
             for idx, item in enumerate(targets, start=1):
                 if VIDEO_STATE["stop_requested"]:
                     break
+                src_cat = next((s.get("category") or "auto" for s in (VIDEO_STATE.get("config") or {}).get("sources", []) if s.get("key") == item.get("source_key")), "auto")
+                if item.get("fileName"):
+                    reparsed = _video_parse_release_info(item["fileName"], source_category=src_cat)
+                    if _v_score_parsed_candidate(reparsed, item["fileName"], is_caption=False) > 0:
+                        item["clean_title"] = reparsed["clean_title"]
+                        if reparsed.get("year"):
+                            item["year"] = reparsed["year"]
+                        if reparsed.get("season") is not None and item.get("season") is None:
+                            item["season"] = reparsed["season"]
+                            item["episode"] = reparsed["episode"]
+                            item["episode_end"] = reparsed["episode_end"]
+                src_cat = next((s.get("category") or "auto" for s in (VIDEO_STATE.get("config") or {}).get("sources", []) if s.get("key") == item.get("source_key")), "auto")
+                if item.get("fileName"):
+                    reparsed = _video_parse_release_info(item["fileName"], source_category=src_cat)
+                    if _v_score_parsed_candidate(reparsed, item["fileName"], is_caption=False) > 0:
+                        item["clean_title"] = reparsed["clean_title"]
+                        if reparsed.get("year"):
+                            item["year"] = reparsed["year"]
+                        if reparsed.get("season") is not None and item.get("season") is None:
+                            item["season"] = reparsed["season"]
+                            item["episode"] = reparsed["episode"]
+                            item["episode_end"] = reparsed["episode_end"]
                 VIDEO_STATE["current_item"] = f"TMDB/AniList {idx}/{len(targets)} • {item.get('clean_title', '')[:45]}"
                 meta = await _resolve_video_metadata(
                     item.get("clean_title") or item.get("title") or "",
@@ -2903,7 +2972,6 @@ async def _video_re_enrich_unmatched():
                         if meta.get(k) is not None:
                             item[k] = meta[k]
                     item["matched"] = bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id"))
-                    src_cat = next((s.get("category") or "auto" for s in (VIDEO_STATE.get("config") or {}).get("sources", []) if s.get("key") == item.get("source_key")), "auto")
                     _v_refine_media_type(item, src_cat)
                     batch.append(_v_strip_internal(item))
                 if len(batch) >= 25:
