@@ -2588,7 +2588,7 @@ async def init_worker_bots(user_id=None):
             return idx, None
 
         # 1. Initialize Stream Bots concurrently (Stremio + Media Theater)
-        s_workers = 6 if low_ram else 16
+        s_workers = 16
         if stream_tokens:
             s_res = await asyncio.gather(
                 *(_start_one_bot("stream", idx, tok, s_workers) for idx, tok in enumerate(stream_tokens, start=1))
@@ -2600,7 +2600,7 @@ async def init_worker_bots(user_id=None):
                         asyncio.create_task(tg_keepalive_client_media(bc, warm_home=True))
 
         # 2. Initialize Dedicated Music Bots concurrently (full workers for 2GB Hi-Res/DSD/Atmos)
-        m_workers = 6 if low_ram else 16
+        m_workers = 16
         if music_tokens:
             m_res = await asyncio.gather(
                 *(_start_one_bot("music", idx, tok, m_workers) for idx, tok in enumerate(music_tokens, start=1))
@@ -2614,7 +2614,7 @@ async def init_worker_bots(user_id=None):
                 _MUSIC_KEEPALIVE_TASKS[uid] = asyncio.create_task(_music_bot_keepalive_loop(uid))
 
         # 3. Initialize Task Bots concurrently
-        t_workers = 4 if low_ram else 16
+        t_workers = 16
         if task_tokens:
             t_res = await asyncio.gather(
                 *(_start_one_bot("task", idx, tok, t_workers) for idx, tok in enumerate(task_tokens, start=1))
