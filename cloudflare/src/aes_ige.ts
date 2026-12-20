@@ -3,21 +3,12 @@ import wasmModule from "@mtcute/wasm/mtcute-simd.wasm";
 import { initSync, ige256Encrypt, ige256Decrypt, SIMD_AVAILABLE } from "@mtcute/wasm";
 
 let wasmReady = false;
+let jsTablesReady = false;
 try {
   initSync(wasmModule);
   wasmReady = true;
-  console.log(
-    "[aes_ige] @mtcute/wasm initialized (mode: simd, SIMD_AVAILABLE:",
-    SIMD_AVAILABLE,
-    ")"
-  );
 } catch (err) {
-  console.error(
-    "[aes_ige] SIMD WASM init failed (SIMD_AVAILABLE:",
-    SIMD_AVAILABLE,
-    "), falling back to JS:",
-    err
-  );
+  console.error("[aes_ige] SIMD WASM init failed, falling back to JS:", err);
 }
 
 // Fast zero-allocation 32-bit T-table AES-256-IGE for MTProto 2.0
@@ -68,7 +59,9 @@ function gmul(a: number, b: number): number {
   return p;
 }
 
-(function initTables() {
+function ensureJsTables() {
+  if (jsTablesReady) return;
+  jsTablesReady = true;
   for (let i = 0; i < 256; i++) {
     INV_SBOX[SBOX[i]] = i;
   }
@@ -94,7 +87,7 @@ function gmul(a: number, b: number): number {
     TD2[i] = ((td >>> 16) | (td << 16)) >>> 0;
     TD3[i] = ((td >>> 24) | (td << 8)) >>> 0;
   }
-})();
+}
 
 function expandEncryptKey256(key: Uint8Array): Uint32Array {
   const w = new Uint32Array(60);
@@ -160,8 +153,12 @@ export function aes256IgeEncrypt(
     key.byteLength === 32 &&
     iv.byteLength === 32
   ) {
-    return new Uint8Array(ige256Encrypt(input, key, iv));
+    const res = ige256Encrypt(input, key, iv);
+    return (
+      res.byteOffset === 0 && res.buffer.byteLength === res.byteLength ? res : res.slice()
+    ) as Uint8Array<ArrayBuffer>;
   }
+  ensureJsTables();
   const len = input.byteLength;
   const out = new Uint8Array(len);
   const w = expandEncryptKey256(key);
@@ -224,8 +221,12 @@ export function aes256IgeDecrypt(
     key.byteLength === 32 &&
     iv.byteLength === 32
   ) {
-    return new Uint8Array(ige256Decrypt(input, key, iv));
+    const res = ige256Decrypt(input, key, iv);
+    return (
+      res.byteOffset === 0 && res.buffer.byteLength === res.byteLength ? res : res.slice()
+    ) as Uint8Array<ArrayBuffer>;
   }
+  ensureJsTables();
   const len = input.byteLength;
   const out = input; // Safe in-place decrypt: input words are read before writing
   const dk = expandDecryptKey256(key);
