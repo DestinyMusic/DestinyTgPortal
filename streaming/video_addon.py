@@ -531,24 +531,190 @@ _V_NETWORK_TAGS = [
 ]
 
 
+_V_STRIP_EXT_RE = re.compile(
+    r"\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|zip|rar|7z)$",
+    re.I,
+)
+_V_KNOWN_TLDS = (
+    "com|org|net|info|xyz|site|pro|vip|pw|nl|cc|online|store|live|club|top|fun|lol|biz|"
+    "surf|band|wiki|lat|pics|world|cloud|stream|movies|download|watch|video|cfd|sbs|icu|"
+    "cyou|buzz|one|link|click|app|dev|mobi|asia|today|space|tech|zone|media|news|page|"
+    "plus|show|star|tube|rip|rocks|cam|hd|mkv|vin|fi|ms|mx|sh|gg|ws|sx|bz|la|su|ru|eu|de"
+)
+_V_PREFIX_SEP = r"(?:\s*[-–—:|~•]+\s*|\s+)"
+_V_LEADING_PREFIX_RES = (
+    re.compile(r"^[\s._\-–—:|~•★☆🎬🎥📺🔥📥📌➡️▶]+"),
+    re.compile(rf"^(?:https?://|t\.me/|www\.)\S+{_V_PREFIX_SEP}", re.I),
+    re.compile(rf"^@[A-Za-z0-9_]{{2,}}{_V_PREFIX_SEP}"),
+    re.compile(r"^[\[\(\{【][^\]\)\}】]{1,65}[\]\)\}】]\s*[-–—:|~_]*\s*"),
+    # Any bare domain before an explicit separator: "SSRmovies.COM - ", "HDHub4u.Ms - ", "1TamilMV.surf - "
+    re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{2,}(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,10}\s*[-–—:|~_]+\s*", re.I),
+    # Bare domain (4+ char stem + known TLD) followed by space: "SSRmovies.COM The Curious Case..."
+    re.compile(rf"^[A-Za-z0-9][A-Za-z0-9-]{{3,}}(?:\.[A-Za-z0-9-]+)*\.(?:{_V_KNOWN_TLDS})\s+", re.I),
+)
+_V_INLINE_DOMAIN_RE = re.compile(
+    rf"\b(?:https?://\S+|t\.me/\S+|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{{2,10}}|"
+    rf"[a-z0-9][a-z0-9-]{{3,}}\.(?:{_V_KNOWN_TLDS}))\b",
+    re.I,
+)
+_V_HARD_TITLE_NOISE = frozenset({
+    "hindi", "tamil", "telugu", "malayalam", "kannada", "bengali", "bangla", "marathi",
+    "punjabi", "gujarati", "odia", "oriya", "assamese", "bhojpuri", "dubbed", "dub",
+    "dual", "audio", "multi", "org", "hq", "esub", "esubs", "msub", "msubs", "hcsub",
+    "hcsubs", "subs", "subbed", "uncut", "unrated", "extended", "remastered", "proper",
+    "repack", "complete", "hd", "fhd", "uhd", "4k", "cam", "hdcam", "hdts", "predvd",
+    "dvdscr", "dvdrip", "bdrip", "brrip", "webrip", "webdl", "hdtv", "hdrip", "bluray",
+    "remux", "aac", "ddp", "atmos", "hevc", "x264", "x265", "av1", "10bit", "8bit",
+})
+_V_SOFT_TITLE_NOISE = frozenset({
+    "english", "korean", "japanese", "chinese", "mandarin", "cantonese", "spanish",
+    "french", "german", "italian", "russian", "urdu", "turkish", "thai", "arabic",
+    "portuguese", "indonesian", "full", "movie",
+})
+_V_YEAR_SPAN_NOISE = _V_HARD_TITLE_NOISE | _V_SOFT_TITLE_NOISE | {
+    "us", "uk", "au", "nz", "ca", "in", "web", "season", "episode", "series",
+}
+_V_ARTICLES = frozenset({"the", "a", "an"})
+_V_GENERIC_TITLE_RE = re.compile(
+    r"^(?:untitled|video|file|movie|clip|doc|document|media|download|sample|part|"
+    r"ep|episode|vid|img|mkv|mp4|stream|channel|telegram|s\d{1,2}e\d{1,3})[\s._-]*\d*$",
+    re.I,
+)
+_V_CAP_PROMO_RE = re.compile(
+    r"(?:join\s*@|subscribe|follow\s+us|backup\s*channel|request\s+here|powered\s+by|"
+    r"uploaded\s+by|credit\s*:|share\s+and\s+support|t\.me/|https?://|^@\w+$|^#\w+)",
+    re.I,
+)
+_V_CAP_SIZE_ONLY_RE = re.compile(r"^\s*\d+(?:[.,]\d+)?\s*(?:gb|mb|kb|tb)\b.*$", re.I)
+_V_CAP_LABEL_RE = re.compile(r"^(?:title|movie|series|show|anime|name|file\s*name)\s*[:\-–—]\s*", re.I)
+_V_CAP_META_SKIP_RE = re.compile(
+    r"^(?:audio|language|lang|subtitle|subtitles|subs|quality|resolution|size|format|"
+    r"codec|rating|imdb|genre|genres|cast|director|plot|synopsis|story|duration|runtime)\s*[:\-–—]",
+    re.I,
+)
+
+
+def _v_strip_leading_prefixes(text: str) -> str:
+    out = (text or "").strip()
+    for _ in range(5):
+        before = out
+        for rx in _V_LEADING_PREFIX_RES:
+            m = rx.match(out)
+            if not m:
+                continue
+            stripped = out[m.end():].strip()
+            # Protect bracketed real titles like "[REC] 2007 BluRay"
+            tok = m.group(0).strip()
+            if tok[:1] in "[({【" and re.match(r"^(?:(?:19|20)\d{2}|\d{3,4}p|bluray|web|hdtv|hdrip)\b", stripped, re.I):
+                continue
+            if stripped and re.search(r"[A-Za-z]{2,}", stripped):
+                out = stripped
+        if out == before:
+            break
+    return out
+
+
+def _v_strip_trailing_title_noise(title: str) -> str:
+    words = (title or "").split()
+    stripped = False
+    while len(words) > 1:
+        last = re.sub(r"\W", "", words[-1].lower())
+        if not (last in _V_HARD_TITLE_NOISE or (stripped and last in _V_SOFT_TITLE_NOISE)):
+            break
+        rest = words[:-1]
+        if all(w.lower() in _V_ARTICLES for w in rest):
+            break
+        words, stripped = rest, True
+    return " ".join(words) if words else (title or "")
+
+
+def _v_extract_caption_candidate(caption: str) -> str:
+    if not caption or not caption.strip():
+        return ""
+    clean_lines = []
+    explicit_title = ""
+    extra_year = None
+    extra_se = None
+    for raw_ln in caption.splitlines():
+        ln = re.sub(r"^[\s•★☆🎬🎥📺🔥📥📌➡️▶\-–—]+", "", raw_ln).strip()
+        if not ln:
+            continue
+        if _V_CAP_PROMO_RE.search(ln) or _V_CAP_SIZE_ONLY_RE.match(ln):
+            continue
+        if not extra_year:
+            ym = re.search(r"\b(?:year|released?)\s*[:\-–—]?\s*((?:19|20)\d{2})\b", ln, re.I)
+            if ym:
+                extra_year = ym.group(1)
+                if re.match(r"^(?:year|released?)\b", ln, re.I):
+                    continue
+        if not extra_se:
+            sem = re.search(r"\b(S\d{1,2}[._\s-]*E\d{1,3}(?:\s*[-–—]\s*E?\d{1,3})?)\b", ln, re.I)
+            if sem:
+                extra_se = sem.group(1)
+            else:
+                sm = re.search(r"\bseason\s*0*(\d{1,2})\b.*\b(?:ep|episode)\s*0*(\d{1,3})\b", ln, re.I)
+                if sm:
+                    extra_se = f"S{int(sm.group(1)):02d}E{int(sm.group(2)):02d}"
+        if _V_CAP_LABEL_RE.match(ln):
+            val = _V_CAP_LABEL_RE.sub("", ln).strip()
+            if val and not explicit_title and re.search(r"[A-Za-z]{2,}", val):
+                explicit_title = val
+            continue
+        if _V_CAP_META_SKIP_RE.match(ln):
+            continue
+        if re.search(r"[A-Za-z]{2,}", ln):
+            clean_lines.append(ln)
+
+    base = explicit_title or (clean_lines[0] if clean_lines else "")
+    if not base:
+        return ""
+    if extra_year and extra_year not in base:
+        base = f"{base} {extra_year}"
+    if extra_se and not re.search(r"\bS\d{1,2}[._\s-]*E\d{1,3}\b", base, re.I):
+        base = f"{base} {extra_se}"
+    return base.strip()
+
+
+def _v_score_parsed_candidate(parsed: dict, raw_source: str, is_caption: bool = False) -> int:
+    title = (parsed.get("clean_title") or "").strip()
+    if not title or _V_GENERIC_TITLE_RE.match(title) or len(re.findall(r"[A-Za-z]", title)) < 2:
+        return -100
+    score = 20
+    if parsed.get("year"):
+        score += 20
+    if parsed.get("season") is not None or parsed.get("episode") is not None:
+        score += 25
+    if len(title.split()) >= 2:
+        score += 8
+    raw_s = (raw_source or "").strip()
+    # Penalize truncated filenames like "SSRmovies.COM - The Curious Case Of Benjamin..."
+    if raw_s.endswith("...") or raw_s.endswith("…") or re.search(r"\.\.\.\s*(?:\.[a-z0-9]{2,4})?$", raw_s, re.I):
+        score -= 40
+    if not is_caption:
+        score += 5
+    return score
+
+
 def _video_parse_release_info(file_name: str, caption: str = "", source_category: str = "auto", width: int = 0, height: int = 0):
     raw_name = _v_decode_percent(file_name or "").strip()
     sp_info = _v_parse_split_info(raw_name, caption)
     if sp_info:
         raw_name = sp_info[2]
-    stem = re.sub(r"\.[^.]+$", "", raw_name)
+    stem = _V_STRIP_EXT_RE.sub("", raw_name)
     combined = f"{stem} {caption or ''}"
 
     # Detect standalone segmented parts (.part001.mkv, CD1.mkv) — NEVER byte-stitched!
     seg_m = _V_SEGMENT_PART_RE.search(raw_name)
     segment_part = int(seg_m.group(1)) if seg_m else None
 
-    # Strip @handles, website domains, leading [Group], and standalone part001 markers from title
-    clean = re.sub(r"@\w+", " ", stem)
-    clean = re.sub(r"\b(?:www\.)?[a-z0-9-]+\.(?:com|org|net|in|cc|to|me|info|xyz|mkv|site|pro)\b", " ", clean, flags=re.I)
-    clean = re.sub(r"^\[[^\]]{2,35}\][\s._-]*", "", clean)
+    # Iteratively strip leading @handles, site domains (any TLD), [Group] tags, and part001 markers
+    clean = _v_strip_leading_prefixes(stem)
+    clean = re.sub(r"@\w+", " ", clean)
+    clean = _V_INLINE_DOMAIN_RE.sub(" ", clean)
+    clean = _v_strip_leading_prefixes(clean)
     clean = _V_SEGMENT_PART_RE.sub(" ", clean)
     clean = re.sub(r"[_]+", " ", clean)
+    clean = re.sub(r"(?<=[A-Za-z])\.(?=(?:19|20)\d{2}\b|\d{3,4}p\b)", " ", clean, flags=re.I)
     clean = re.sub(r"\.(?!\d)", " ", clean)
 
     # Combined multi-episode range (E01-E04) or single S/E detection
@@ -582,12 +748,24 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
                         cut_pos = min(cut_pos, m.start())
                         break
 
+    se_cut_pos = cut_pos
     year = None
     year_matches = [m for m in _RE_YEAR.finditer(clean) if m.start() > 0]
     if year_matches:
         ym = year_matches[-1]
-        year = int(ym.group(1))
-        cut_pos = min(cut_pos, ym.start())
+        cand_year = int(ym.group(1))
+        # Fold embedded years back into series titles ("Scam 1992 The Harshad Mehta Story S01E01")
+        fold_year_into_title = False
+        if (season is not None or episode is not None) and ym.end() < se_cut_pos:
+            between_toks = [t for t in re.split(r"[\s._\-–—]+", clean[ym.end():se_cut_pos]) if t]
+            if between_toks and any(
+                re.match(r"^[A-Za-z][A-Za-z'&]*$", t) and t.lower() not in _V_YEAR_SPAN_NOISE
+                for t in between_toks
+            ):
+                fold_year_into_title = True
+        if not fold_year_into_title:
+            year = cand_year
+            cut_pos = min(cut_pos, ym.start())
 
     noise_rx = _RE_NOISE_CUT if cut_pos == len(clean) else _RE_TECH_CUT
     nm = noise_rx.search(clean[:cut_pos])
@@ -595,10 +773,11 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
         cut_pos = min(cut_pos, nm.start())
 
     title_part = clean[:cut_pos]
-    title_part = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", title_part)
-    title_part = re.sub(r"[\s._-]+$", "", title_part)
-    title_part = re.sub(r"^[\s._-]+", "", title_part)
+    title_part = re.sub(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】", " ", title_part)
+    title_part = re.sub(r"[\s._\-–—:|~]+$", "", title_part)
+    title_part = re.sub(r"^[\s._\-–—:|~]+", "", title_part)
     title_part = re.sub(r"\s+", " ", title_part).strip()
+    title_part = _v_strip_trailing_title_noise(title_part)
     if not title_part:
         title_part = re.sub(r"[._]+", " ", stem).strip()[:80] or "Untitled"
 
@@ -1716,22 +1895,88 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
     else:
         file_name = raw_fname
 
-    ext = file_name.rsplit(".", 1)[-1].lower() if "." in file_name else "mkv"
+    raw_ext = _v_safe_ext(file_name)
+    ext = raw_ext if raw_ext in VIDEO_FILE_EXTS else "mkv"
     width = int(getattr(vid, "width", 0) or 0)
     height = int(getattr(vid, "height", 0) or 0)
     duration = int(getattr(vid, "duration", 0) or 0) or None
 
-    parse_source = file_name
-    if not is_split_video and not orig_fname and caption.strip():
-        cap_line = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
-        if cap_line:
-            parse_source = cap_line if re.search(r"\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|flv|wmv|mpg|mpeg)$", cap_line, re.I) else f"{cap_line}.{ext}"
+    cap_candidate = _v_extract_caption_candidate(caption)
+    parsed_fn = (
+        _video_parse_release_info(file_name, caption=caption, source_category=source_category, width=width, height=height)
+        if (orig_fname or is_split_video) else None
+    )
+    parsed_cap = (
+        _video_parse_release_info(cap_candidate, caption=caption, source_category=source_category, width=width, height=height)
+        if cap_candidate else None
+    )
 
-    parsed = _video_parse_release_info(parse_source, caption=caption, source_category=source_category, width=width, height=height)
+    primary, secondary = None, None
+    if parsed_fn and parsed_cap:
+        fn_score = _v_score_parsed_candidate(parsed_fn, file_name, is_caption=False)
+        cap_score = _v_score_parsed_candidate(parsed_cap, cap_candidate, is_caption=True)
+        fn_t = parsed_fn["clean_title"].lower()
+        cap_t = parsed_cap["clean_title"].lower()
+        # Prefer the fuller title when one is a truncated prefix of the other (e.g. "...Benjamin" vs "...Benjamin Button")
+        if fn_t and cap_t and fn_t != cap_t:
+            if cap_t.startswith(fn_t) and len(cap_t) > len(fn_t) + 2:
+                cap_score += 35
+            elif fn_t.startswith(cap_t) and len(fn_t) > len(cap_t) + 2:
+                fn_score += 35
+        if cap_score > fn_score:
+            primary, secondary = parsed_cap, parsed_fn
+        else:
+            primary, secondary = parsed_fn, parsed_cap
+
+        # Cross-merge missing year or SxxExx from the alternate source
+        primary = dict(primary)
+        if primary.get("year") is None and secondary.get("year") is not None:
+            primary["year"] = secondary["year"]
+        if primary.get("season") is None and primary.get("episode") is None and (
+            secondary.get("season") is not None or secondary.get("episode") is not None
+        ):
+            primary["season"] = secondary["season"]
+            primary["episode"] = secondary["episode"]
+            primary["episode_end"] = secondary["episode_end"]
+            if (source_category or "auto").lower() == "auto" and primary.get("media_type") == "movie":
+                primary["media_type"] = secondary["media_type"]
+                primary["is_anime_movie"] = secondary.get("is_anime_movie", False)
+        if primary.get("segment_part") is None and parsed_fn.get("segment_part") is not None:
+            primary["segment_part"] = parsed_fn["segment_part"]
+    else:
+        primary = parsed_fn or parsed_cap or _video_parse_release_info(
+            file_name, caption=caption, source_category=source_category, width=width, height=height
+        )
+
+    parsed = primary
     meta = await _resolve_video_metadata(
         parsed["clean_title"], year=parsed["year"],
         media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
     )
+    if (
+        not (meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id"))
+        and secondary is not None
+        and _v_score_parsed_candidate(secondary, "", is_caption=False) > 0
+        and (
+            secondary["clean_title"].lower() != parsed["clean_title"].lower()
+            or secondary.get("year") != parsed.get("year")
+            or secondary.get("media_type") != parsed.get("media_type")
+        )
+    ):
+        meta_alt = await _resolve_video_metadata(
+            secondary["clean_title"], year=secondary["year"],
+            media_type=secondary["media_type"], is_anime_movie=secondary["is_anime_movie"],
+        )
+        if meta_alt.get("imdb_id") or meta_alt.get("tmdb_id") or meta_alt.get("kitsu_id") or meta_alt.get("anilist_id"):
+            meta = meta_alt
+            alt = dict(secondary)
+            if alt.get("season") is None and parsed.get("season") is not None:
+                alt["season"] = parsed["season"]
+                alt["episode"] = parsed["episode"]
+                alt["episode_end"] = parsed["episode_end"]
+            if alt.get("segment_part") is None and parsed.get("segment_part") is not None:
+                alt["segment_part"] = parsed["segment_part"]
+            parsed = alt
 
     skey = source_key or _v_make_source_key(chat_id, topic_id)
     item = {
