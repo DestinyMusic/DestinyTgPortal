@@ -2717,7 +2717,10 @@ async def init_worker_bots(user_id=None):
                     warm_tasks.append(prewarm_client_dcs(bc))
 
         if warm_tasks:
-            asyncio.create_task(asyncio.gather(*warm_tasks, return_exceptions=True))
+            async def _warm_all_worker_dcs(tasks):
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+            asyncio.create_task(_warm_all_worker_dcs(warm_tasks))
 
 async def _api_get_worker_tokens(request):
     uid = request["authenticated_user_id"]
