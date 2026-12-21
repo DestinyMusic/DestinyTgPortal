@@ -101,30 +101,23 @@ def _detect_container_cpus():
 _total_ram_gb = _detect_container_ram_gb()
 _cpu_cores = _detect_container_cpus()
 
-if _total_ram_gb <= 0.8:
-    DYNAMIC_CHUNK_SIZE = 1 * 1024 * 1024      # 1MB chunks for Micro VPS (<1GB RAM)
-    DYNAMIC_GLOBAL_UPLOADS = 5                # Max 5 active TCP connections
-    DYNAMIC_USER_UPLOADS = 2
-    DYNAMIC_CONCURRENCY = 4                   # Max 4 bots per stream (~4-8MB in flight)
-elif _total_ram_gb <= 2.5:
-    DYNAMIC_CHUNK_SIZE = 3 * 1024 * 1024      # 3MB chunks for Medium (1-2GB RAM)
-    DYNAMIC_GLOBAL_UPLOADS = 15
-    DYNAMIC_USER_UPLOADS = 3
-    DYNAMIC_CONCURRENCY = 4                   # Max 4 bots per stream
-else:
-    DYNAMIC_CHUNK_SIZE = 5 * 1024 * 1024      # 5MB chunks for High-End (>3GB RAM)
-    DYNAMIC_GLOBAL_UPLOADS = 35
-    DYNAMIC_USER_UPLOADS = 5
-    DYNAMIC_CONCURRENCY = 8                   # Max 8 bots per stream
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    return max(minimum, int(raw)) if raw.isdigit() else max(minimum, default)
 
-_env_conc = os.environ.get("DYNAMIC_CONCURRENCY", "").strip()
-if _env_conc.isdigit() and int(_env_conc) > 0:
-    DYNAMIC_CONCURRENCY = int(_env_conc)
+DYNAMIC_CHUNK_SIZE = _env_int("DYNAMIC_CHUNK_SIZE_MB", 5) * 1024 * 1024
+DYNAMIC_GLOBAL_UPLOADS = _env_int("DYNAMIC_GLOBAL_UPLOADS", 200)
+DYNAMIC_USER_UPLOADS = _env_int("DYNAMIC_USER_UPLOADS", 50)
+DYNAMIC_CONCURRENCY = _env_int("DYNAMIC_CONCURRENCY", 32)
 
-logger.info(f"⚙️ Auto-Tuner: {_total_ram_gb:.1f}GB RAM | {_cpu_cores} CPUs ➔ Chunks: {DYNAMIC_CHUNK_SIZE//1024//1024}MB | Max Streams: {DYNAMIC_GLOBAL_UPLOADS} | Concurrency: {DYNAMIC_CONCURRENCY}")
+logger.info(
+    f"⚙️ Full Usage Mode ({_total_ram_gb:.1f}GB RAM | {_cpu_cores} CPUs): "
+    f"Chunks: {DYNAMIC_CHUNK_SIZE // 1024 // 1024}MB | Max Streams: {DYNAMIC_GLOBAL_UPLOADS} | "
+    f"User Uploads: {DYNAMIC_USER_UPLOADS} | Concurrency: {DYNAMIC_CONCURRENCY}"
+)
 
 TASK_QUEUE = defaultdict(list)
-io_executor = ThreadPoolExecutor(max_workers=4 if _total_ram_gb <= 1.0 else min(16, _cpu_cores * 4))
+io_executor = ThreadPoolExecutor(max_workers=_env_int("IO_EXECUTOR_WORKERS", max(16, _cpu_cores * 8)))
 
 HELP_TXT = """<b>📚 ULTIMATE BOT USAGE GUIDE</b>
 
