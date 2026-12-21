@@ -691,12 +691,19 @@ async def parallel_stream_generator(
             yield data
         return
 
-    # Load-aware dynamic parallelism (isolated per bot pool: Music vs Stremio/Theater)
+    # Load-aware dynamic parallelism: only large bulk streams contend for pool budget
     pool_key = tuple(sorted(id(c) for c in working_pool))
-    active_streams = _TG_POOL_ACTIVE.get(pool_key, 0) + 1
-    _TG_POOL_ACTIVE[pool_key] = active_streams
+    is_bulk_stream = total_length >= 16 * 1024 * 1024
     pool_budget = n_pool * _tg_sockets_per_dc() * _tg_per_socket()
-    max_parallel = max(2, pool_budget // active_streams)
+    min_parallel = max(4, n_pool * 2)
+
+    if is_bulk_stream:
+        active_streams = _TG_POOL_ACTIVE.get(pool_key, 0) + 1
+        _TG_POOL_ACTIVE[pool_key] = active_streams
+        max_parallel = max(min_parallel, pool_budget // active_streams)
+    else:
+        active_streams = max(1, _TG_POOL_ACTIVE.get(pool_key, 0))
+        max_parallel = max(min_parallel, pool_budget // max(1, active_streams))
 
     if total_length >= 512 * 1024:
         logger.info(
@@ -783,11 +790,12 @@ async def parallel_stream_generator(
                 break
             yield chunk_bytes
     finally:
-        rem_active = _TG_POOL_ACTIVE.get(pool_key, 1) - 1
-        if rem_active > 0:
-            _TG_POOL_ACTIVE[pool_key] = rem_active
-        else:
-            _TG_POOL_ACTIVE.pop(pool_key, None)
+        if is_bulk_stream:
+            rem_active = _TG_POOL_ACTIVE.get(pool_key, 1) - 1
+            if rem_active > 0:
+                _TG_POOL_ACTIVE[pool_key] = rem_active
+            else:
+                _TG_POOL_ACTIVE.pop(pool_key, None)
         if not producer_task.done():
             producer_task.cancel()
             try:
