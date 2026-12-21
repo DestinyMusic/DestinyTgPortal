@@ -46,6 +46,7 @@ _TG_MEDIA_SESSION_LOCKS = {}
 _TG_CDN_SESSIONS = {}
 _TG_BOT_INFLIGHT = {}      # id(client) -> active GetFile count (naturally isolated per bot pool)
 _TG_BOT_COOLDOWN = {}      # id(client) -> monotonic timestamp until healthy
+_TG_POOL_ACTIVE = {}       # tuple(sorted(id(c))) -> active bulk stream count per bot pool
 _TG_CLIENT_DC_MAP = {}     # id(client) -> home Telegram DC ID
 _TG_BOT_RR = [0]
 _TG_FILE_LOC_CACHE = {}
@@ -571,14 +572,10 @@ async def parallel_stream_generator(
     if not working_pool:
         working_pool = [fallback_client] if (fallback_client and hasattr(fallback_client, "get_messages")) else [app]
 
-    # Direct full-usage scaling: 3 sockets/DC x 2/socket = 6 per bot (2 bots -> parallel=12)
     n_pool = max(1, len(working_pool))
-    max_parallel = n_pool * _tg_sockets_per_dc() * _tg_per_socket()
     bulk_chunk_sz = max(65536, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or 524288)))
 
-    if total_length >= 512 * 1024:
-        logger.info(f"⚡ [TG RAW] chat={chat_id} bots={n_pool} parallel={max_parallel} bytes={total_length}")
-    else:
+    if total_length < 512 * 1024:
         logger.debug(f"⚡ [TG RAW] probe chat={chat_id} bots={n_pool} bytes={total_length}")
 
     range_start = int(start_byte)
@@ -694,6 +691,19 @@ async def parallel_stream_generator(
             yield data
         return
 
+    # Load-aware dynamic parallelism (isolated per bot pool: Music vs Stremio/Theater)
+    pool_key = tuple(sorted(id(c) for c in working_pool))
+    active_streams = _TG_POOL_ACTIVE.get(pool_key, 0) + 1
+    _TG_POOL_ACTIVE[pool_key] = active_streams
+    pool_budget = n_pool * _tg_sockets_per_dc() * _tg_per_socket()
+    max_parallel = max(2, pool_budget // active_streams)
+
+    if total_length >= 512 * 1024:
+        logger.info(
+            f"⚡ [TG RAW] chat={chat_id} bots={n_pool} active={active_streams} "
+            f"parallel={max_parallel} bytes={total_length}"
+        )
+
     # Bounded-queue producer (no RAM budget deadlock, clean immediate cancellation)
     q_size = max(4, max_parallel)
     buf_extra = max(6, max_parallel)
@@ -773,6 +783,11 @@ async def parallel_stream_generator(
                 break
             yield chunk_bytes
     finally:
+        rem_active = _TG_POOL_ACTIVE.get(pool_key, 1) - 1
+        if rem_active > 0:
+            _TG_POOL_ACTIVE[pool_key] = rem_active
+        else:
+            _TG_POOL_ACTIVE.pop(pool_key, None)
         if not producer_task.done():
             producer_task.cancel()
             try:
