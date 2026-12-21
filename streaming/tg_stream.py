@@ -53,13 +53,12 @@ _TG_FILE_LOC_CACHE_MAX = 4096
 import os
 
 _TG_MEDIA_SESSION_POOLS = {}   # (id(client), dc_id) -> list[_TgSession]
-_TG_SESS_SEMS = {}             # id(sess) -> asyncio.Semaphore (per TCP socket)
 _TG_SESS_INFLIGHT = {}         # id(sess) -> active + queued GetFile count
 _TG_SESS_TIMEOUT_STREAK = {}   # id(sess) -> consecutive timeout count
 
 
 def _tg_sockets_per_dc() -> int:
-    return max(1, int(os.environ.get("TG_SOCKETS_PER_DC", "2") or 2))
+    return max(1, int(os.environ.get("TG_SOCKETS_PER_DC", "3") or 3))
 
 
 def _tg_per_socket() -> int:
@@ -67,16 +66,14 @@ def _tg_per_socket() -> int:
 
 
 def _tg_sess_sem(sess) -> asyncio.Semaphore:
-    sid = id(sess)
-    sem = _TG_SESS_SEMS.get(sid)
+    sem = getattr(sess, "_tg_sem", None)
     if sem is None:
         sem = asyncio.Semaphore(_tg_per_socket())
-        _TG_SESS_SEMS[sid] = sem
+        sess._tg_sem = sem
     return sem
 
 
 def _tg_cleanup_sess(sid: int):
-    _TG_SESS_SEMS.pop(sid, None)
     _TG_SESS_INFLIGHT.pop(sid, None)
     _TG_SESS_TIMEOUT_STREAK.pop(sid, None)
 
@@ -102,8 +99,78 @@ async def _tg_safe_stop_session(sess):
         pass
 
 
+async def _tg_open_one_media_session(client, dc_id: int):
+    """Creates and authorizes a single media TCP session for dc_id."""
+    current_dc = int(await client.storage.dc_id())
+    _TG_CLIENT_DC_MAP[id(client)] = current_dc
+    test_mode = await client.storage.test_mode()
+
+    need_export = (dc_id != current_dc)
+    if not need_export:
+        auth_key = await client.storage.auth_key()
+    else:
+        auth_key = await asyncio.wait_for(_TgAuth(client, dc_id, test_mode).create(), timeout=15.0)
+
+    sess = _TgSession(client, dc_id, auth_key, test_mode, is_media=True)
+    sess.no_updates = True
+    sess.timeout = 30
+    sess.sleep_threshold = 60
+    try:
+        await asyncio.wait_for(sess.start(), timeout=15.0)
+        if need_export:
+            send_fn = getattr(sess, "send", None) or sess.invoke
+            for _ in range(6):
+                try:
+                    exported = await asyncio.wait_for(
+                        client.invoke(_tg_raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
+                        timeout=12.0,
+                    )
+                    await asyncio.wait_for(
+                        send_fn(
+                            _tg_raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)
+                        ),
+                        timeout=12.0,
+                    )
+                    break
+                except (_TgFloodWait, _TgFloodPremiumWait) as fw:
+                    if fw.value > 15:
+                        raise
+                    await asyncio.sleep(fw.value + 0.5)
+                except _TgAuthBytesInvalid:
+                    await asyncio.sleep(0.5)
+                except OSError:
+                    await asyncio.sleep(1.0)
+            else:
+                raise RuntimeError(f"Failed to import auth for DC {dc_id}")
+        return sess
+    except Exception:
+        await _tg_safe_stop_session(sess)
+        raise
+
+
+async def _tg_topup_media_pool(client, dc_id: int, target_n: int):
+    """Opens extra sibling DC sockets in the background without blocking active chunks."""
+    pkey = (id(client), dc_id)
+    lock = _TG_MEDIA_SESSION_LOCKS.setdefault(pkey, asyncio.Lock())
+    if lock.locked():
+        return
+    async with lock:
+        pool = _TG_MEDIA_SESSION_POOLS.setdefault(pkey, [])
+        pool[:] = [s for s in pool if _tg_session_alive(s)]
+        while len(pool) < target_n and getattr(client, "is_connected", False):
+            try:
+                sess = await _tg_open_one_media_session(client, dc_id)
+                pool.append(sess)
+            except Exception:
+                break
+        if pool:
+            sessions = getattr(client, "media_sessions", None)
+            if isinstance(sessions, dict):
+                sessions[dc_id] = pool[0]
+
+
 async def _tg_get_media_session(client, dc_id: int):
-    """Pooled DC media sessions (2–3 sockets per bot per DC), picking the least-busy socket."""
+    """Pooled DC media sessions (3+ sockets per bot per DC), picking the least-busy socket."""
     if not getattr(client, "is_connected", False):
         await asyncio.wait_for(client.connect(), timeout=15.0)
 
@@ -114,15 +181,22 @@ async def _tg_get_media_session(client, dc_id: int):
 
     pkey = (id(client), dc_id)
     target_n = _tg_sockets_per_dc()
-    pool = _TG_MEDIA_SESSION_POOLS.get(pkey)
-    if pool:
-        alive = [s for s in pool if _tg_session_alive(s)]
-        if len(alive) >= target_n:
-            return min(alive, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
+    pool = _TG_MEDIA_SESSION_POOLS.setdefault(pkey, [])
 
+    # Adopt the prewarmed socket from server.py so it never leaks
+    prewarmed = sessions.get(dc_id)
+    if _tg_session_alive(prewarmed) and prewarmed not in pool:
+        pool.append(prewarmed)
+
+    alive = [s for s in pool if _tg_session_alive(s)]
+    if alive:
+        if len(alive) < target_n:
+            asyncio.create_task(_tg_topup_media_pool(client, dc_id, target_n))
+        return min(alive, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
+
+    # Cold start: open socket #1 immediately, then top up sibling sockets in background
     lock = _TG_MEDIA_SESSION_LOCKS.setdefault(pkey, asyncio.Lock())
     async with lock:
-        pool = _TG_MEDIA_SESSION_POOLS.setdefault(pkey, [])
         alive = []
         for s in pool:
             if _tg_session_alive(s):
@@ -132,64 +206,14 @@ async def _tg_get_media_session(client, dc_id: int):
                 asyncio.create_task(_tg_safe_stop_session(s))
         pool[:] = alive
 
-        if len(pool) >= target_n:
-            sessions[dc_id] = pool[0]
-            return min(pool, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
-
-        current_dc = await client.storage.dc_id()
-        _TG_CLIENT_DC_MAP[id(client)] = int(current_dc)
-        test_mode = await client.storage.test_mode()
-
-        # Home DC reuses storage auth_key; remote DCs get a distinct auth_key per socket
-        home_auth_key = await client.storage.auth_key() if dc_id == current_dc else None
-
-        while len(pool) < target_n:
-            need_export = False
-            if home_auth_key:
-                auth_key = home_auth_key
-            else:
-                auth_key = await asyncio.wait_for(_TgAuth(client, dc_id, test_mode).create(), timeout=15.0)
-                need_export = (dc_id != current_dc)
-
-            sess = _TgSession(client, dc_id, auth_key, test_mode, is_media=True)
-            sess.no_updates = True
-            sess.timeout = 30
-            sess.sleep_threshold = 60
-            try:
-                await asyncio.wait_for(sess.start(), timeout=15.0)
-                if need_export:
-                    send_fn = getattr(sess, "send", None) or sess.invoke
-                    for _ in range(6):
-                        try:
-                            exported = await asyncio.wait_for(
-                                client.invoke(_tg_raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
-                                timeout=12.0,
-                            )
-                            await asyncio.wait_for(
-                                send_fn(
-                                    _tg_raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)
-                                ),
-                                timeout=12.0,
-                            )
-                            break
-                        except _TgAuthBytesInvalid:
-                            await asyncio.sleep(0.5)
-                        except OSError:
-                            await asyncio.sleep(1.0)
-                    else:
-                        raise RuntimeError(f"Failed to import auth for DC {dc_id}")
-                    base_auth_key = auth_key
-            except Exception:
-                await _tg_safe_stop_session(sess)
-                if pool:
-                    # Keep working with already-open sockets instead of failing the stream
-                    break
-                raise
+        if not pool:
+            sess = await _tg_open_one_media_session(client, dc_id)
             pool.append(sess)
+            sessions[dc_id] = sess
 
-        sessions[dc_id] = pool[0]
-        return min(pool, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
-
+    if len(pool) < target_n:
+        asyncio.create_task(_tg_topup_media_pool(client, dc_id, target_n))
+    return min(pool, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
 
 async def tg_keepalive_client_media(client, warm_home: bool = False):
     """Pings idle DC media sockets on Music Bots so NAT/DC5 never silently drops them."""
@@ -675,7 +699,7 @@ async def parallel_stream_generator(
 
     # Bounded-queue producer (no RAM budget deadlock, clean immediate cancellation)
     q_size = max(4, max_parallel)
-    buf_extra = 4
+    buf_extra = max(6, max_parallel)
     total_units = len(units)
     max_in_memory = max_parallel + buf_extra
     q = asyncio.Queue(maxsize=q_size)
