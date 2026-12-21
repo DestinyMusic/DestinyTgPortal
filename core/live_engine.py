@@ -128,13 +128,19 @@ async def watcher_worker_loop(wid_str):
 
             processed_successfully = False
 
-            # 🟢 Determine Uploader early so we can show it in the UI even if restricted
+            # 🟢 Determine Uploader early (least-loaded Task Bot via HyperUL load map)
             upload_client = app
             worker_bots = USER_TASK_BOTS.get(owner_id, [])
             if worker_bots:
                 connected_workers = [wb for wb in worker_bots if getattr(wb, "is_connected", False)]
                 if connected_workers:
-                    upload_client = connected_workers[int(time.time()) % len(connected_workers)]
+                    loads = globals().get("_HYPER_WORK_LOADS") or {}
+                    rr = int(msg.id) % len(connected_workers)
+                    best_i = min(
+                        range(len(connected_workers)),
+                        key=lambda i: (loads.get(id(connected_workers[i]), 0), (i - rr) % len(connected_workers)),
+                    )
+                    upload_client = connected_workers[best_i]
 
             # 🟢 Inject fetcher/uploader into DB for UI rendering
             await db.db.watchers.update_one(
