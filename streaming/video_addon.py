@@ -135,8 +135,70 @@ VIDEO_TAIL_CACHE = _VideoLRU(8 if _V_LOW_RAM else 16)
 VIDEO_PREWARM_TASKS = {}
 
 _VIDEO_CFG_LOCK = asyncio.Lock()
+_VIDEO_SYNC_LOCK = asyncio.Lock()
 _VIDEO_LIVE_INFLIGHT = set()
 _VIDEO_LIVE_SEM = asyncio.Semaphore(1 if _V_LOW_RAM else 2)
+_VIDEO_LIVE_QUEUE = {}          # dict[(chat_id, msg_id), tuple(client, msg, src_key)]
+_VIDEO_LIVE_LAST_TS = 0.0
+_VIDEO_LIVE_FLUSH_TASK = None
+_VIDEO_LIVE_DEBOUNCE_SEC = 25.0
+_VIDEO_LIVE_QUEUE_MAX = 150
+
+
+async def _v_sync_memory_async():
+    async with _VIDEO_SYNC_LOCK:
+        await asyncio.to_thread(_v_sync_memory_structures)
+
+
+def _v_is_system_busy_for_live() -> bool:
+    if VIDEO_STATE.get("scanning"):
+        return True
+    ms = globals().get("MUSIC_STATE")
+    if isinstance(ms, dict) and ms.get("scanning"):
+        return True
+    for gname in ("ACTIVE_TASK_OBJECTS", "EDITOR_ACTIVE_TASKS"):
+        d = globals().get(gname)
+        if isinstance(d, dict) and len(d) > 0:
+            return True
+    bt = globals().get("batch_temp")
+    active_map = getattr(bt, "ACTIVE_TASKS", None) if bt is not None else None
+    if isinstance(active_map, dict) and any(int(v or 0) > 0 for v in active_map.values()):
+        return True
+    tq = globals().get("TASK_QUEUE")
+    if isinstance(tq, dict) and any(bool(v) for v in tq.values()):
+        return True
+    wq = globals().get("WATCHER_QUEUES")
+    if isinstance(wq, dict) and any(hasattr(q, "empty") and not q.empty() for q in wq.values()):
+        return True
+    for mname in ("core.live_engine", "bot.plugins.downloader", "core.batch_engine"):
+        mod = sys.modules.get(mname)
+        if not mod:
+            continue
+        mwq = getattr(mod, "WATCHER_QUEUES", None)
+        if isinstance(mwq, dict) and any(hasattr(q, "empty") and not q.empty() for q in mwq.values()):
+            return True
+        mtq = getattr(mod, "TASK_QUEUE", None)
+        if isinstance(mtq, dict) and any(bool(v) for v in mtq.values()):
+            return True
+        mao = getattr(mod, "ACTIVE_TASK_OBJECTS", None)
+        if isinstance(mao, dict) and len(mao) > 0:
+            return True
+    return False
+
+
+def _v_cancel_live_queue(source_key: str = None):
+    global _VIDEO_LIVE_FLUSH_TASK
+    if source_key:
+        for k in [k for k, v in _VIDEO_LIVE_QUEUE.items() if v[2] == source_key]:
+            _VIDEO_LIVE_QUEUE.pop(k, None)
+            _VIDEO_LIVE_INFLIGHT.discard(_v_make_item_id(k[0], k[1]))
+        return
+    _VIDEO_LIVE_QUEUE.clear()
+    _VIDEO_LIVE_INFLIGHT.clear()
+    t = _VIDEO_LIVE_FLUSH_TASK
+    if t and not t.done():
+        t.cancel()
+    _VIDEO_LIVE_FLUSH_TASK = None
 _VIDEO_DEFAULT_ICON_BYTES = None
 _VIDEO_HTTP_SESSION = None
 _VIDEO_META_INFLIGHT = {}
@@ -607,7 +669,7 @@ def _v_strip_leading_prefixes(text: str) -> str:
             tok = m.group(0).strip()
             if tok[:1] in "[({【" and re.match(r"^(?:(?:19|20)\d{2}|\d{3,4}p|bluray|web|hdtv|hdrip)\b", stripped, re.I):
                 continue
-            if stripped and re.search(r"[A-Za-z]{2,}", stripped):
+            if stripped and re.search(r"[A-Za-z0-9]{2,}", stripped):
                 out = stripped
         if out == before:
             break
@@ -1425,12 +1487,12 @@ def _v_refresh_source_chat_set():
 
 
 def _v_rebuild_webdav_tree():
-    VIDEO_WEBDAV_MAP.clear()
-    VIDEO_WEBDAV_TREE.clear()
-    VIDEO_WEBDAV_DIR_LOOKUP.clear()
+    new_map = {}
+    new_tree = {}
+    new_dir_lookup = {}
 
     seen_names = {}
-    for item in VIDEO_INDEX:
+    for item in list(VIDEO_INDEX):
         src_dir = _v_get_source_folder(item.get("source_key"), item.get("chat_id"), item.get("sourceFolder"))
         mtype = (item.get("media_type") or "movie").lower()
         is_ani_mov = bool(item.get("is_anime_movie"))
@@ -1478,11 +1540,11 @@ def _v_rebuild_webdav_tree():
         item["_dav_filename"] = final_fname
 
         # Populate nested tree (dict of dicts -> list at leaf)
-        node = VIDEO_WEBDAV_TREE
+        node = new_tree
         acc = []
         for idx, seg in enumerate(path_parts):
             acc.append(seg)
-            VIDEO_WEBDAV_DIR_LOOKUP["/".join(x.lower() for x in acc)] = tuple(acc)
+            new_dir_lookup["/".join(x.lower() for x in acc)] = tuple(acc)
             if idx == len(path_parts) - 1:
                 node = node.setdefault(seg, [])
             else:
@@ -1491,9 +1553,12 @@ def _v_rebuild_webdav_tree():
 
         tid = str(item["id"])
         full_norm = "/".join(p.lower() for p in path_parts) + "/" + final_fname.lower()
-        VIDEO_WEBDAV_MAP[full_norm] = tid
-        VIDEO_WEBDAV_MAP.setdefault(final_fname.lower(), tid)
+        new_map[full_norm] = tid
+        new_map.setdefault(final_fname.lower(), tid)
 
+    VIDEO_WEBDAV_MAP.clear(); VIDEO_WEBDAV_MAP.update(new_map)
+    VIDEO_WEBDAV_TREE.clear(); VIDEO_WEBDAV_TREE.update(new_tree)
+    VIDEO_WEBDAV_DIR_LOOKUP.clear(); VIDEO_WEBDAV_DIR_LOOKUP.update(new_dir_lookup)
 
 def _v_normalize_lookup_id(raw_id: str) -> str:
     s = str(raw_id or "").strip()
@@ -1513,12 +1578,12 @@ def _v_normalize_lookup_id(raw_id: str) -> str:
 
 
 def _v_sync_memory_structures():
-    VIDEO_BY_ID.clear()
-    VIDEO_BY_CANONICAL.clear()
-    VIDEO_INDEXED_ZIP_MSGS.clear()
-    VIDEO_INDEXED_SPLIT_MSGS.clear()
+    new_by_id = {}
+    new_by_canonical = {}
+    new_zip_msgs = set()
+    new_split_msgs = set()
     src_cats = {str(s.get("key") or ""): (s.get("category") or "auto") for s in (VIDEO_STATE.get("config") or {}).get("sources", [])}
-    for item in VIDEO_INDEX:
+    for item in list(VIDEO_INDEX):
         iid = str(item["id"])
         item["id"] = iid
         for _fld in ("title", "clean_title", "fileName", "sourceFolder"):
@@ -1527,14 +1592,14 @@ def _v_sync_memory_structures():
         _v_refine_media_type(item, src_cats.get(str(item.get("source_key") or ""), "auto"))
         chat_i = int(item.get("chat_id") or 0)
         if item.get("is_zip_entry") and chat_i and item.get("msg_id"):
-            VIDEO_INDEXED_ZIP_MSGS.add((chat_i, int(item["msg_id"])))
+            new_zip_msgs.add((chat_i, int(item["msg_id"])))
         for p in (item.get("zip_parts") or []):
             if chat_i and p.get("msg_id"):
-                VIDEO_INDEXED_SPLIT_MSGS.add((chat_i, int(p["msg_id"])))
+                new_split_msgs.add((chat_i, int(p["msg_id"])))
 
         cid = _v_normalize_lookup_id(item.get("canonical_id") or f"destiny_m_{iid}")
         item["canonical_id"] = cid
-        VIDEO_BY_ID[iid] = item
+        new_by_id[iid] = item
         for key_id in dict.fromkeys([
             cid,
             _v_normalize_lookup_id(item["imdb_id"]) if item.get("imdb_id") else None,
@@ -1543,15 +1608,15 @@ def _v_sync_memory_structures():
             f"anilist:{item['anilist_id']}" if item.get("anilist_id") else None,
         ]):
             if key_id:
-                VIDEO_BY_CANONICAL.setdefault(key_id, []).append(item)
-    VIDEO_SUB_BY_ID.clear()
-    VIDEO_SUBS_BY_CANONICAL.clear()
-    for sub in VIDEO_SUBTITLES:
+                new_by_canonical.setdefault(key_id, []).append(item)
+    new_sub_by_id = {}
+    new_subs_by_canonical = {}
+    for sub in list(VIDEO_SUBTITLES):
         sid = str(sub["id"])
         sub["id"] = sid
         if sub.get("fileName") and _V_PCT_RE.search(str(sub["fileName"])):
             sub["fileName"] = _v_decode_percent(sub["fileName"])
-        VIDEO_SUB_BY_ID[sid] = sub
+        new_sub_by_id[sid] = sub
         for k in dict.fromkeys([
             _v_normalize_lookup_id(sub["canonical_id"]) if sub.get("canonical_id") else None,
             _v_normalize_lookup_id(sub["imdb_id"]) if sub.get("imdb_id") else None,
@@ -1560,7 +1625,18 @@ def _v_sync_memory_structures():
             f"anilist:{sub['anilist_id']}" if sub.get("anilist_id") else None,
         ]):
             if k:
-                VIDEO_SUBS_BY_CANONICAL.setdefault(str(k), []).append(sub)
+                new_subs_by_canonical.setdefault(str(k), []).append(sub)
+
+    VIDEO_BY_ID.update(new_by_id)
+    for stale_k in list(VIDEO_BY_ID.keys() - new_by_id.keys()):
+        VIDEO_BY_ID.pop(stale_k, None)
+    VIDEO_BY_CANONICAL.clear(); VIDEO_BY_CANONICAL.update(new_by_canonical)
+    VIDEO_INDEXED_ZIP_MSGS.clear(); VIDEO_INDEXED_ZIP_MSGS.update(new_zip_msgs)
+    VIDEO_INDEXED_SPLIT_MSGS.clear(); VIDEO_INDEXED_SPLIT_MSGS.update(new_split_msgs)
+    VIDEO_SUB_BY_ID.update(new_sub_by_id)
+    for stale_k in list(VIDEO_SUB_BY_ID.keys() - new_sub_by_id.keys()):
+        VIDEO_SUB_BY_ID.pop(stale_k, None)
+    VIDEO_SUBS_BY_CANONICAL.clear(); VIDEO_SUBS_BY_CANONICAL.update(new_subs_by_canonical)
     _v_rebuild_webdav_tree()
 
 # ------------------------------------------------------------------------------
@@ -2478,7 +2554,7 @@ async def _v_consolidate_existing_splits():
     if updated_anchors:
         await db.bulk_upsert_video_items(updated_anchors)
 
-    _v_sync_memory_structures()
+    await _v_sync_memory_async()
     cfg = VIDEO_STATE.get("config") or {}
     for s in cfg.get("sources", []):
         _v_recalc_source_counts(s)
@@ -2652,7 +2728,7 @@ async def _v_repair_existing_part_videos():
                 # Deduplicate by id before bulk upsert
                 dedup = {d["id"]: d for d in to_upsert}
                 await db.bulk_upsert_video_items(list(dedup.values()))
-            _v_sync_memory_structures()
+            await _v_sync_memory_async()
             cfg = VIDEO_STATE.get("config") or {}
             for s in cfg.get("sources", []):
                 _v_recalc_source_counts(s)
@@ -2782,7 +2858,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                 _v_recalc_source_counts(src)
                 await _video_save_config_safe()
                 if had_new:
-                    _v_sync_memory_structures()
+                    await _v_sync_memory_async()
                     _v_trim_ram()
                 processed = 0
                 await asyncio.sleep(0.05)
@@ -2796,7 +2872,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
         src["completed"] = not VIDEO_STATE["stop_requested"]
         src["status"] = "paused" if VIDEO_STATE["stop_requested"] else "completed"
         await _video_save_config_safe()
-        _v_sync_memory_structures()
+        await _v_sync_memory_async()
         await _v_consolidate_existing_splits()
     except asyncio.CancelledError:
         if batch_upsert:
@@ -2807,7 +2883,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
         src["completed"] = False
         src["status"] = "paused"
         await _video_save_config_safe()
-        _v_sync_memory_structures()
+        await _v_sync_memory_async()
         raise
     except Exception as exc:
         if batch_upsert:
@@ -2838,7 +2914,7 @@ async def run_video_scan_queue(mode: str = "resume", target_source_key=None):
         stored = await db.get_all_video_items()
         if stored:
             VIDEO_INDEX[:] = stored
-            _v_sync_memory_structures()
+            await _v_sync_memory_async()
 
     cfg["scan_wanted"] = True
     if target_source_key:
@@ -2895,7 +2971,17 @@ async def run_video_scan_queue(mode: str = "resume", target_source_key=None):
     return {"status": "success", "message": f"Cinema scan started ({mode}) for {len(queue)} source(s)."}
 
 
-async def stop_video_scan(preserve_resume=False):
+async def stop_video_scan(preserve_resume=False, target_source_key=None):
+    _v_cancel_live_queue(source_key=target_source_key)
+    cfg = VIDEO_STATE.get("config") or {}
+    if target_source_key and VIDEO_STATE.get("active_source_key") != target_source_key:
+        for s in cfg.get("sources", []):
+            if s.get("key") == target_source_key:
+                s["status"] = "paused"
+                s["completed"] = False
+        await _video_save_config_safe(cfg)
+        return {"status": "success", "message": f"Source paused ({target_source_key})."}
+
     VIDEO_STATE["stop_requested"] = True
     task = VIDEO_STATE.get("scan_task")
     if task and not task.done():
@@ -2904,12 +2990,11 @@ async def stop_video_scan(preserve_resume=False):
             await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
         except Exception:
             pass
-    cfg = VIDEO_STATE.get("config") or {}
     if not preserve_resume:
         cfg["scan_wanted"] = False
         cfg.pop("scan_target_key", None)
     for s in cfg.get("sources", []):
-        if s.get("status") == "scanning":
+        if s.get("status") == "scanning" or (target_source_key and s.get("key") == target_source_key):
             s["status"] = "paused"
             s["completed"] = False
     await _video_save_config_safe(cfg)
@@ -2949,17 +3034,6 @@ async def _video_re_enrich_unmatched():
                             item["season"] = reparsed["season"]
                             item["episode"] = reparsed["episode"]
                             item["episode_end"] = reparsed["episode_end"]
-                src_cat = next((s.get("category") or "auto" for s in (VIDEO_STATE.get("config") or {}).get("sources", []) if s.get("key") == item.get("source_key")), "auto")
-                if item.get("fileName"):
-                    reparsed = _video_parse_release_info(item["fileName"], source_category=src_cat)
-                    if _v_score_parsed_candidate(reparsed, item["fileName"], is_caption=False) > 0:
-                        item["clean_title"] = reparsed["clean_title"]
-                        if reparsed.get("year"):
-                            item["year"] = reparsed["year"]
-                        if reparsed.get("season") is not None and item.get("season") is None:
-                            item["season"] = reparsed["season"]
-                            item["episode"] = reparsed["episode"]
-                            item["episode_end"] = reparsed["episode_end"]
                 VIDEO_STATE["current_item"] = f"TMDB/AniList {idx}/{len(targets)} • {item.get('clean_title', '')[:45]}"
                 meta = await _resolve_video_metadata(
                     item.get("clean_title") or item.get("title") or "",
@@ -2982,7 +3056,7 @@ async def _video_re_enrich_unmatched():
             for s in (VIDEO_STATE.get("config") or {}).get("sources", []):
                 _v_recalc_source_counts(s)
             await _video_save_config_safe()
-            _v_sync_memory_structures()
+            await _v_sync_memory_async()
         finally:
             if VIDEO_STATE.get("scan_task") is my_task:
                 VIDEO_STATE["scanning"] = False
@@ -2995,7 +3069,7 @@ async def _video_re_enrich_unmatched():
 
 async def _v_is_monitored_chat(_, __, message):
     cfg = VIDEO_STATE.get("config") or {}
-    if not cfg.get("enabled") or not cfg.get("auto_scan_new", True):
+    if not cfg.get("enabled") or not cfg.get("auto_scan_new", False):
         return False
     return bool(message.chat and message.chat.id in VIDEO_SOURCE_CHAT_IDS)
 
@@ -3003,20 +3077,147 @@ async def _v_is_monitored_chat(_, __, message):
 _is_video_source_filter = filters.create(_v_is_monitored_chat)
 
 
+async def _v_live_flush_worker():
+    global _VIDEO_LIVE_FLUSH_TASK
+    try:
+        while _VIDEO_LIVE_QUEUE:
+            # 1. Wait for quiet window after last burst message AND zero active DL/Batch/Watcher/Scan tasks
+            while _VIDEO_LIVE_QUEUE:
+                cfg = VIDEO_STATE.get("config") or {}
+                if not cfg.get("enabled") or not cfg.get("auto_scan_new", False):
+                    _VIDEO_LIVE_QUEUE.clear()
+                    _VIDEO_LIVE_INFLIGHT.clear()
+                    return
+                if _v_is_system_busy_for_live():
+                    await asyncio.sleep(5.0)
+                    continue
+                rem = _VIDEO_LIVE_DEBOUNCE_SEC - (time.monotonic() - _VIDEO_LIVE_LAST_TS)
+                if rem > 0:
+                    await asyncio.sleep(min(rem, 5.0))
+                    continue
+                break
+
+            if not _VIDEO_LIVE_QUEUE:
+                break
+
+            # 2. Drain batch in chronological msg_id order
+            batch_keys = sorted(_VIDEO_LIVE_QUEUE.keys(), key=lambda k: k[1])
+            batch = [(k, _VIDEO_LIVE_QUEUE.pop(k)) for k in batch_keys]
+            cfg = VIDEO_STATE.get("config") or {}
+            src_by_key = {s.get("key"): s for s in cfg.get("sources", [])}
+            touched_srcs = []
+            upsert_items = []
+            added_subs = 0
+
+            async with _VIDEO_LIVE_SEM:
+                for (chat_id, msg_id), (client, message, skey) in batch:
+                    iid = _v_make_item_id(chat_id, msg_id)
+                    try:
+                        if not cfg.get("enabled") or not cfg.get("auto_scan_new", False):
+                            break
+                        if _v_is_system_busy_for_live():
+                            # Re-queue unprocessed item and pause until DL/Watch finishes
+                            _VIDEO_LIVE_QUEUE[(chat_id, msg_id)] = (client, message, skey)
+                            continue
+                        matched_src = src_by_key.get(skey)
+                        if not matched_src or not matched_src.get("enabled", True) or matched_src.get("status") == "paused":
+                            continue
+
+                        if _v_is_subtitle_message(message):
+                            sub_doc = await _v_parse_subtitle_message(
+                                message, chat_id, topic_id=matched_src.get("topic_id"),
+                                source_key=matched_src["key"], source_category=matched_src.get("category") or "auto",
+                            )
+                            if sub_doc:
+                                VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s["id"] != sub_doc["id"]]
+                                VIDEO_SUBTITLES.append(sub_doc)
+                                await db.upsert_video_subtitle(sub_doc)
+                                added_subs += 1
+                            continue
+
+                        if _v_is_zip_message(message):
+                            if (chat_id, msg_id) in VIDEO_INDEXED_ZIP_MSGS or (chat_id, msg_id) in VIDEO_INDEXED_SPLIT_MSGS:
+                                continue
+                            z_items = await _v_parse_zip_message(
+                                message, client, chat_id, topic_id=matched_src.get("topic_id"),
+                                source_key=matched_src["key"], source_category=matched_src.get("category") or "auto",
+                            )
+                            if not z_items:
+                                continue
+                            VIDEO_INDEXED_ZIP_MSGS.add((chat_id, msg_id))
+                            for zi in z_items:
+                                if zi.get("zip_parts"):
+                                    await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
+                                if zi["id"] in VIDEO_BY_ID:
+                                    VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != zi["id"]]
+                                VIDEO_INDEX.insert(0, zi)
+                                VIDEO_BY_ID[zi["id"]] = zi
+                                upsert_items.append(_v_strip_internal(zi))
+                            if msg_id > int(matched_src.get("highest_msg_id") or 0):
+                                matched_src["highest_msg_id"] = msg_id
+                            touched_srcs.append(matched_src)
+                            continue
+
+                        if iid in VIDEO_BY_ID or (chat_id, msg_id) in VIDEO_INDEXED_SPLIT_MSGS:
+                            continue
+                        item = await _v_parse_video_message(
+                            message, chat_id, topic_id=matched_src.get("topic_id"),
+                            source_key=matched_src["key"], source_category=matched_src.get("category") or "auto", client=client,
+                        )
+                        if not item:
+                            continue
+                        if item.get("zip_parts"):
+                            await _v_purge_stale_split_docs(chat_id, item["msg_id"], item["zip_parts"])
+                        VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != item["id"]]
+                        VIDEO_INDEX.insert(0, item)
+                        VIDEO_BY_ID[item["id"]] = item
+                        upsert_items.append(_v_strip_internal(item))
+                        if msg_id > int(matched_src.get("highest_msg_id") or 0):
+                            matched_src["highest_msg_id"] = msg_id
+                        touched_srcs.append(matched_src)
+                        await asyncio.sleep(0.05)
+                    except Exception as e:
+                        logger.warning(f"[VideoAddon] Live batch error on #{msg_id}: {e}")
+                    finally:
+                        if (chat_id, msg_id) not in _VIDEO_LIVE_QUEUE:
+                            _VIDEO_LIVE_INFLIGHT.discard(iid)
+
+            if upsert_items or added_subs:
+                if upsert_items:
+                    await db.bulk_upsert_video_items(upsert_items)
+                seen_k = set()
+                for s in touched_srcs:
+                    if s["key"] not in seen_k:
+                        seen_k.add(s["key"])
+                        _v_recalc_source_counts(s)
+                await _v_sync_memory_async()
+                await _video_save_config_safe(cfg)
+                logger.info(f"🎬 [VideoAddon] Live-indexed {len(upsert_items)} video(s), {added_subs} sub(s) after idle quiet window.")
+    except asyncio.CancelledError:
+        pass
+    finally:
+        if _VIDEO_LIVE_FLUSH_TASK is asyncio.current_task():
+            _VIDEO_LIVE_FLUSH_TASK = None
+        if _VIDEO_LIVE_QUEUE and (VIDEO_STATE.get("config") or {}).get("auto_scan_new", False):
+            _VIDEO_LIVE_FLUSH_TASK = asyncio.create_task(_v_live_flush_worker())
+
+
 async def _video_realtime_handler(client, message):
-    iid = None
+    global _VIDEO_LIVE_LAST_TS, _VIDEO_LIVE_FLUSH_TASK
     try:
         cfg = VIDEO_STATE.get("config") or {}
-        if not cfg.get("enabled") or not cfg.get("auto_scan_new", True):
+        if not cfg.get("enabled") or not cfg.get("auto_scan_new", False):
+            return
+        if not message.chat:
             return
         is_zip = _v_is_zip_message(message)
         is_sub = _v_is_subtitle_message(message)
-        if not message.chat or (not is_zip and not is_sub and not _v_is_video_message(message)):
+        if not is_zip and not is_sub and not _v_is_video_message(message):
             return
         chat_id = int(message.chat.id)
         matched_src = None
         for src in cfg.get("sources", []):
-            if not src.get("enabled", True) or int(src.get("chat_id", 0)) != chat_id:
+            if not src.get("enabled", True) or src.get("status") == "paused" or int(src.get("chat_id", 0)) != chat_id:
                 continue
             if ("_msg_matches_topic" not in globals()) or _msg_matches_topic(message, src.get("topic_id")):
                 matched_src = src
@@ -3026,71 +3227,16 @@ async def _video_realtime_handler(client, message):
 
         iid = _v_make_item_id(chat_id, message.id)
         if iid in VIDEO_BY_ID or iid in _VIDEO_LIVE_INFLIGHT:
-            iid = None
+            return
+        if len(_VIDEO_LIVE_QUEUE) >= _VIDEO_LIVE_QUEUE_MAX:
             return
         _VIDEO_LIVE_INFLIGHT.add(iid)
-
-        async with _VIDEO_LIVE_SEM:
-            if is_sub:
-                sub_doc = await _v_parse_subtitle_message(
-                    message, chat_id, topic_id=matched_src.get("topic_id"),
-                    source_key=matched_src["key"], source_category=matched_src.get("category") or "auto",
-                )
-                if sub_doc:
-                    VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s["id"] != sub_doc["id"]]
-                    VIDEO_SUBTITLES.append(sub_doc)
-                    _v_sync_memory_structures()
-                    await db.upsert_video_subtitle(sub_doc)
-                return
-
-            if is_zip:
-                if (chat_id, int(message.id)) in VIDEO_INDEXED_ZIP_MSGS or (chat_id, int(message.id)) in VIDEO_INDEXED_SPLIT_MSGS:
-                    return
-                z_items = await _v_parse_zip_message(
-                    message, client, chat_id, topic_id=matched_src.get("topic_id"),
-                    source_key=matched_src["key"], source_category=matched_src.get("category") or "auto",
-                )
-                if not z_items:
-                    return
-                VIDEO_INDEXED_ZIP_MSGS.add((chat_id, int(message.id)))
-                for zi in z_items:
-                    if zi.get("zip_parts"):
-                        await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
-                    if zi["id"] in VIDEO_BY_ID:
-                        VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != zi["id"]]
-                    VIDEO_INDEX.insert(0, zi)
-                if message.id > int(matched_src.get("highest_msg_id") or 0):
-                    matched_src["highest_msg_id"] = int(message.id)
-                _v_recalc_source_counts(matched_src)
-                _v_sync_memory_structures()
-                await db.bulk_upsert_video_items([_v_strip_internal(z) for z in z_items])
-                await _video_save_config_safe(cfg)
-                logger.info(f"🎬 [VideoAddon] Live-indexed {len(z_items)} video(s) from ZIP in {matched_src['title']}")
-                return
-
-            item = await _v_parse_video_message(
-                message, chat_id, topic_id=matched_src.get("topic_id"),
-                source_key=matched_src["key"], source_category=matched_src.get("category") or "auto", client=client,
-            )
-            if not item:
-                return
-            if item.get("zip_parts"):
-                await _v_purge_stale_split_docs(chat_id, item["msg_id"], item["zip_parts"])
-            VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != item["id"]]
-            VIDEO_INDEX.insert(0, item)
-            if message.id > int(matched_src.get("highest_msg_id") or 0):
-                matched_src["highest_msg_id"] = int(message.id)
-            _v_recalc_source_counts(matched_src)
-            _v_sync_memory_structures()
-            await db.upsert_video_item(_v_strip_internal(item))
-            await _video_save_config_safe(cfg)
-            logger.info(f"🎬 [VideoAddon] Live-indexed from {matched_src['title']}: {item.get('title')}")
+        _VIDEO_LIVE_QUEUE[(chat_id, int(message.id))] = (client, message, matched_src["key"])
+        _VIDEO_LIVE_LAST_TS = time.monotonic()
+        if _VIDEO_LIVE_FLUSH_TASK is None or _VIDEO_LIVE_FLUSH_TASK.done():
+            _VIDEO_LIVE_FLUSH_TASK = asyncio.create_task(_v_live_flush_worker())
     except Exception as e:
-        logger.warning(f"[VideoAddon] Live handler error: {e}")
-    finally:
-        if iid:
-            _VIDEO_LIVE_INFLIGHT.discard(iid)
-
+        logger.warning(f"[VideoAddon] Live enqueue error: {e}")
 
 async def _v_bind_listeners():
     clients = [app]
@@ -3129,7 +3275,7 @@ async def init_video_addon_service():
         cfg["sources"] = []
         changed = True
     if "auto_scan_new" not in cfg:
-        cfg["auto_scan_new"] = True
+        cfg["auto_scan_new"] = False
         changed = True
     if "anilist_enabled" not in cfg:
         cfg["anilist_enabled"] = True
@@ -4414,7 +4560,7 @@ async def _api_video_get_config(request):
         "kitsu_enabled": bool(cfg.get("kitsu_enabled", True)),
         "jikan_enabled": bool(cfg.get("jikan_enabled", True)),
         "mdl_enabled": bool(cfg.get("mdl_enabled", True)),
-        "auto_scan_new": bool(cfg.get("auto_scan_new", True)),
+        "auto_scan_new": bool(cfg.get("auto_scan_new", False)),
         "stream_formatter": cfg.get("stream_formatter") or "gdrive",
         "auto_catalogs_enabled": bool(cfg.get("auto_catalogs_enabled", True)),
         "subtitles_count": len(VIDEO_SUBTITLES),
@@ -4492,7 +4638,9 @@ async def _api_video_save_settings(request):
     cfg["addon_name"] = str(data.get("addon_name") or cfg.get("addon_name") or "Destiny TG").strip()[:32] or "Destiny TG"
     cfg["url_secret"] = raw_secret or cfg.get("url_secret") or secrets.token_hex(6)
     cfg["public_url"] = str(data.get("public_url", "")).strip().rstrip("/")
-    cfg["auto_scan_new"] = bool(data.get("auto_scan_new", True))
+    cfg["auto_scan_new"] = bool(data.get("auto_scan_new", False))
+    if not cfg["auto_scan_new"]:
+        _v_cancel_live_queue()
     cfg["cinemeta_enabled"] = bool(data.get("cinemeta_enabled", True))
     cfg["anilist_enabled"] = bool(data.get("anilist_enabled", True))
     cfg["kitsu_enabled"] = bool(data.get("kitsu_enabled", True))
@@ -4532,10 +4680,11 @@ async def _api_video_save_settings(request):
                 VIDEO_SUBTITLES[:] = stored_subs
                 need_sync = True
         if need_sync:
-            _v_sync_memory_structures()
+            await _v_sync_memory_async()
         _v_refresh_source_chat_set()
         await _v_bind_listeners()
     else:
+        _v_cancel_live_queue()
         if VIDEO_STATE["scanning"]:
             await stop_video_scan()
         VIDEO_SOURCE_CHAT_IDS.clear()
@@ -4613,8 +4762,9 @@ async def _api_video_remove_source(request):
     key = str(data.get("key", "")).strip()
     delete_items = bool(data.get("delete_items", True))
 
+    _v_cancel_live_queue(source_key=key or None)
     if VIDEO_STATE.get("scanning") and (not key or VIDEO_STATE.get("active_source_key") == key):
-        await stop_video_scan()
+        await stop_video_scan(target_source_key=key or None)
 
     cfg = VIDEO_STATE.get("config") or await db.get_video_addon_config()
     VIDEO_STATE["config"] = cfg
@@ -4629,7 +4779,7 @@ async def _api_video_remove_source(request):
             VIDEO_TAIL_CACHE.delete(v["id"])
         VIDEO_INDEX[:] = [x for x in VIDEO_INDEX if x.get("source_key") != key]
         VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s.get("source_key") != key]
-        _v_sync_memory_structures()
+        await _v_sync_memory_async()
         await db.delete_video_items_by_source(key)
         await db.delete_video_subtitles_by_source(key)
 
@@ -4646,7 +4796,7 @@ async def _api_video_scan_control(request):
     VIDEO_STATE["owner_user_id"] = int(uid)
 
     if action == "stop":
-        return web.json_response(await stop_video_scan())
+        return web.json_response(await stop_video_scan(target_source_key=source_key))
     if action == "remeta":
         res = await _video_re_enrich_unmatched()
         return web.json_response(res, status=200 if res.get("status") != "error" else 400)
@@ -4687,6 +4837,7 @@ async def _api_video_backup_restore(request):
     uid = request["authenticated_user_id"]
     if not await db.is_user_admin(uid):
         return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    _v_cancel_live_queue()
     if VIDEO_STATE.get("scanning"):
         await stop_video_scan()
     data = await request.post()
@@ -4725,7 +4876,7 @@ async def _api_video_backup_restore(request):
         for i in range(0, len(clean), 500):
             await db.bulk_upsert_video_items(clean[i:i + 500])
         VIDEO_INDEX[:] = clean
-        _v_sync_memory_structures()
+        await _v_sync_memory_async()
         for s in (VIDEO_STATE.get("config") or {}).get("sources", []):
             _v_recalc_source_counts(s)
         await _video_save_config_safe()
@@ -4754,7 +4905,7 @@ async def _api_video_backup_restore(request):
             for i in range(0, len(clean_subs), 500):
                 await db.bulk_upsert_video_subtitles(clean_subs[i:i + 500])
             VIDEO_SUBTITLES[:] = clean_subs
-            _v_sync_memory_structures()
+            await _v_sync_memory_async()
 
     return web.json_response({"status": "success", "message": f"Restored {len(clean)} video item(s) & {len(VIDEO_SUBTITLES)} subtitle(s) into MongoDB!"})
 
