@@ -173,8 +173,13 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
     if worker_bots:
         connected_workers = [wb for wb in worker_bots if getattr(wb, "is_connected", False)]
         if connected_workers:
-            import random
-            upload_client = random.choice(connected_workers)
+            loads = globals().get("_HYPER_WORK_LOADS") or {}
+            rr = int(msgid) % len(connected_workers)
+            best_i = min(
+                range(len(connected_workers)),
+                key=lambda i: (loads.get(id(connected_workers[i]), 0), (i - rr) % len(connected_workers)),
+            )
+            upload_client = connected_workers[best_i]
 
     # 🟢 THE SPEED UPGRADE: Only make network calls if the bot hasn't cached the ID yet!
     if source_username and upload_client not in (client, acc):
@@ -195,7 +200,7 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
             if not c: return "Unknown"
             nm = getattr(c, "name", "Unknown")
             if "User_" in nm or "temp_acc_" in nm: return "👤 User Session"
-            if "worker_bot_" in nm: return f"🤖 Worker {nm.split('_')[-1]}"
+            if "worker_bot_" in nm or "task_bot_" in nm: return f"🤖 Worker {nm.split('_')[-1]}"
             if nm == "RestrictedBot": return "🤖 Main Bot"
             return f"🤖 {nm}"
         
