@@ -1112,6 +1112,8 @@
         }
         .srv-icon-btn:hover { transform: translateY(-1px); background: var(--surface-hover); }
         .srv-icon-btn.play { color: #10b981; border-color: rgba(16,185,129,0.38); background: rgba(16,185,129,0.1); }
+        .srv-icon-btn.pause { color: #fbbf24; border-color: rgba(245,158,11,0.38); background: rgba(245,158,11,0.12); }
+        .srv-icon-btn.pause:hover { background: #f59e0b; color: #fff; }
         .srv-icon-btn.rescan { color: #a78bfa; border-color: rgba(139,92,246,0.38); background: rgba(139,92,246,0.1); }
         .srv-icon-btn.del { color: #fb7185; border-color: rgba(239,68,68,0.38); background: rgba(239,68,68,0.1); }
         .srv-icon-btn.del:hover { background: #ef4444; color: #fff; }
@@ -3083,6 +3085,14 @@
                             <button type="button" class="primary-btn srv-inline-btn" onclick="addMusicSource()">➕ Add Source</button>
                         </div>
 
+                        <label class="srv-toggle-row" style="margin-bottom: 12px;">
+                            <div class="srv-toggle-meta">
+                                <div class="srv-toggle-title">⚡ Live Auto-Index (Idle-Only)</div>
+                                <div class="srv-toggle-desc">OFF = Manual Resume/Rescan only • ON = Auto-indexes after 25s quiet window when DL/Watchers are idle</div>
+                            </div>
+                            <span class="srv-switch"><input type="checkbox" id="music-auto-scan-quick" onchange="toggleMusicAutoScan(this.checked)"><span class="srv-slider"></span></span>
+                        </label>
+
                         <div id="music-sources-list" style="display: flex; flex-direction: column; gap: 10px;">
                             <div style="color: var(--subtext); font-size: 12px;">No sources added yet.</div>
                         </div>
@@ -3169,10 +3179,10 @@
                             </label>
                             <label class="srv-toggle-row">
                                 <div class="srv-toggle-meta">
-                                    <div class="srv-toggle-title">Auto-Scan Live Messages</div>
-                                    <div class="srv-toggle-desc">Index new audio files immediately when posted to monitored channels</div>
+                                    <div class="srv-toggle-title">Auto-Scan Live Messages (Idle-Only)</div>
+                                    <div class="srv-toggle-desc">Queues new uploads and indexes after 25s quiet window when no DL/Watcher tasks are active (OFF = manual only)</div>
                                 </div>
-                                <span class="srv-switch"><input type="checkbox" id="music-auto-scan" checked><span class="srv-slider"></span></span>
+                                <span class="srv-switch"><input type="checkbox" id="music-auto-scan"><span class="srv-slider"></span></span>
                             </label>
                             <label class="srv-toggle-row">
                                 <div class="srv-toggle-meta">
@@ -3303,6 +3313,14 @@
                             <input type="text" id="video-add-source-input" placeholder="-100123456, @movies_chan, -100999/42">
                             <button type="button" class="primary-btn srv-inline-btn" onclick="addVideoSource()">➕ Add Source</button>
                         </div>
+
+                        <label class="srv-toggle-row" style="margin-bottom: 12px;">
+                            <div class="srv-toggle-meta">
+                                <div class="srv-toggle-title">⚡ Live Auto-Index (Idle-Only)</div>
+                                <div class="srv-toggle-desc">OFF = Manual Resume/Rescan only • ON = Auto-indexes after 25s quiet window when DL/Watchers are idle</div>
+                            </div>
+                            <span class="srv-switch"><input type="checkbox" id="video-auto-scan-quick" onchange="toggleVideoAutoScan(this.checked)"><span class="srv-slider"></span></span>
+                        </label>
 
                         <div id="video-sources-list" style="display: flex; flex-direction: column; gap: 10px;">
                             <div style="color: var(--subtext); font-size: 12px;">No cinema sources added yet.</div>
@@ -3660,10 +3678,10 @@
                             </label>
                             <label class="srv-toggle-row">
                                 <div class="srv-toggle-meta">
-                                    <div class="srv-toggle-title">Auto-Scan Live Messages</div>
-                                    <div class="srv-toggle-desc">Index new movies, episodes, ZIPs, and subtitles as they arrive</div>
+                                    <div class="srv-toggle-title">Auto-Scan Live Messages (Idle-Only)</div>
+                                    <div class="srv-toggle-desc">Queues new uploads and indexes after 25s quiet window when no DL/Watcher tasks are active (OFF = manual only)</div>
                                 </div>
-                                <span class="srv-switch"><input type="checkbox" id="video-auto-scan" checked><span class="srv-slider"></span></span>
+                                <span class="srv-switch"><input type="checkbox" id="video-auto-scan"><span class="srv-slider"></span></span>
                             </label>
                             <label class="srv-toggle-row">
                                 <div class="srv-toggle-meta">
@@ -11470,14 +11488,22 @@
                 return;
             }
             list.innerHTML = sources.map(s => {
+                const isScanning = (s.key === activeKey || s.status === 'scanning');
+                const isPaused = (!isScanning && s.status === 'paused');
                 let badgeColor = '#94a3b8', statusTxt = `<span class="live-dot idle"></span>${_escHtml(s.status || 'idle')}`;
-                if (s.key === activeKey || s.status === 'scanning') { badgeColor = '#f59e0b'; statusTxt = `<span class="live-dot scan"></span>Scanning (msg #${s.resume_offset_id || 'start'})`; }
+                if (isScanning) { badgeColor = '#f59e0b'; statusTxt = `<span class="live-dot scan"></span>Scanning (msg #${s.resume_offset_id || 'start'})`; }
+                else if (isPaused) { badgeColor = '#38bdf8'; statusTxt = `<span class="live-dot info"></span>Paused @ #${s.resume_offset_id || 0} (Live OFF)`; }
                 else if (s.completed) { badgeColor = '#10b981'; statusTxt = `<span class="live-dot on"></span>Completed (up to #${s.resume_offset_id || s.highest_msg_id || 0})`; }
-                else if (s.status === 'paused') { badgeColor = '#38bdf8'; statusTxt = `<span class="live-dot info"></span>Paused @ #${s.resume_offset_id}`; }
                 else if (s.status === 'error') { badgeColor = '#ef4444'; statusTxt = `<span class="live-dot off"></span>Error: ${_escHtml(s.last_error || 'Check access')}`; }
 
                 const icon = s.topic_id ? '📂' : (s.chat_type === 'channel' ? '📢' : '👥');
                 const safeKey = _escHtml(s.key);
+                const playBtn = !isScanning
+                    ? `<button type="button" class="srv-icon-btn play" title="Resume / Check New" onclick="controlMusicScan('resume', '${safeKey}')">▶️</button>`
+                    : '';
+                const pauseBtn = !isPaused
+                    ? `<button type="button" class="srv-icon-btn pause" title="Pause Source (Stops Scan & Live Index)" onclick="controlMusicScan('stop', '${safeKey}')">⏸️</button>`
+                    : '';
                 return `
                     <div class="srv-src-card">
                         <div class="srv-src-head">
@@ -11486,7 +11512,8 @@
                                 <div class="srv-src-id">${safeKey}</div>
                             </div>
                             <div class="srv-src-actions">
-                                <button type="button" class="srv-icon-btn play" title="Resume / Check New" onclick="controlMusicScan('resume', '${safeKey}')">▶️</button>
+                                ${playBtn}
+                                ${pauseBtn}
                                 <button type="button" class="srv-icon-btn rescan" title="Rescan This Source" onclick="controlMusicScan('full', '${safeKey}')">🔄</button>
                                 <button type="button" class="srv-icon-btn del" title="Remove Source" onclick="removeMusicSource('${safeKey}')">🗑️</button>
                             </div>
@@ -11516,6 +11543,8 @@
                 }
                 document.getElementById('music-enabled').checked = Boolean(d.enabled);
                 document.getElementById('music-auto-scan').checked = Boolean(d.auto_scan_new);
+                const mQuickAuto = document.getElementById('music-auto-scan-quick');
+                if (mQuickAuto) mQuickAuto.checked = Boolean(d.auto_scan_new);
                 document.getElementById('music-auto-dedupe').checked = Boolean(d.auto_dedupe);
                 if (document.activeElement?.id !== 'music-secret-input') document.getElementById('music-secret-input').value = d.url_secret || '';
                 if (document.activeElement?.id !== 'music-public-url') document.getElementById('music-public-url').value = d.public_url || '';
@@ -11611,6 +11640,15 @@
             } catch (e) {
                 showToast('Failed to load Music Server status', 'error');
             }
+        }
+
+        async function toggleMusicAutoScan(enabled) {
+            const val = Boolean(enabled);
+            const mainEl = document.getElementById('music-auto-scan');
+            const quickEl = document.getElementById('music-auto-scan-quick');
+            if (mainEl) mainEl.checked = val;
+            if (quickEl) quickEl.checked = val;
+            await saveMusicSettings({ auto_scan_new: val });
         }
 
         async function saveMusicSettings(extra = {}) {
@@ -11742,14 +11780,22 @@
             }
             const catIcons = { movie: '🎬 MOVIES', series: '📺 SERIES', anime: '🎌 ANIME', asian_drama: '🎭 ASIAN DRAMAS', auto: '🤖 AUTO' };
             list.innerHTML = sources.map(s => {
+                const isScanning = (s.key === activeKey || s.status === 'scanning');
+                const isPaused = (!isScanning && s.status === 'paused');
                 let badgeColor = '#94a3b8', statusTxt = `<span class="live-dot idle"></span>${_escHtml(s.status || 'idle')}`;
-                if (s.key === activeKey || s.status === 'scanning') { badgeColor = '#f59e0b'; statusTxt = `<span class="live-dot scan"></span>Scanning (msg #${s.resume_offset_id || 'start'})`; }
+                if (isScanning) { badgeColor = '#f59e0b'; statusTxt = `<span class="live-dot scan"></span>Scanning (msg #${s.resume_offset_id || 'start'})`; }
+                else if (isPaused) { badgeColor = '#38bdf8'; statusTxt = `<span class="live-dot info"></span>Paused @ #${s.resume_offset_id || 0} (Live OFF)`; }
                 else if (s.completed) { badgeColor = '#10b981'; statusTxt = `<span class="live-dot on"></span>Completed (up to #${s.resume_offset_id || s.highest_msg_id || 0})`; }
-                else if (s.status === 'paused') { badgeColor = '#38bdf8'; statusTxt = `<span class="live-dot info"></span>Paused @ #${s.resume_offset_id}`; }
                 else if (s.status === 'error') { badgeColor = '#ef4444'; statusTxt = `<span class="live-dot off"></span>Error: ${_escHtml(s.last_error || 'Check access')}`; }
 
                 const catBadge = catIcons[s.category || 'auto'] || '🤖 AUTO';
                 const safeKey = _escHtml(s.key);
+                const playBtn = !isScanning
+                    ? `<button type="button" class="srv-icon-btn play" title="Resume / Check New" onclick="controlVideoScan('resume', '${safeKey}')">▶️</button>`
+                    : '';
+                const pauseBtn = !isPaused
+                    ? `<button type="button" class="srv-icon-btn pause" title="Pause Channel (Stops Scan & Live Index)" onclick="controlVideoScan('stop', '${safeKey}')">⏸️</button>`
+                    : '';
                 return `
                     <div class="srv-src-card">
                         <div class="srv-src-head">
@@ -11761,7 +11807,8 @@
                                 <div class="srv-src-id">${safeKey}</div>
                             </div>
                             <div class="srv-src-actions">
-                                <button type="button" class="srv-icon-btn play" title="Resume / Check New" onclick="controlVideoScan('resume', '${safeKey}')">▶️</button>
+                                ${playBtn}
+                                ${pauseBtn}
                                 <button type="button" class="srv-icon-btn rescan" title="Rescan This Channel" onclick="controlVideoScan('full', '${safeKey}')">🔄</button>
                                 <button type="button" class="srv-icon-btn del" title="Remove Channel" onclick="removeVideoSource('${safeKey}')">🗑️</button>
                             </div>
@@ -11789,6 +11836,8 @@
                 }
                 document.getElementById('video-enabled').checked = Boolean(d.enabled);
                 document.getElementById('video-auto-scan').checked = Boolean(d.auto_scan_new);
+                const vQuickAuto = document.getElementById('video-auto-scan-quick');
+                if (vQuickAuto) vQuickAuto.checked = Boolean(d.auto_scan_new);
                 document.getElementById('video-cinemeta-enabled').checked = Boolean(d.cinemeta_enabled);
                 document.getElementById('video-anilist-enabled').checked = Boolean(d.anilist_enabled);
                 document.getElementById('video-kitsu-enabled').checked = Boolean(d.kitsu_enabled);
@@ -11933,6 +11982,15 @@
             `;
         }
         renderStreamPresetPreview();
+
+        async function toggleVideoAutoScan(enabled) {
+            const val = Boolean(enabled);
+            const mainEl = document.getElementById('video-auto-scan');
+            const quickEl = document.getElementById('video-auto-scan-quick');
+            if (mainEl) mainEl.checked = val;
+            if (quickEl) quickEl.checked = val;
+            await saveVideoSettings({ auto_scan_new: val });
+        }
 
         async function saveVideoSettings(extra = {}) {
             const payload = {
