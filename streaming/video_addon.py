@@ -3208,8 +3208,19 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
                         and not existing.get("is_split_video")
                         and _v_parse_split_info(existing.get("fileName") or "", rm_cap)
                     )
+                    stale_parse = False
+                    if rescan_unmatched and existing and existing.get("fileName"):
+                        rep = _video_parse_release_info(existing.get("fileName") or "", caption=rm_cap)
+                        old_clean = (existing.get("clean_title") or "").strip().lower()
+                        new_clean = (rep.get("clean_title") or "").strip().lower()
+                        stale_parse = (
+                            (old_clean != new_clean and _v_title_similarity(old_clean, new_clean) < 0.75)
+                            or (existing.get("media_type") != rep.get("media_type"))
+                            or (existing.get("season") != rep.get("season"))
+                            or (existing.get("episode") != rep.get("episode"))
+                        )
                     if (
-                        (existing and not unstitched_split and (not rescan_unmatched or existing.get("matched")))
+                        (existing and not unstitched_split and not stale_parse and (not rescan_unmatched or existing.get("matched")))
                         or sub_id in VIDEO_SUB_BY_ID
                         or (int(chat_id), rm_id) in VIDEO_INDEXED_ZIP_MSGS
                         or (int(chat_id), rm_id) in VIDEO_INDEXED_SPLIT_MSGS
