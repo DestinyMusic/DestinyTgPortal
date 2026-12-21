@@ -8,38 +8,58 @@ from collections import defaultdict, OrderedDict
 from urllib.parse import quote, unquote
 from aiohttp import web
 
-async def partial_download_tg(client, message, file_path, limit_mb=15):
-    """Sparse downloads the head and tail of large files using Pyrogram's stream_media."""
+async def partial_download_tg(client, message, file_path, limit_mb=15, user_id=0, pool=None):
+    """Sparse head+tail sampler using HyperDL (<=limit) and pipelined parallel_stream_generator."""
     import math
     media_obj = message.document or message.video or message.audio or message.photo
-    file_size = getattr(media_obj, 'file_size', 0)
+    file_size = int(getattr(media_obj, 'file_size', 0) or 0)
     limit_bytes = max(1, int(limit_mb * 1024 * 1024))
-    
+
     if file_size <= limit_bytes:
-        await client.download_media(message, file_name=str(file_path))
+        if "hyper_download_media" in globals():
+            await hyper_download_media(client, message, file_name=str(file_path), user_id=user_id)
+        else:
+            await client.download_media(message, file_name=str(file_path))
         return
-        
-    chunk_size = 1048576 # Pyrogram's native 1MB chunk size
+
+    edge_bytes = max(1048576, min(limit_bytes // 2, file_size // 2))
+    tail_start = max(edge_bytes, file_size - edge_bytes)
+    tail_len = max(0, file_size - tail_start)
+
+    if getattr(message, "chat", None) and "parallel_stream_generator" in globals():
+        try:
+            parts_map = [{"msg_id": int(message.id), "start": 0, "end": file_size, "size": file_size}]
+            use_pool = pool if pool else [client]
+            with open(file_path, "wb") as f:
+                async for chunk in parallel_stream_generator(
+                    client, message.chat.id, parts_map, 0, edge_bytes, valid_pool=use_pool
+                ):
+                    await asyncio.to_thread(f.write, chunk)
+                if tail_len > 0:
+                    f.seek(tail_start)
+                    async for chunk in parallel_stream_generator(
+                        client, message.chat.id, parts_map, tail_start, tail_len, valid_pool=use_pool
+                    ):
+                        await asyncio.to_thread(f.write, chunk)
+            return
+        except Exception:
+            pass
+
+    chunk_size = 1048576
     total_chunks = math.ceil(file_size / chunk_size)
     edge_chunks = max(1, math.ceil((limit_bytes / 2) / chunk_size))
     edge_chunks = min(edge_chunks, total_chunks // 2)
-    
+
     with open(file_path, "wb") as f:
-        # 1. Download Head (using chunk limits)
         async for chunk in client.stream_media(message, limit=edge_chunks):
             f.write(chunk)
-            
-        # 2. Download Tail
         if total_chunks > edge_chunks:
             offset_chunk = max(edge_chunks, total_chunks - edge_chunks)
             tail_limit = total_chunks - offset_chunk
-            
             if tail_limit > 0:
-                # Force OS to allocate a massive sparse file jump instantly
                 f.seek(offset_chunk * chunk_size)
                 f.write(b'\0' * 1)
                 f.seek(offset_chunk * chunk_size)
-                
                 async for chunk in client.stream_media(message, offset=offset_chunk, limit=tail_limit):
                     f.write(chunk)
 
@@ -394,7 +414,7 @@ async def _api_media_probe_handler(request):
                 temp_probe = Path(f"./probe_{user_id}_{int(time.time())}.dat")
                 temp_named = None
                 try:
-                    await partial_download_tg(pool[0], msg, temp_probe, limit_mb=8)
+                    await partial_download_tg(pool[0], msg, temp_probe, limit_mb=8, user_id=user_id, pool=pool)
                     real_ext = Path(real_file_name).suffix or ".mkv"
                     temp_named = temp_probe.with_suffix(real_ext)
                     temp_probe.rename(temp_named)
