@@ -58,8 +58,7 @@ _TG_SESS_TIMEOUT_STREAK = {}   # id(sess) -> consecutive timeout count
 
 
 def _tg_sockets_per_dc() -> int:
-    return max(1, int(os.environ.get("TG_SOCKETS_PER_DC", "3") or 3))
-
+    return max(1, int(os.environ.get("TG_SOCKETS_PER_DC", "2") or 2))
 
 def _tg_per_socket() -> int:
     return max(1, int(os.environ.get("TG_PER_SOCKET", "2") or 2))
@@ -575,7 +574,7 @@ async def parallel_stream_generator(
     # Direct full-usage scaling: 3 sockets/DC x 2/socket = 6 per bot (2 bots -> parallel=12)
     n_pool = max(1, len(working_pool))
     max_parallel = n_pool * _tg_sockets_per_dc() * _tg_per_socket()
-    bulk_chunk_sz = max(65536, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or chunk_size or 1048576)))
+    bulk_chunk_sz = max(65536, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or 524288)))
 
     if total_length >= 512 * 1024:
         logger.info(f"⚡ [TG RAW] chat={chat_id} bots={n_pool} parallel={max_parallel} bytes={total_length}")
@@ -669,12 +668,15 @@ async def parallel_stream_generator(
             except Exception as exc:
                 last_exc = exc
                 logger.warning(f"⚠️ [TG RAW] Chunk err on bot#{bot_idx} chat={chat_id}: {type(exc).__name__}: {exc}")
-                is_conn_err = isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError))
-                _TG_BOT_COOLDOWN[cid] = time.monotonic() + (6.0 if is_conn_err else 2.0)
                 err_u = str(exc).upper()
+                is_503 = ("-503" in err_u) or ("503" in err_u and "TIMEOUT" in err_u)
+                is_conn_err = isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError))
+                _TG_BOT_COOLDOWN[cid] = time.monotonic() + (4.0 if is_503 else (6.0 if is_conn_err else 2.0))
                 if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
                     await _invalidate_tg_access(user_id, chat_id, part["msg_id"], client)
-                if attempt >= n_bots:
+                if is_503:
+                    await asyncio.sleep(0.35 + (unit_idx % 5) * 0.2 + attempt * 0.4)
+                elif attempt >= n_bots:
                     await asyncio.sleep(min(0.5 * (attempt - n_bots + 1), 3.0))
             finally:
                 rem_inf = _TG_BOT_INFLIGHT.get(cid, 1) - 1
