@@ -205,7 +205,7 @@ class DestinyHyperDL:
         self._cdn_info = {}
 
         env_chunk = int(os.environ.get("HYPER_CHUNK", "0") or 0)
-        self.chunk_size = max(self._MIN_CHUNK, min(_HYPER_MB, env_chunk or (256 * _HYPER_KB)))
+        self.chunk_size = max(self._MIN_CHUNK, min(_HYPER_MB, env_chunk or (512 * _HYPER_KB)))
         high_workers = max(8, (os.cpu_count() or 2) * 2)
         env_threads = int(os.environ.get("HYPER_THREADS", "0") or 0)
         self.num_parts = env_threads or max(1, min(high_workers, len(self.clients)))
@@ -250,20 +250,48 @@ class DestinyHyperDL:
 
     async def _do_req(self, client, dc_id: int, loc, off: int, csz: int, attempt: int = 0):
         sess = await _tg_get_media_session(client, dc_id)
+        sid = id(sess)
         send_fn = getattr(sess, "send", None) or sess.invoke
+        inflight_map = globals().get("_TG_SESS_INFLIGHT")
+        streak_map = globals().get("_TG_SESS_TIMEOUT_STREAK")
+        pools_map = globals().get("_TG_MEDIA_SESSION_POOLS")
+
+        def _evict_sess():
+            if "_tg_cleanup_sess" in globals():
+                _tg_cleanup_sess(sid)
+            if isinstance(pools_map, dict):
+                pool = pools_map.get((id(client), dc_id))
+                if pool and sess in pool:
+                    pool.remove(sess)
+            sessions = getattr(client, "media_sessions", None)
+            if isinstance(sessions, dict) and sessions.get(dc_id) is sess:
+                pool = pools_map.get((id(client), dc_id)) if isinstance(pools_map, dict) else None
+                if pool:
+                    sessions[dc_id] = pool[0]
+                else:
+                    sessions.pop(dc_id, None)
+            asyncio.create_task(_tg_safe_stop_session(sess))
+
+        if isinstance(inflight_map, dict):
+            inflight_map[sid] = inflight_map.get(sid, 0) + 1
         try:
-            r = await asyncio.wait_for(
-                send_fn(
-                    raw.functions.upload.GetFile(
-                        precise=True,
-                        cdn_supported=(_tg_ctr256_decrypt is not None),
-                        location=loc,
-                        offset=off,
-                        limit=csz,
-                    )
-                ),
-                timeout=20.0,
+            sem = _tg_sess_sem(sess) if "_tg_sess_sem" in globals() else None
+            coro = send_fn(
+                raw.functions.upload.GetFile(
+                    precise=True,
+                    cdn_supported=(_tg_ctr256_decrypt is not None),
+                    location=loc,
+                    offset=off,
+                    limit=csz,
+                )
             )
+            if sem is not None:
+                async with sem:
+                    r = await asyncio.wait_for(coro, timeout=20.0)
+            else:
+                r = await asyncio.wait_for(coro, timeout=20.0)
+            if isinstance(streak_map, dict):
+                streak_map.pop(sid, None)
             if isinstance(r, raw.types.upload.File):
                 return r.bytes
             if isinstance(r, raw.types.upload.FileCdnRedirect):
@@ -278,14 +306,29 @@ class DestinyHyperDL:
             if attempt < 3:
                 return None, -1
             raise
-        except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
-            sessions = getattr(client, "media_sessions", None)
-            if isinstance(sessions, dict) and sessions.get(dc_id) is sess:
-                sessions.pop(dc_id, None)
-                asyncio.create_task(_tg_safe_stop_session(sess))
+        except (TimeoutError, asyncio.TimeoutError):
+            if isinstance(streak_map, dict):
+                streak = streak_map.get(sid, 0) + 1
+                streak_map[sid] = streak
+                if streak >= 2:
+                    _evict_sess()
+            else:
+                _evict_sess()
             if attempt < 3:
                 return None, -2
             raise
+        except (ConnectionError, OSError):
+            _evict_sess()
+            if attempt < 3:
+                return None, -2
+            raise
+        finally:
+            if isinstance(inflight_map, dict):
+                rem = inflight_map.get(sid, 1) - 1
+                if rem <= 0:
+                    inflight_map.pop(sid, None)
+                else:
+                    inflight_map[sid] = rem
 
     async def _pipeline_fetch(self, idx: int, start: int, end: int, fid: FileId, csz: int, fd: int):
         client = self.clients[idx]
@@ -306,39 +349,22 @@ class DestinyHyperDL:
         flood_count = 0
         pipe_timeouts = 0
         bot_down = False
-        held = 0
-
-        async def _hold():
-            nonlocal held
-            await HYPER_MEM_BUDGET.reserve(csz)
-            held += 1
-
-        async def _drop(cnt: int = 1):
-            nonlocal held
-            cnt = min(cnt, held)
-            if cnt <= 0:
-                return
-            held -= cnt
-            await HYPER_MEM_BUDGET.release(csz * cnt)
 
         async def _write(roff: int, chunk: bytes):
-            try:
-                if roff == first_off and roff + csz >= end:
-                    piece = chunk[first_trim : last_byte - roff + 1]
-                    await _hyper_pwrite(fd, piece, start)
-                elif roff == first_off:
-                    piece = chunk[first_trim:]
-                    await _hyper_pwrite(fd, piece, start)
-                elif roff + csz > end:
-                    piece = chunk[: end - roff]
-                    await _hyper_pwrite(fd, piece, roff)
-                else:
-                    piece = chunk
-                    await _hyper_pwrite(fd, piece, roff)
-                self._processed += len(piece)
-                await self._emit_progress()
-            finally:
-                await _drop()
+            if roff == first_off and roff + csz >= end:
+                piece = chunk[first_trim : last_byte - roff + 1]
+                await _hyper_pwrite(fd, piece, start)
+            elif roff == first_off:
+                piece = chunk[first_trim:]
+                await _hyper_pwrite(fd, piece, start)
+            elif roff + csz > end:
+                piece = chunk[: end - roff]
+                await _hyper_pwrite(fd, piece, roff)
+            else:
+                piece = chunk
+                await _hyper_pwrite(fd, piece, roff)
+            self._processed += len(piece)
+            await self._emit_progress()
 
         async def _req(off: int):
             nonlocal window, ok_count, flood_count, pipe_timeouts, bot_down, cur_dc, loc
@@ -431,13 +457,11 @@ class DestinyHyperDL:
                                 roff, chunk = f.result()
                                 if not chunk:
                                     failed_offsets.add(roff)
-                                    await _drop()
                                     continue
                                 await _queue_write(roff, chunk)
                             except (asyncio.CancelledError, StopTransmission):
                                 raise
                             except Exception:
-                                await _drop()
                                 if known is not None:
                                     failed_offsets.add(known)
                     c = cur
@@ -449,7 +473,6 @@ class DestinyHyperDL:
                 while len(inflight) < window and cur <= last_byte:
                     if self._is_cancelled():
                         raise StopTransmission()
-                    await _hold()
                     f = asyncio.ensure_future(_req(cur))
                     inflight_offs[f] = cur
                     inflight.add(f)
@@ -463,7 +486,6 @@ class DestinyHyperDL:
                     roff, chunk = f.result()
                     if not chunk:
                         failed_offsets.add(roff)
-                        await _drop()
                         continue
                     ok_count += 1
                     if ok_count >= window:
@@ -472,15 +494,15 @@ class DestinyHyperDL:
                     await _queue_write(roff, chunk)
         finally:
             if inflight:
-                _tg_drain_in_background(inflight, timeout=20.0)
-                await _drop(len(inflight))
+                for f in inflight:
+                    if not f.done():
+                        f.cancel()
+                await asyncio.gather(*inflight, return_exceptions=True)
                 inflight.clear()
                 inflight_offs.clear()
             if write_tasks:
                 await asyncio.gather(*write_tasks, return_exceptions=True)
                 write_tasks.clear()
-            if held:
-                await _drop(held)
 
         return failed_offsets
 
