@@ -994,7 +994,7 @@ async def execute_remux_callback(client: Client, query):
                 await uclient.start()
                 USER_CLIENTS[user_id] = uclient
             msg = await uclient.get_messages(parsed["chat_id"], parsed["msg_id"])
-            await uclient.download_media(msg, file_name=str(input_file))
+            await hyper_download_media(uclient, msg, file_name=str(input_file), user_id=user_id)
         else:
             await full_download_http(task_data["link"], str(input_file))
             
@@ -1038,19 +1038,20 @@ async def execute_remux_callback(client: Client, query):
             if file_size > (1980 * 1024 * 1024) and is_premium and not needs_split:
                 upload_client = uclient
             else:
-                stream_bots = USER_STREAM_BOTS.get(user_id, [])
+                loads = globals().get("_HYPER_WORK_LOADS") or {}
+                task_bots = sorted(
+                    list(USER_TASK_BOTS.get(user_id, [])),
+                    key=lambda c: loads.get(id(c), 0),
+                )
                 valid_bot = None
-                for b in stream_bots:
+                for b in task_bots:
                     try:
                         if not getattr(b, "is_connected", False): await b.connect()
-                        await b.get_chat(user_id) # Dest is DM in bot callback
+                        await b.get_chat(user_id) # Verify Task Bot can DM this user
                         valid_bot = b
                         break
                     except: pass
-                if valid_bot:
-                    upload_client = valid_bot
-                else:
-                    upload_client = app
+                upload_client = valid_bot or app
 
             total_parts = math.ceil(file_size / max_size)
             final_thumb = str(thumb_path) if (thumb_path and os.path.exists(str(thumb_path))) else None
@@ -1069,40 +1070,34 @@ async def execute_remux_callback(client: Client, query):
                             
                         await status_msg.edit(f"☁️ **Uploading Part {part_num} of {total_parts}...**")
                         
-                        await upload_client.send_document(
-                            chat_id=user_id, 
-                            document=part_name, 
-                            thumb=final_thumb,
-                            caption=f"`{new_name}.{part_num:03d}`" # 🟢 CLEAN CAPTION
-                        )
+                        async with hyper_upload_lease(upload_client):
+                            await upload_client.send_document(
+                                chat_id=user_id, 
+                                document=part_name, 
+                                thumb=final_thumb,
+                                caption=f"`{new_name}.{part_num:03d}`" # 🟢 CLEAN CAPTION
+                            )
                         os.remove(part_name) 
                         part_num += 1
                         
                 await status_msg.delete()
             else:
                 await status_msg.edit(f"☁️ **Uploading Media...**\n*(Mode: {upload_mode.title()})*")
-                if upload_mode == "video":
-                    await upload_client.send_video(
-                        chat_id=user_id, video=str(output_file), thumb=final_thumb, supports_streaming=True, caption=f"`{new_name}`" # 🟢 CLEAN CAPTION
-                    )
-                else:
-                    await upload_client.send_document(
-                        chat_id=user_id, document=str(output_file), thumb=final_thumb, caption=f"`{new_name}`" # 🟢 CLEAN CAPTION
-                    )
+                async with hyper_upload_lease(upload_client):
+                    if upload_mode == "video":
+                        await upload_client.send_video(
+                            chat_id=user_id, video=str(output_file), thumb=final_thumb, supports_streaming=True, caption=f"`{new_name}`" # 🟢 CLEAN CAPTION
+                        )
+                    else:
+                        await upload_client.send_document(
+                            chat_id=user_id, document=str(output_file), thumb=final_thumb, caption=f"`{new_name}`" # 🟢 CLEAN CAPTION
+                        )
                 await status_msg.delete()
             
     except Exception as e:
         await status_msg.edit(f"❌ **Error:** {str(e)}")
     finally:
         shutil.rmtree(str(temp_dir), ignore_errors=True)
-
-    await message.reply(
-        f"✨ **Link Detected!**\n\n"
-        f"{status_text}\n\n"
-        "Where should I send the files?",
-        reply_markup=InlineKeyboardMarkup(buttons),
-        quote=True
-    )
 
 @app.on_message(filters.command(["chats"]) & filters.private)
 async def chats_cmd(client: Client, message: Message):
