@@ -493,23 +493,45 @@ def parseinfo(out, size):
     tc += "</pre><br>"
     return tc
 
-async def partial_download_tg(client, message, file_path, limit_mb=15):
+async def partial_download_tg(client, message, file_path, limit_mb=15, user_id=0):
     media_obj = message.document or message.video or message.audio or message.photo
-    file_size = getattr(media_obj, 'file_size', 0)
+    file_size = int(getattr(media_obj, 'file_size', 0) or 0)
     limit_bytes = max(1, int(limit_mb * 1024 * 1024))
 
     if file_size <= limit_bytes:
-        await client.download_media(message, file_name=str(file_path))
+        await hyper_download_media(client, message, file_name=str(file_path), user_id=user_id)
         return
 
-    # Preserve the original sparse-file strategy, but actually honor limit_mb.
+    edge_bytes = max(1048576, min(limit_bytes // 2, file_size // 2))
+    tail_start = max(edge_bytes, file_size - edge_bytes)
+    tail_len = max(0, file_size - tail_start)
+
+    # Fast pipelined head + tail probe via parallel_stream_generator
+    if getattr(message, "chat", None) and "parallel_stream_generator" in globals():
+        try:
+            parts_map = [{"msg_id": int(message.id), "start": 0, "end": file_size, "size": file_size}]
+            with open(file_path, "wb") as f:
+                async for chunk in parallel_stream_generator(
+                    client, message.chat.id, parts_map, 0, edge_bytes, valid_pool=[client]
+                ):
+                    await asyncio.to_thread(f.write, chunk)
+                if tail_len > 0:
+                    f.seek(tail_start)
+                    async for chunk in parallel_stream_generator(
+                        client, message.chat.id, parts_map, tail_start, tail_len, valid_pool=[client]
+                    ):
+                        await asyncio.to_thread(f.write, chunk)
+            return
+        except Exception:
+            pass
+
+    # Fallback: original sparse-file strategy via stream_media
     chunk_size = 1048576
     total_chunks = math.ceil(file_size / chunk_size)
     edge_chunks = max(1, math.ceil((limit_bytes / 2) / chunk_size))
     edge_chunks = min(edge_chunks, total_chunks // 2)
 
     with open(file_path, "wb") as f:
-        # Start of file: container headers + stream declarations.
         async for chunk in client.stream_media(message, limit=edge_chunks):
             f.write(chunk)
 
@@ -833,11 +855,11 @@ async def mediainfo_handler(client: Client, message: Message):
             file_size_display = getattr(media_obj, 'file_size', 0)
             
             try:
-                await partial_download_tg(client, media_msg, file_path, limit_mb=15)
+                await partial_download_tg(client, media_msg, file_path, limit_mb=15, user_id=message.from_user.id)
             except Exception as e:
                 logger.warning(f"MediaInfo stream failed, attempting full download: {e}", exc_info=True)
                 await status_msg.edit_text("⚠️ Stream failed, trying full download...")
-                await client.download_media(media_msg, file_name=str(file_path))
+                await hyper_download_media(client, media_msg, file_name=str(file_path), user_id=message.from_user.id)
 
         real_ext = Path(file_name_display).suffix
         if real_ext:
@@ -982,11 +1004,11 @@ async def tg_spectrogram_cmd(client: Client, message: Message):
                     
                 msg = await uclient.get_messages(chat_id, msg_id)
                 if msg.empty: return await status_msg.edit_text("❌ Message not found or inaccessible.")
-                await uclient.download_media(msg, file_name=str(original_file))
+                await hyper_download_media(uclient, msg, file_name=str(original_file), user_id=message.from_user.id)
             else:
                 await full_download_http(url, original_file)
         else:
-            await client.download_media(media_msg, file_name=str(original_file))
+            await hyper_download_media(client, media_msg, file_name=str(original_file), user_id=message.from_user.id)
 
         # 2. CONVERSION
         await status_msg.edit_text("📉 <b>Running DSP Mathematics...</b>", parse_mode=enums.ParseMode.HTML)
