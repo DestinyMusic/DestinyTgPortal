@@ -572,14 +572,9 @@ async def parallel_stream_generator(
     if not working_pool:
         working_pool = [fallback_client] if (fallback_client and hasattr(fallback_client, "get_messages")) else [app]
 
-    # Auto-scales linearly with bot count (2 bots -> 4 parallel, 8 bots -> 16 parallel)
+    # Direct full-usage scaling: 3 sockets/DC x 2/socket = 6 per bot (2 bots -> parallel=12)
     n_pool = max(1, len(working_pool))
-    default_per_bot = _tg_sockets_per_dc() * _tg_per_socket()
-    per_bot_stream = max(2, int(os.environ.get("TG_STREAM_PER_BOT", "0") or default_per_bot))
-    target_conc = n_pool * per_bot_stream
-    if concurrency is not None:
-        target_conc = min(max(1, int(concurrency)), target_conc)
-    max_parallel = target_conc
+    max_parallel = n_pool * _tg_sockets_per_dc() * _tg_per_socket()
     bulk_chunk_sz = max(65536, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or chunk_size or 1048576)))
 
     if total_length >= 512 * 1024:
