@@ -33,15 +33,129 @@ from pyrogram import raw as _tg_raw
 from pyrogram.file_id import FileId as _TgFileId, FileType as _TgFileType
 from pyrogram.session import Auth as _TgAuth, Session as _TgSession
 from pyrogram.errors import AuthBytesInvalid as _TgAuthBytesInvalid, FloodWait as _TgFloodWait
+try:
+    from pyrogram.errors import FloodPremiumWait as _TgFloodPremiumWait
+except ImportError:
+    _TgFloodPremiumWait = _TgFloodWait
+try:
+    from pyrogram.crypto.aes import ctr256_decrypt as _tg_ctr256_decrypt
+except Exception:
+    _tg_ctr256_decrypt = None
 
 _TG_MEDIA_SESSION_LOCKS = {}
+_TG_CDN_SESSIONS = {}
 _TG_BOT_INFLIGHT = {}      # id(client) -> active GetFile count (naturally isolated per bot pool)
 _TG_BOT_COOLDOWN = {}      # id(client) -> monotonic timestamp until healthy
 _TG_CLIENT_DC_MAP = {}     # id(client) -> home Telegram DC ID
 _TG_BOT_RR = [0]
 _TG_FILE_LOC_CACHE = {}
 _TG_FILE_LOC_CACHE_MAX = 4096
+_TG_INFLIGHT_CHUNKS = {}   # (chat_id, msg_id, off, lim) -> Future (WZML-X chunk coalescing)
+_TG_BG_DRAIN = set()
+_TG_STREAM_GATE = None
 
+
+def _tg_stream_gate():
+    global _TG_STREAM_GATE
+    if _TG_STREAM_GATE is None:
+        _TG_STREAM_GATE = asyncio.Semaphore(max(8, int(os.environ.get("STREAM_GATE", "96") or 96)))
+    return _TG_STREAM_GATE
+
+
+class _HyperMemBudget:
+    """Dynamic WZML-X byte budget: 15% of host RAM (48MB..512MB) or MEM_BUDGET env (MB)."""
+    def __init__(self):
+        self._used = 0
+        self._peak = 0
+        self._cond = None
+        self._limit = None
+
+    def _get_cond(self):
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
+
+    @property
+    def limit(self):
+        if self._limit is None:
+            mb = 1024 * 1024
+            env_mb = int(os.environ.get("MEM_BUDGET", "0") or 0)
+            if env_mb > 0:
+                self._limit = env_mb * mb
+            else:
+                try:
+                    total_b = int(psutil.virtual_memory().total)
+                except Exception:
+                    total_b = 1024 * mb
+                self._limit = max(48 * mb, min(512 * mb, int(total_b * 0.15)))
+        return self._limit
+
+    async def reserve(self, size: int) -> int:
+        size = max(0, int(size))
+        if size <= 0:
+            return 0
+        cap = max(self.limit, size)
+        cond = self._get_cond()
+        async with cond:
+            while self._used + size > cap:
+                await cond.wait()
+            self._used += size
+            if self._used > self._peak:
+                self._peak = self._used
+        return size
+
+    async def release(self, size: int):
+        size = max(0, int(size))
+        if size <= 0:
+            return
+        cond = self._get_cond()
+        async with cond:
+            self._used = max(0, self._used - size)
+            cond.notify_all()
+
+
+HYPER_MEM_BUDGET = _HyperMemBudget()
+
+
+def _tg_drain_in_background(futs, timeout: float = 20.0):
+    """Let in-flight Pyrogram RPCs finish cleanly so sockets don't desync on seek/disconnect."""
+    pending = [f for f in futs if not f.done()]
+    if not pending:
+        return
+
+    async def _drain():
+        try:
+            await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), timeout=timeout + 5.0)
+        except Exception:
+            for f in pending:
+                if not f.done():
+                    f.cancel()
+
+    t = asyncio.create_task(_drain())
+    _TG_BG_DRAIN.add(t)
+    t.add_done_callback(_TG_BG_DRAIN.discard)
+
+
+def _tg_next_pow2(n: int) -> int:
+    return 1 << (n - 1).bit_length() if n > 1 else 1
+
+
+def _tg_plan_chunks(start: int, end_ex: int, first_chunk: int = 32768, max_chunk: int = 1048576):
+    """WZML-X aligned power-of-2 chunk planner: fast 32KB TTFB ramping smoothly to 1MB."""
+    min_align = 4096
+    mx = max(min_align, min(1048576, int(max_chunk)))
+    fc = max(min_align, min(mx, int(first_chunk)))
+    pos = start - (start % min_align)
+    out = []
+    while pos < end_ex:
+        c = (pos & -pos) or mx
+        c = min(c, mx, max(min_align, _tg_next_pow2(end_ex - pos)))
+        if not out:
+            c = min(c, fc)
+        c = max(min_align, c)
+        out.append((pos, c))
+        pos += c
+    return out
 
 def _tg_session_alive(sess) -> bool:
     if sess is None:
@@ -226,6 +340,67 @@ async def _tg_get_file_location(client, chat_id, msg_id, force_refresh: bool = F
             pass
     return res
 
+async def _tg_get_cdn_session(client, cdn_dc: int):
+    key = (id(client), int(cdn_dc))
+    s = _TG_CDN_SESSIONS.get(key)
+    if _tg_session_alive(s):
+        return s
+    lock = _TG_MEDIA_SESSION_LOCKS.setdefault(("cdn", id(client), int(cdn_dc)), asyncio.Lock())
+    async with lock:
+        s = _TG_CDN_SESSIONS.get(key)
+        if _tg_session_alive(s):
+            return s
+        if s is not None:
+            _TG_CDN_SESSIONS.pop(key, None)
+            asyncio.create_task(_tg_safe_stop_session(s))
+        tm = await client.storage.test_mode()
+        ak = await asyncio.wait_for(_TgAuth(client, cdn_dc, tm).create(), timeout=15.0)
+        s = _TgSession(client, cdn_dc, ak, tm, is_media=True, is_cdn=True)
+        s.no_updates = True
+        await asyncio.wait_for(s.start(), timeout=15.0)
+        _TG_CDN_SESSIONS[key] = s
+        return s
+
+
+async def _tg_pull_cdn(client, cdn_resp, aligned_offset: int, chunk_limit: int, timeout_sec: float = 15.0):
+    if _tg_ctr256_decrypt is None:
+        return None
+    cdn_dc = int(cdn_resp.dc_id)
+    file_token = cdn_resp.file_token
+    enc_key = cdn_resp.encryption_key
+    enc_iv = cdn_resp.encryption_iv
+    for attempt in range(2):
+        sess = await _tg_get_cdn_session(client, cdn_dc)
+        send_fn = getattr(sess, "send", None) or sess.invoke
+        try:
+            r = await asyncio.wait_for(
+                send_fn(_tg_raw.functions.upload.GetCdnFile(
+                    file_token=file_token, offset=aligned_offset, limit=chunk_limit,
+                )),
+                timeout=timeout_sec,
+            )
+            if isinstance(r, _tg_raw.types.upload.CdnFile):
+                iv_mod = bytearray(enc_iv[:-4] + (aligned_offset // 16).to_bytes(4, "big"))
+                return _tg_ctr256_decrypt(r.bytes, enc_key, iv_mod)
+            if isinstance(r, _tg_raw.types.upload.CdnFileReuploadNeeded):
+                try:
+                    await client.invoke(_tg_raw.functions.upload.ReuploadCdnFile(
+                        file_token=file_token, request_token=r.request_token,
+                    ))
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+                continue
+            return None
+        except Exception:
+            if attempt == 0:
+                old = _TG_CDN_SESSIONS.pop((id(client), cdn_dc), None)
+                if old:
+                    asyncio.create_task(_tg_safe_stop_session(old))
+                continue
+            return None
+    return None
+
 
 async def _tg_raw_get_file(
     client,
@@ -235,36 +410,47 @@ async def _tg_raw_get_file(
     chunk_limit: int,
     timeout_sec: float = 12.0,
     retry_on_timeout: bool = False,
+    allow_cdn: bool = True,
 ) -> bytes:
-    """Direct raw upload.GetFile RPC over a persistent DC media session."""
+    """Direct raw upload.GetFile(precise=True) RPC with CDN decrypt & persistent DC sessions."""
     refreshed = False
     override_dc = None
+    use_cdn = bool(allow_cdn and _tg_ctr256_decrypt is not None)
 
     def _evict_dc_session(target_dc, target_sess):
         sessions = getattr(client, "media_sessions", None)
         if isinstance(sessions, dict) and sessions.get(target_dc) is target_sess:
             sessions.pop(target_dc, None)
-            asyncio.create_task(_tg_safe_stop_session(target_sess))
+        asyncio.create_task(_tg_safe_stop_session(target_sess))
 
-    for attempt in range(2):
+    for attempt in range(3):
         dc_id, loc = await _tg_get_file_location(client, chat_id, msg_id, force_refresh=refreshed)
         if override_dc is not None:
             dc_id = override_dc
         sess = await _tg_get_media_session(client, dc_id)
         send_fn = getattr(sess, "send", None) or sess.invoke
         try:
-            r = await asyncio.wait_for(
-                send_fn(
-                    _tg_raw.functions.upload.GetFile(
-                        location=loc,
-                        offset=aligned_offset,
-                        limit=chunk_limit,
-                    )
-                ),
-                timeout=timeout_sec,
-            )
+            async with _tg_stream_gate():
+                r = await asyncio.wait_for(
+                    send_fn(
+                        _tg_raw.functions.upload.GetFile(
+                            precise=True,
+                            cdn_supported=use_cdn,
+                            location=loc,
+                            offset=aligned_offset,
+                            limit=chunk_limit,
+                        )
+                    ),
+                    timeout=timeout_sec,
+                )
+            if isinstance(r, _tg_raw.types.upload.FileCdnRedirect):
+                cdn_bytes = await _tg_pull_cdn(client, r, aligned_offset, chunk_limit, timeout_sec=timeout_sec)
+                if cdn_bytes is not None:
+                    return cdn_bytes
+                use_cdn = False
+                continue
             return getattr(r, "bytes", b"") or b""
-        except _TgFloodWait as e:
+        except (_TgFloodWait, _TgFloodPremiumWait) as e:
             if e.value <= 4 and attempt == 0:
                 await asyncio.sleep(e.value + 0.5)
                 continue
@@ -284,7 +470,7 @@ async def _tg_raw_get_file(
                 if not isinstance(new_dc, int):
                     m = re.search(r"FILE_MIGRATE_(\d+)", err_u)
                     new_dc = int(m.group(1)) if m else None
-                if new_dc and attempt == 0:
+                if new_dc and attempt < 2:
                     override_dc = int(new_dc)
                     continue
             is_dead_media = isinstance(e, (ConnectionError, OSError)) or any(
@@ -299,7 +485,6 @@ async def _tg_raw_get_file(
                     continue
             raise
     return b""
-
 
 async def fetch_single_chunk(client, chat_id, msg_id, offset, limit):
     """Fetches [offset, offset + limit) via aligned raw upload.GetFile calls."""
@@ -381,20 +566,24 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
     if not working_pool:
         working_pool = [fallback_client] if (fallback_client and hasattr(fallback_client, "get_messages")) else [app]
 
-    # Full-speed uncapped 2x pipelining per bot (no RAM cap)
+    # WZML-X adaptive AIMD pipelining (scales with bot count + dynamic RAM budget)
     n_pool = max(1, len(working_pool))
-    target_conc = n_pool * 2
+    base_pipe = max(4, int(os.environ.get("STREAM_PIPELINE", "0") or (n_pool * 4)))
     if concurrency is not None:
-        target_conc = min(max(1, int(concurrency)), target_conc)
-    max_parallel = target_conc
+        base_pipe = max(1, int(concurrency))
+    start_win = max(2, min(base_pipe, n_pool * 4))
+    max_win = max(start_win, min(start_win * 3, int(os.environ.get("STREAM_MAX_WINDOW", "32") or 32)))
+    max_chunk_sz = max(4096, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or chunk_size or 1048576)))
+
     if total_length >= 512 * 1024:
-        logger.info(f"⚡ [TG RAW] chat={chat_id} bots={len(working_pool)} parallel={max_parallel} bytes={total_length}")
+        logger.info(f"⚡ [TG HYPER-STREAM] chat={chat_id} bots={n_pool} win={start_win}->{max_win} bytes={total_length}")
     else:
-        logger.debug(f"⚡ [TG RAW] probe chat={chat_id} bots={len(working_pool)} bytes={total_length}")
+        logger.debug(f"⚡ [TG HYPER-STREAM] probe chat={chat_id} bots={n_pool} bytes={total_length}")
 
     range_start = int(start_byte)
     range_end = range_start + int(total_length)
     units = []
+    first_chunk_sz = 32768 if total_length > 262144 else max_chunk_sz
 
     for part in msg_parts:
         p_start = int(part["start"])
@@ -404,31 +593,26 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
 
         part_start = max(range_start, p_start) - p_start
         part_end = min(range_end, p_end) - p_start
-        part_need = part_end - part_start
-        if part_need <= 0:
+        if part_end <= part_start:
             continue
 
-        # Small aligned blocks for header/tail probes (instant FLAC/MKV start); 1MB for bulk
-        if part_need <= 65536 and (part_start // 65536) == ((part_end - 1) // 65536):
-            unit_sz = 65536
-        elif part_need <= 262144 and (part_start // 262144) == ((part_end - 1) // 262144):
-            unit_sz = 262144
-        else:
-            unit_sz = 1048576
-
-        # Align ONCE to unit_sz boundary so ZIP/seek offsets never double-fetch 2MB per 1MB
-        aligned_off = (part_start // unit_sz) * unit_sz
-        while aligned_off < part_end:
-            s_start = max(0, part_start - aligned_off)
-            s_end = min(unit_sz, part_end - aligned_off)
-            units.append((part, aligned_off, unit_sz, s_start, s_end))
-            aligned_off += unit_sz
+        planned = _tg_plan_chunks(
+            part_start, part_end,
+            first_chunk=first_chunk_sz if not units else max_chunk_sz,
+            max_chunk=max_chunk_sz,
+        )
+        for aligned_off, unit_sz in planned:
+            s_start = max(part_start, aligned_off) - aligned_off
+            s_end = min(part_end, aligned_off + unit_sz) - aligned_off
+            if s_end > s_start:
+                units.append((part, aligned_off, unit_sz, s_start, s_end))
 
     if not units:
         return
 
     n_bots = len(working_pool)
     access_err_tokens = ("CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID", "USER_NOT_PARTICIPANT")
+    win_state = {"win": start_win, "streak": 0}
 
     def _pick_bot(tried_set, tie_break, target_msg_id):
         now = time.monotonic()
@@ -452,136 +636,198 @@ async def parallel_stream_generator(fallback_client, chat_id, msg_parts, start_b
 
         return min(candidates, key=_score)
 
-    async def _fetch_unit(unit_idx, unit):
-        part, aligned_off, unit_sz, s_start, s_end = unit
+    async def _fetch_raw_coalesced(unit_idx, part, aligned_off, unit_sz):
+        ckey = (chat_id, int(part["msg_id"]), aligned_off, unit_sz)
+        shared = _TG_INFLIGHT_CHUNKS.get(ckey)
+        if shared is not None:
+            try:
+                return await asyncio.shield(shared)
+            except asyncio.CancelledError:
+                if not shared.cancelled():
+                    raise
+            except Exception:
+                pass
+
+        fut = asyncio.get_running_loop().create_future()
+        fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        _TG_INFLIGHT_CHUNKS[ckey] = fut
         tried = set()
         last_exc = None
+        try:
+            for attempt in range(max(3, n_bots * 2)):
+                bot_idx = _pick_bot(tried, unit_idx + attempt, part["msg_id"])
+                tried.add(bot_idx)
+                client = working_pool[bot_idx]
+                cid = id(client)
+                _TG_BOT_INFLIGHT[cid] = _TG_BOT_INFLIGHT.get(cid, 0) + 1
+                req_timeout = 12.0 if (n_bots > 1 and attempt < n_bots) else 20.0
+                try:
+                    raw_bytes = await _tg_raw_get_file(
+                        client, chat_id, part["msg_id"], aligned_off, unit_sz, timeout_sec=req_timeout
+                    )
+                    if not fut.done():
+                        fut.set_result(raw_bytes)
+                    return raw_bytes
+                except (_TgFloodWait, _TgFloodPremiumWait) as fw:
+                    last_exc = fw
+                    win_state["win"] = max(2, win_state["win"] - max(1, win_state["win"] // 4))
+                    win_state["streak"] = 0
+                    logger.warning(f"⚠️ [TG RAW] FloodWait {fw.value}s on bot#{bot_idx} chat={chat_id} (win={win_state['win']})")
+                    _TG_BOT_COOLDOWN[cid] = time.monotonic() + min(fw.value + 1.0, 60.0)
+                    if n_bots == 1 or attempt >= n_bots:
+                        await asyncio.sleep(min(fw.value + 0.5, 15.0))
+                except Exception as exc:
+                    last_exc = exc
+                    win_state["win"] = max(2, win_state["win"] - 1)
+                    win_state["streak"] = 0
+                    logger.warning(f"⚠️ [TG RAW] Chunk err on bot#{bot_idx} chat={chat_id}: {type(exc).__name__}: {exc}")
+                    is_conn_err = isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError))
+                    _TG_BOT_COOLDOWN[cid] = time.monotonic() + (12.0 if is_conn_err else 3.0)
+                    err_u = str(exc).upper()
+                    if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
+                        await _invalidate_tg_access(user_id, chat_id, part["msg_id"], client)
+                    if attempt >= n_bots:
+                        await asyncio.sleep(min(0.5 * (attempt - n_bots + 1), 3.0))
+                finally:
+                    rem_inf = _TG_BOT_INFLIGHT.get(cid, 1) - 1
+                    if rem_inf <= 0:
+                        _TG_BOT_INFLIGHT.pop(cid, None)
+                    else:
+                        _TG_BOT_INFLIGHT[cid] = rem_inf
 
-        for attempt in range(max(3, n_bots * 2)):
-            bot_idx = _pick_bot(tried, unit_idx + attempt, part["msg_id"])
-            tried.add(bot_idx)
-            client = working_pool[bot_idx]
-            cid = id(client)
-            _TG_BOT_INFLIGHT[cid] = _TG_BOT_INFLIGHT.get(cid, 0) + 1
-            req_timeout = 15.0 if (n_bots > 1 and attempt < n_bots) else 20.0
-            try:
-                raw_bytes = await _tg_raw_get_file(
-                    client, chat_id, part["msg_id"], aligned_off, unit_sz, timeout_sec=req_timeout
-                )
-                if not raw_bytes:
-                    return unit_idx, b""
-                return unit_idx, raw_bytes[s_start:min(len(raw_bytes), s_end)]
-            except _TgFloodWait as fw:
-                last_exc = fw
-                logger.warning(f"⚠️ [TG RAW] FloodWait {fw.value}s on bot#{bot_idx} chat={chat_id}")
-                _TG_BOT_COOLDOWN[cid] = time.monotonic() + min(fw.value + 1.0, 60.0)
-                if n_bots == 1 or attempt >= n_bots:
-                    await asyncio.sleep(min(fw.value + 0.5, 15.0))
-            except Exception as exc:
-                last_exc = exc
-                logger.warning(f"⚠️ [TG RAW] Chunk err on bot#{bot_idx} chat={chat_id}: {type(exc).__name__}: {exc}")
-                is_conn_err = isinstance(exc, (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError))
-                _TG_BOT_COOLDOWN[cid] = time.monotonic() + (8.0 if is_conn_err else 3.0)
-                err_u = str(exc).upper()
-                if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
-                    await _invalidate_tg_access(user_id, chat_id, part["msg_id"], client)
-                if attempt >= n_bots:
-                    await asyncio.sleep(min(0.5 * (attempt - n_bots + 1), 3.0))
-            finally:
-                rem_inf = _TG_BOT_INFLIGHT.get(cid, 1) - 1
-                if rem_inf <= 0:
-                    _TG_BOT_INFLIGHT.pop(cid, None)
-                else:
-                    _TG_BOT_INFLIGHT[cid] = rem_inf
+            err = last_exc or RuntimeError("Telegram chunk fetch failed across all bots")
+            if not fut.done():
+                fut.set_exception(err)
+            raise err
+        except asyncio.CancelledError:
+            if not fut.done():
+                fut.cancel()
+            raise
+        finally:
+            if _TG_INFLIGHT_CHUNKS.get(ckey) is fut:
+                _TG_INFLIGHT_CHUNKS.pop(ckey, None)
 
-        raise last_exc or RuntimeError("Telegram chunk fetch failed across all bots")
+    async def _fetch_unit(unit_idx, unit):
+        part, aligned_off, unit_sz, s_start, s_end = unit
+        raw_bytes = await _fetch_raw_coalesced(unit_idx, part, aligned_off, unit_sz)
+        if not raw_bytes:
+            return unit_idx, b"", unit_sz
+        return unit_idx, raw_bytes[s_start:min(len(raw_bytes), s_end)], unit_sz
 
     # Fast path for single-chunk probes (instant TTFB without queue overhead)
     if len(units) == 1:
-        _, data = await _fetch_unit(0, units[0])
+        _, data, _ = await _fetch_unit(0, units[0])
         if data:
             yield data
         return
 
-    # Decoupled FIRST_COMPLETED producer + full-speed asyncio.Queue (no RAM cap)
-    buf_extra = 4
-    q_size = 4
+    # Adaptive AIMD producer + dynamic RAM budget + clean background drain on disconnect
     total_units = len(units)
-    max_in_memory = max_parallel + buf_extra
-    q = asyncio.Queue(maxsize=q_size)
-    scheduled = {}
-    results_buffer = {}
+    q = asyncio.Queue(maxsize=6)
+    scheduled = {}          # seq -> (task, reserved_bytes)
+    results_buffer = {}     # seq -> (chunk_bytes, reserved_bytes)
     next_to_schedule = 0
     next_to_put = 0
 
-    def _schedule_more():
+    async def _schedule_more():
         nonlocal next_to_schedule
+        cur_win = win_state["win"]
+        max_in_mem = cur_win + 4
         while (
             next_to_schedule < total_units
-            and len(scheduled) < max_parallel
-            and (len(scheduled) + len(results_buffer)) < max_in_memory
+            and len(scheduled) < cur_win
+            and (len(scheduled) + len(results_buffer)) < max_in_mem
         ):
             seq = next_to_schedule
+            unit_sz = units[seq][2]
+            await HYPER_MEM_BUDGET.reserve(unit_sz)
             next_to_schedule += 1
-            scheduled[seq] = asyncio.create_task(_fetch_unit(seq, units[seq]))
+            scheduled[seq] = (asyncio.create_task(_fetch_unit(seq, units[seq])), unit_sz)
 
     async def _producer():
         nonlocal next_to_put
         try:
-            _schedule_more()
+            await _schedule_more()
             while next_to_put < total_units:
                 if not scheduled:
-                    _schedule_more()
+                    await _schedule_more()
                     if not scheduled:
                         break
-                done, _ = await asyncio.wait(scheduled.values(), return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait([t for t, _ in scheduled.values()], return_when=asyncio.FIRST_COMPLETED)
                 for t in done:
-                    seq_idx, chunk_bytes = t.result()
+                    seq_idx, chunk_bytes, res_sz = t.result()
                     scheduled.pop(seq_idx, None)
-                    results_buffer[seq_idx] = chunk_bytes
+                    results_buffer[seq_idx] = (chunk_bytes, res_sz)
+                    win_state["streak"] += 1
+                    if win_state["streak"] >= win_state["win"] and win_state["win"] < max_win:
+                        win_state["win"] += 1
+                        win_state["streak"] = 0
                 while next_to_put in results_buffer:
-                    chunk_bytes = results_buffer.pop(next_to_put)
+                    chunk_bytes, res_sz = results_buffer.pop(next_to_put)
                     next_to_put += 1
                     if not chunk_bytes:
+                        await HYPER_MEM_BUDGET.release(res_sz)
                         next_to_put = total_units
                         break
-                    await q.put((chunk_bytes, None))
-                _schedule_more()
-            await q.put((None, None))
+                    try:
+                        await q.put((chunk_bytes, res_sz, None))
+                    except BaseException:
+                        await HYPER_MEM_BUDGET.release(res_sz)
+                        raise
+                await _schedule_more()
+            await q.put((None, 0, None))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             while q.full():
                 try:
-                    q.get_nowait()
+                    _, dropped_sz, _ = q.get_nowait()
+                    await HYPER_MEM_BUDGET.release(dropped_sz)
                 except asyncio.QueueEmpty:
                     break
-            await q.put((None, exc))
+            await q.put((None, 0, exc))
         finally:
-            for t in scheduled.values():
-                if not t.done():
-                    t.cancel()
-                else:
+            for _, res_sz in results_buffer.values():
+                await HYPER_MEM_BUDGET.release(res_sz)
+            results_buffer.clear()
+            drain_futs = []
+            for t, res_sz in scheduled.values():
+                if t.done():
                     try:
                         t.exception()
                     except Exception:
                         pass
+                    await HYPER_MEM_BUDGET.release(res_sz)
+                else:
+                    t.add_done_callback(lambda _f, sz=res_sz: asyncio.create_task(HYPER_MEM_BUDGET.release(sz)))
+                    drain_futs.append(t)
             scheduled.clear()
-            results_buffer.clear()
+            if drain_futs:
+                _tg_drain_in_background(drain_futs, timeout=20.0)
 
     producer_task = asyncio.create_task(_producer())
     try:
         while True:
             try:
-                chunk_bytes, err = await asyncio.wait_for(q.get(), timeout=60.0)
+                chunk_bytes, res_sz, err = await asyncio.wait_for(q.get(), timeout=60.0)
             except asyncio.TimeoutError:
                 raise TimeoutError(f"Telegram stream producer stalled (60s) on chat={chat_id}")
             if err is not None:
                 raise err
             if chunk_bytes is None:
                 break
-            yield chunk_bytes
+            try:
+                yield chunk_bytes
+            finally:
+                await HYPER_MEM_BUDGET.release(res_sz)
     finally:
+        while not q.empty():
+            try:
+                _, dropped_sz, _ = q.get_nowait()
+                if dropped_sz:
+                    await HYPER_MEM_BUDGET.release(dropped_sz)
+            except asyncio.QueueEmpty:
+                break
         if not producer_task.done():
             producer_task.cancel()
             try:
