@@ -1035,18 +1035,21 @@ async def _anilist_search(title: str, year=None, is_movie: bool = False):
     sess = await _video_http()
     gql = """
     query ($search: String, $formatIn: [MediaFormat]) {
-      Media(search: $search, type: ANIME, format_in: $formatIn, sort: [SEARCH_MATCH, POPULARITY_DESC]) {
-        id
-        idMal
-        title { romaji english native }
-        description(asHtml: false)
-        seasonYear
-        averageScore
-        genres
-        episodes
-        format
-        coverImage { extraLarge large }
-        bannerImage
+      Page(page: 1, perPage: 6) {
+        media(search: $search, type: ANIME, format_in: $formatIn, sort: [SEARCH_MATCH, POPULARITY_DESC]) {
+          id
+          idMal
+          title { romaji english native }
+          synonyms
+          description(asHtml: false)
+          seasonYear
+          averageScore
+          genres
+          episodes
+          format
+          coverImage { extraLarge large }
+          bannerImage
+        }
       }
     }
     """
@@ -1057,26 +1060,42 @@ async def _anilist_search(title: str, year=None, is_movie: bool = False):
             json={"query": gql, "variables": {"search": title, "formatIn": formats}},
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         ) as resp:
+            if resp.status == 429:
+                await asyncio.sleep(1.5)
+                return None
             if resp.status != 200:
                 return None
             data = await resp.json()
-            media = (data.get("data") or {}).get("Media")
-            if not media:
+            items = ((data.get("data") or {}).get("Page") or {}).get("media") or []
+            if not items:
                 return None
-            titles = media.get("title") or {}
+            best, best_sc = None, 0.0
+            for m in items:
+                titles = m.get("title") or {}
+                primary = titles.get("english") or titles.get("romaji") or titles.get("native") or ""
+                aliases = [titles.get("romaji"), titles.get("native")] + list(m.get("synonyms") or [])
+                sc = _v_score_candidate_aliases(
+                    title, year, primary, int(m.get("seasonYear") or 0),
+                    aliases=aliases, year_reliable=is_movie, year_lower_bound=not is_movie,
+                )
+                if sc > best_sc:
+                    best_sc, best = sc, m
+            if not best or best_sc < 0.55:
+                return None
+            titles = best.get("title") or {}
             best_title = titles.get("english") or titles.get("romaji") or titles.get("native") or title
-            desc = re.sub(r"<[^>]+>", "", str(media.get("description") or "")).strip()[:600]
-            score = media.get("averageScore")
+            desc = re.sub(r"<[^>]+>", "", str(best.get("description") or "")).strip()[:600]
+            score = best.get("averageScore")
             return {
-                "anilist_id": media.get("id"),
-                "mal_id": media.get("idMal"),
+                "anilist_id": best.get("id"),
+                "mal_id": best.get("idMal"),
                 "title": best_title,
                 "alt_title": titles.get("romaji"),
-                "year": media.get("seasonYear") or year,
-                "poster": (media.get("coverImage") or {}).get("extraLarge") or (media.get("coverImage") or {}).get("large"),
-                "background": media.get("bannerImage"),
+                "year": best.get("seasonYear") or year,
+                "poster": (best.get("coverImage") or {}).get("extraLarge") or (best.get("coverImage") or {}).get("large"),
+                "background": best.get("bannerImage"),
                 "description": desc,
-                "genres": list(media.get("genres") or [])[:6],
+                "genres": list(best.get("genres") or [])[:6],
                 "rating": f"{score / 10:.1f}" if score else None,
             }
     except Exception:
@@ -1095,7 +1114,151 @@ _V_INDIAN_LANG_NAMES = frozenset({"hindi", "tamil", "telugu", "malayalam", "kann
 _V_INDIAN_NETWORKS = frozenset({"Hotstar", "JioCinema", "ZEE5", "SonyLIV"})
 _V_TMDB_ALT_CACHE = _VideoLRU(150 if _V_LOW_RAM else 300)
 _V_CINEMETA_META_CACHE = _VideoLRU(150 if _V_LOW_RAM else 300)
+_V_TVMAZE_CACHE = _VideoLRU(150 if _V_LOW_RAM else 300)
+_V_LANG_NAME_TO_ISO1 = {
+    "english": "en", "hindi": "hi", "telugu": "te", "tamil": "ta",
+    "malayalam": "ml", "kannada": "kn", "bengali": "bn", "marathi": "mr",
+    "gujarati": "gu", "punjabi": "pa", "urdu": "ur", "japanese": "ja",
+    "korean": "ko", "chinese": "zh", "mandarin": "zh", "cantonese": "zh",
+    "thai": "th", "spanish": "es", "french": "fr", "german": "de",
+    "italian": "it", "portuguese": "pt", "russian": "ru", "arabic": "ar",
+    "turkish": "tr", "indonesian": "id", "vietnamese": "vi", "tagalog": "tl",
+}
 
+
+async def _tvmaze_get(path: str, params=None):
+    sess = await _video_http()
+    url = f"https://api.tvmaze.com{path}"
+    for attempt in range(2):
+        try:
+            async with sess.get(url, params=params, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status == 429 and attempt == 0:
+                    await asyncio.sleep(2.0)
+                    continue
+                if resp.status != 200:
+                    return None
+                return await resp.json()
+        except Exception:
+            if attempt == 0:
+                await asyncio.sleep(0.4)
+    return None
+
+
+async def _tvmaze_show_embedded(show_id: int):
+    ck = f"show:{int(show_id)}"
+    cached = _V_TVMAZE_CACHE.get(ck)
+    if cached is not None:
+        return cached
+    data = await _tvmaze_get(f"/shows/{int(show_id)}", params=[("embed[]", "akas"), ("embed[]", "episodes")])
+    if data:
+        _V_TVMAZE_CACHE.set(ck, data)
+    return data
+
+
+async def _tvmaze_search(title: str, year=None, hints=None, season=None, episode=None):
+    """Zero-key TV fallback with AKAs, IMDb IDs, language/country hints, and episode verification."""
+    hits = await _tvmaze_get("/search/shows", params={"q": title})
+    if not isinstance(hits, list) or not hits:
+        return None
+
+    cands = []
+    for h in hits[:10]:
+        show = (h or {}).get("show") or {}
+        sid = show.get("id")
+        if not sid:
+            continue
+        r_title = str(show.get("name") or "").strip()
+        r_year = _v_year_from_str(show.get("premiered") or "")
+        lang_name = str(show.get("language") or "").strip().lower()
+        lang_iso = _V_LANG_NAME_TO_ISO1.get(lang_name, "")
+        country_obj = (show.get("network") or {}).get("country") or (show.get("webChannel") or {}).get("country") or {}
+        ccode = str(country_obj.get("code") or "").strip().upper()
+        countries = [ccode] if ccode else []
+        sc = _v_score_candidate(title, year, r_title, r_year, year_reliable=False, year_lower_bound=True)
+        ns = _v_title_similarity(title, r_title)
+        cands.append({
+            "id": sid, "title": r_title, "year": r_year or None,
+            "lang": lang_iso, "countries": countries,
+            "indian": _v_is_indian_meta(lang_iso, countries),
+            "score": sc, "name_score": ns, "show": show, "detail": None,
+        })
+
+    if not cands:
+        return None
+
+    # Fetch embedded AKAs + episodes for top candidates when primary score isn't already a strong match
+    top_n = 3 if max((c["score"] for c in cands), default=0.0) < _V_STRONG_MATCH else 1
+    for c in sorted(cands, key=lambda x: x["score"], reverse=True)[:top_n]:
+        det = await _tvmaze_show_embedded(c["id"])
+        if not det:
+            continue
+        c["detail"] = det
+        akas = [
+            str(a.get("name") or "").strip()
+            for a in ((det.get("_embedded") or {}).get("akas") or [])
+            if isinstance(a, dict) and a.get("name")
+        ]
+        if akas:
+            c["score"] = max(
+                c["score"],
+                _v_score_candidate_aliases(title, year, c["title"], c["year"] or 0, aliases=akas, year_reliable=False, year_lower_bound=True),
+            )
+            c["name_score"] = max(c["name_score"], _v_alias_similarity(title, c["title"], akas))
+        if c["score"] >= _V_STRONG_MATCH and season is None:
+            break
+
+    cands.sort(key=lambda x: x["score"], reverse=True)
+    ordered = _v_order_candidates(cands, year=year, hints=hints, threshold=_V_CINEMETA_THRESHOLD)
+    if not ordered:
+        return None
+
+    chosen_cand, chosen_det, ep_missing = ordered[0], None, False
+    check_limit = 3 if (season is not None and episode is not None) else 1
+    first_pair = None
+    for cand in ordered[:check_limit]:
+        det = cand.get("detail") or await _tvmaze_show_embedded(cand["id"]) or cand["show"]
+        if first_pair is None:
+            first_pair = (cand, det)
+        if season is None or episode is None:
+            chosen_cand, chosen_det, ep_missing = cand, det, False
+            break
+        scounts = {}
+        for ep in ((det.get("_embedded") or {}).get("episodes") or []):
+            try:
+                sn, en = int(ep.get("season")), int(ep.get("number"))
+                if sn >= 0 and en > 0:
+                    scounts[sn] = max(scounts.get(sn, 0), en)
+            except (TypeError, ValueError):
+                continue
+        if _v_episode_status(scounts, season, episode) != "missing":
+            chosen_cand, chosen_det, ep_missing = cand, det, False
+            break
+    else:
+        chosen_cand, chosen_det = first_pair
+        ep_missing = True
+
+    show = chosen_det or chosen_cand["show"]
+    imdb_raw = str(((show.get("externals") or {}).get("imdb")) or "").strip().lower()
+    imdb_id = imdb_raw if imdb_raw.startswith("tt") else None
+    img = show.get("image") or {}
+    rating_avg = (show.get("rating") or {}).get("average")
+    desc = re.sub(r"<[^>]+>", "", str(show.get("summary") or "")).strip()[:600] or None
+    return {
+        "meta": {
+            "imdb_id": imdb_id,
+            "title": show.get("name") or chosen_cand["title"] or title,
+            "year": _v_year_from_str(show.get("premiered") or "") or chosen_cand["year"] or year,
+            "original_language": chosen_cand["lang"] or None,
+            "poster": img.get("original") or img.get("medium") or None,
+            "description": desc,
+            "genres": list(show.get("genres") or [])[:6] or None,
+            "rating": f"{float(rating_avg):.1f}" if rating_avg else None,
+        },
+        "name_score": chosen_cand["name_score"],
+        "score": chosen_cand["score"],
+        "ep_missing": ep_missing,
+        "indian": chosen_cand["indian"],
+    }
 
 def _v_fold_accents(text: str) -> str:
     if not text or not all(ord(c) < 0x250 or unicodedata.combining(c) for c in text):
@@ -1603,14 +1766,14 @@ async def _omdb_search(title: str, year=None, is_movie: bool = True):
         return None
 
 
-async def _kitsu_search(title: str):
-    """Public Kitsu JSON:API lookup (zero API key required, returns kitsu:<id> for Stremio anime addons)."""
+async def _kitsu_search(title: str, year=None, is_movie: bool = False):
+    """Scored Kitsu JSON:API lookup (checks titles, canonicalTitle, abbreviatedTitles & year)."""
     sess = await _video_http()
     url = "https://kitsu.io/api/edge/anime"
     try:
         async with sess.get(
             url,
-            params={"filter[text]": title, "page[limit]": "3"},
+            params={"filter[text]": title, "page[limit]": "6"},
             headers={"Accept": "application/vnd.api+json"},
         ) as resp:
             if resp.status != 200:
@@ -1618,15 +1781,28 @@ async def _kitsu_search(title: str):
             data = (await resp.json()).get("data") or []
             if not data:
                 return None
-            top = data[0]
-            attr = top.get("attributes") or {}
+            best, best_sc = None, 0.0
+            for item in data:
+                attr = item.get("attributes") or {}
+                titles = attr.get("titles") or {}
+                primary = titles.get("en") or titles.get("en_jp") or attr.get("canonicalTitle") or ""
+                aliases = list(titles.values()) + [attr.get("canonicalTitle")] + list(attr.get("abbreviatedTitles") or [])
+                yr_i = _v_year_from_str(attr.get("startDate") or "")
+                sc = _v_score_candidate_aliases(
+                    title, year, primary, yr_i,
+                    aliases=aliases, year_reliable=is_movie, year_lower_bound=not is_movie,
+                )
+                if sc > best_sc:
+                    best_sc, best = sc, item
+            if not best or best_sc < 0.55:
+                return None
+            attr = best.get("attributes") or {}
             titles = attr.get("titles") or {}
             best_t = titles.get("en") or titles.get("en_jp") or attr.get("canonicalTitle") or title
-            start_d = str(attr.get("startDate") or "")
-            yr = int(start_d[:4]) if len(start_d) >= 4 and start_d[:4].isdigit() else None
+            yr = _v_year_from_str(attr.get("startDate") or "") or year
             rating = attr.get("averageRating")
             return {
-                "kitsu_id": str(top.get("id")),
+                "kitsu_id": str(best.get("id")),
                 "title": best_t,
                 "year": yr,
                 "poster": (attr.get("posterImage") or {}).get("large") or (attr.get("posterImage") or {}).get("original"),
@@ -1638,8 +1814,8 @@ async def _kitsu_search(title: str):
         return None
 
 
-async def _jikan_mal_search(title: str):
-    """Public Jikan v4 (MyAnimeList) lookup, or official MAL v2 if user provides a MAL Client ID."""
+async def _jikan_mal_search(title: str, year=None, is_movie: bool = False):
+    """Scored Jikan v4 (MyAnimeList) lookup (3 req/s, 60 req/min) or official MAL v2 with Client ID."""
     sess = await _video_http()
     cfg = VIDEO_STATE.get("config") or {}
     mal_cid = (cfg.get("mal_client_id") or "").strip()
@@ -1647,46 +1823,69 @@ async def _jikan_mal_search(title: str):
         if mal_cid:
             async with sess.get(
                 "https://api.myanimelist.net/v2/anime",
-                params={"q": title[:64], "limit": "3", "fields": "id,title,main_picture,synopsis,mean,start_date,genres"},
+                params={"q": title[:64], "limit": "6", "fields": "id,title,main_picture,synopsis,mean,start_date,genres"},
                 headers={"X-MAL-CLIENT-ID": mal_cid},
             ) as resp:
                 if resp.status == 200:
                     nodes = (await resp.json()).get("data") or []
-                    if nodes:
-                        n = nodes[0].get("node") or {}
-                        sd = str(n.get("start_date") or "")
+                    best_n, best_sc = None, 0.0
+                    for entry in nodes:
+                        n = entry.get("node") or {}
+                        yr_i = _v_year_from_str(n.get("start_date") or "")
+                        sc = _v_score_candidate(title, year, n.get("title") or "", yr_i, year_reliable=is_movie, year_lower_bound=not is_movie)
+                        if sc > best_sc:
+                            best_sc, best_n = sc, n
+                    if best_n and best_sc >= 0.55:
                         return {
-                            "mal_id": n.get("id"),
-                            "title": n.get("title") or title,
-                            "year": int(sd[:4]) if len(sd) >= 4 and sd[:4].isdigit() else None,
-                            "poster": (n.get("main_picture") or {}).get("large") or (n.get("main_picture") or {}).get("medium"),
-                            "description": str(n.get("synopsis") or "")[:600] or None,
-                            "genres": [g.get("name") for g in (n.get("genres") or []) if g.get("name")][:6] or None,
-                            "rating": f"{float(n['mean']):.1f}" if n.get("mean") else None,
+                            "mal_id": best_n.get("id"),
+                            "title": best_n.get("title") or title,
+                            "year": _v_year_from_str(best_n.get("start_date") or "") or year,
+                            "poster": (best_n.get("main_picture") or {}).get("large") or (best_n.get("main_picture") or {}).get("medium"),
+                            "description": str(best_n.get("synopsis") or "")[:600] or None,
+                            "genres": [g.get("name") for g in (best_n.get("genres") or []) if g.get("name")][:6] or None,
+                            "rating": f"{float(best_n['mean']):.1f}" if best_n.get("mean") else None,
                         }
-        async with sess.get("https://api.jikan.moe/v4/anime", params={"q": title, "limit": "3"}) as resp:
-            if resp.status != 200:
-                return None
-            items = (await resp.json()).get("data") or []
-            if not items:
-                return None
-            top = items[0]
-            imgs = (top.get("images") or {}).get("jpg") or {}
-            return {
-                "mal_id": top.get("mal_id"),
-                "title": top.get("title_english") or top.get("title") or title,
-                "year": top.get("year"),
-                "poster": imgs.get("large_image_url") or imgs.get("image_url"),
-                "description": str(top.get("synopsis") or "")[:600] or None,
-                "genres": [g.get("name") for g in (top.get("genres") or []) if g.get("name")][:6] or None,
-                "rating": f"{float(top['score']):.1f}" if top.get("score") else None,
-            }
+        for attempt in range(2):
+            async with sess.get("https://api.jikan.moe/v4/anime", params={"q": title, "limit": "6"}) as resp:
+                if resp.status == 429 and attempt == 0:
+                    await asyncio.sleep(1.2)
+                    continue
+                if resp.status != 200:
+                    return None
+                items = (await resp.json()).get("data") or []
+                if not items:
+                    return None
+                best, best_sc = None, 0.0
+                for it in items:
+                    primary = it.get("title_english") or it.get("title") or ""
+                    aliases = [it.get("title"), it.get("title_japanese")] + list(it.get("title_synonyms") or []) + [
+                        t.get("title") for t in (it.get("titles") or []) if isinstance(t, dict) and t.get("title")
+                    ]
+                    yr_i = int(it.get("year") or _v_year_from_str(((it.get("aired") or {}).get("from")) or ""))
+                    sc = _v_score_candidate_aliases(
+                        title, year, primary, yr_i,
+                        aliases=aliases, year_reliable=is_movie, year_lower_bound=not is_movie,
+                    )
+                    if sc > best_sc:
+                        best_sc, best = sc, it
+                if not best or best_sc < 0.55:
+                    return None
+                imgs = (best.get("images") or {}).get("jpg") or {}
+                return {
+                    "mal_id": best.get("mal_id"),
+                    "title": best.get("title_english") or best.get("title") or title,
+                    "year": best.get("year") or _v_year_from_str(((best.get("aired") or {}).get("from")) or "") or year,
+                    "poster": imgs.get("large_image_url") or imgs.get("image_url"),
+                    "description": str(best.get("synopsis") or "")[:600] or None,
+                    "genres": [g.get("name") for g in (best.get("genres") or []) if g.get("name")][:6] or None,
+                    "rating": f"{float(best['score']):.1f}" if best.get("score") else None,
+                }
     except Exception:
         return None
 
 
-async def _mdl_kuryana_search(title: str):
-    """Public MyDramaList lookup via Kuryana v2 (zero API key, enriches romanized Asian Dramas)."""
+async def _mdl_kuryana_search(title: str, year=None, is_movie: bool = False):
+    """Scored MyDramaList lookup via Kuryana v2 (rejects weak/mismatched hits so query_title stays clean)."""
     sess = await _video_http()
     try:
         async with sess.get(
@@ -1700,19 +1899,36 @@ async def _mdl_kuryana_search(title: str):
             data = payload.get("data") if isinstance(payload, dict) else None
             res = (data.get("results") if isinstance(data, dict) else None) or (payload.get("results") if isinstance(payload, dict) else None) or {}
             dramas = res.get("dramas") if isinstance(res, dict) else (res if isinstance(res, list) else [])
-            if not dramas or not isinstance(dramas[0], dict):
+            if not dramas:
                 return None
-            top = dramas[0]
-            yr_val = str(top.get("year") or "")
+            best, best_sc = None, 0.0
+            for d in dramas[:8]:
+                if not isinstance(d, dict):
+                    continue
+                d_type = str(d.get("type") or "").lower()
+                if is_movie and "drama" in d_type:
+                    continue
+                if not is_movie and "movie" in d_type:
+                    continue
+                d_title = str(d.get("title") or "").strip()
+                d_year = _v_year_from_str(d.get("year") or "")
+                sc = _v_score_candidate(
+                    title, year, d_title, d_year,
+                    year_reliable=is_movie, year_lower_bound=not is_movie,
+                )
+                if sc > best_sc:
+                    best_sc, best = sc, d
+            if not best or best_sc < _V_CINEMETA_THRESHOLD:
+                return None
+            yr_i = _v_year_from_str(best.get("year") or "")
             return {
-                "mdl_slug": top.get("slug") or None,
-                "title": top.get("title") or title,
-                "year": int(yr_val) if yr_val.isdigit() else None,
-                "poster": top.get("thumb") or top.get("poster") or None,
+                "mdl_slug": best.get("slug") or None,
+                "title": best.get("title") or title,
+                "year": yr_i or year,
+                "poster": best.get("thumb") or best.get("poster") or None,
             }
     except Exception:
         return None
-
 
 def _v_merge_meta(dest: dict, src: dict, overwrite_title: bool = False):
     if not src:
@@ -1737,7 +1953,7 @@ async def _resolve_video_metadata(
     exp_tag = f"{explicit_id[0]}:{explicit_id[1]}" if explicit_id else ""
     ind_tag = "1" if hints.get("indian") else "0"
     se_tag = f"s{int(season)}" if (not ((media_type == "movie") or is_anime_movie) and season is not None) else ""
-    cache_key = f"v2::{media_type}::{int(bool(is_anime_movie))}::{norm_t}::{year or ''}::{ind_tag}::{se_tag}::{exp_tag}"
+    cache_key = f"v3::{media_type}::{int(bool(is_anime_movie))}::{norm_t}::{year or ''}::{ind_tag}::{se_tag}::{exp_tag}"
 
     cached = VIDEO_META_CACHE.get(cache_key)
     if cached is not None:
@@ -1757,6 +1973,7 @@ async def _resolve_video_metadata(
         use_anilist = bool(cfg.get("anilist_enabled", True))
         use_kitsu = bool(cfg.get("kitsu_enabled", True))
         use_jikan = bool(cfg.get("jikan_enabled", True))
+        use_tvmaze = bool(cfg.get("tvmaze_enabled", True))
         has_tmdb_key = bool((cfg.get("tmdb_api_key") or os.environ.get("TMDB_API_KEY") or "").strip())
         tmdb_is_movie = (media_type == "movie") or is_anime_movie
         tmdb_endpoint = "movie" if tmdb_is_movie else "tv"
@@ -1816,34 +2033,34 @@ async def _resolve_video_metadata(
                     }, overwrite_title=True)
                     sources_hit.append("tmdb")
 
-        # 1. Anime / Asian Drama specialized APIs
+        # 1. Anime / Asian Drama specialized APIs (all internally alias- & year-scored)
         if not meta.get("imdb_id") and not meta.get("tmdb_id"):
             if media_type == "anime":
                 if use_anilist:
                     ani = await _anilist_search(clean_title, year=year, is_movie=is_anime_movie)
-                    if ani and _v_alias_similarity(clean_title, ani.get("title") or "", [ani.get("alt_title")]) >= 0.55:
+                    if ani:
                         _v_merge_meta(meta, ani, overwrite_title=True)
                         query_title = ani.get("title") or clean_title
                         sources_hit.append("anilist")
                 if use_kitsu:
-                    kit = await _kitsu_search(query_title)
-                    if kit and _v_title_similarity(query_title, kit.get("title") or "") >= 0.55:
+                    kit = await _kitsu_search(query_title, year=year, is_movie=is_anime_movie)
+                    if kit:
                         _v_merge_meta(meta, kit)
                         sources_hit.append("kitsu")
                 if use_jikan and (not meta.get("mal_id") or not meta.get("poster")):
-                    mal = await _jikan_mal_search(query_title)
-                    if mal and _v_title_similarity(query_title, mal.get("title") or "") >= 0.55:
+                    mal = await _jikan_mal_search(query_title, year=year, is_movie=is_anime_movie)
+                    if mal:
                         _v_merge_meta(meta, mal)
                         sources_hit.append("mal")
             elif media_type == "asian_drama" and bool(cfg.get("mdl_enabled", True)):
-                mdl = await _mdl_kuryana_search(clean_title)
-                if mdl and _v_title_similarity(clean_title, mdl.get("title") or "") >= 0.60:
+                mdl = await _mdl_kuryana_search(clean_title, year=year, is_movie=tmdb_is_movie)
+                if mdl:
                     _v_merge_meta(meta, mdl)
                     if mdl.get("title"):
                         query_title = mdl["title"]
                     sources_hit.append("mdl")
 
-        # 2. Scored TMDB + Scored Cinemeta cross-ranked (exact name > episode exists > hint fit)
+        # 2. Scored TMDB + Scored Cinemeta + Zero-Key TVMaze (TV only) cross-ranked
         tmdb_hit = None
         if has_tmdb_key and not meta.get("tmdb_id"):
             tmdb_hit = await _tmdb_search_scored(
@@ -1864,31 +2081,73 @@ async def _resolve_video_metadata(
                 season=season, episode=episode,
             )
 
-        # Pick the better match when both returned candidates
-        if tmdb_hit and cm_hit:
-            t_rank = (tmdb_hit["name_score"] >= _V_EXACT_NAME, not tmdb_hit["ep_missing"], tmdb_hit["score"])
-            c_rank = (cm_hit["name_score"] >= _V_EXACT_NAME, not cm_hit["ep_missing"], cm_hit["score"])
-            if c_rank > t_rank:
-                _v_merge_meta(meta, cm_hit["meta"], overwrite_title=(media_type != "anime"))
-                sources_hit.append("cinemeta")
-                # Enrich language/tmdb_id from TMDB via IMDb id if available
-                if has_tmdb_key and meta.get("imdb_id"):
-                    found = await _tmdb_get(f"/find/{meta['imdb_id']}", {"external_source": "imdb_id"}) or {}
-                    fhits = found.get("movie_results" if tmdb_is_movie else "tv_results") or []
-                    if fhits:
-                        _v_merge_meta(meta, {"tmdb_id": fhits[0].get("id"), "original_language": fhits[0].get("original_language")})
-            else:
-                _v_merge_meta(meta, tmdb_hit["meta"], overwrite_title=(media_type != "anime"))
-                sources_hit.append("tmdb")
-                if not meta.get("imdb_id") and _v_title_similarity(meta.get("title") or "", cm_hit["meta"].get("title") or "") >= 0.85:
-                    _v_merge_meta(meta, cm_hit["meta"])
-                    sources_hit.append("cinemeta")
-        elif tmdb_hit:
-            _v_merge_meta(meta, tmdb_hit["meta"], overwrite_title=(media_type != "anime"))
-            sources_hit.append("tmdb")
-        elif cm_hit:
-            _v_merge_meta(meta, cm_hit["meta"], overwrite_title=(media_type != "anime" and not meta.get("title")))
-            sources_hit.append("cinemeta")
+        tv_hit = None
+        cm_weak = (
+            cm_hit is None
+            or cm_hit["name_score"] < _V_EXACT_NAME
+            or cm_hit["ep_missing"]
+            or not cm_hit["meta"].get("imdb_id")
+        )
+        tm_weak = (
+            tmdb_hit is None
+            or tmdb_hit["name_score"] < _V_EXACT_NAME
+            or tmdb_hit["ep_missing"]
+            or not tmdb_hit["meta"].get("imdb_id")
+        )
+        need_tvmaze = (
+            not tmdb_is_movie
+            and use_tvmaze
+            and not meta.get("imdb_id")
+            and (tm_weak and (cm_weak or media_type == "asian_drama" or bool(hints.get("indian"))))
+        )
+        if need_tvmaze:
+            tv_hit = await _tvmaze_search(
+                query_title, year=year, hints=hints, season=season, episode=episode,
+            )
+
+        # Rank all available candidates: exact name > episode exists > hint fit > score
+        def _hint_rank(hit):
+            if not hints.get("indian") or hit.get("indian") is None:
+                return 1
+            return 2 if hit.get("indian") else 0
+
+        ranked = []
+        if tmdb_hit:
+            ranked.append(("tmdb", tmdb_hit))
+        if cm_hit:
+            ranked.append(("cinemeta", cm_hit))
+        if tv_hit:
+            ranked.append(("tvmaze", tv_hit))
+
+        if ranked:
+            ranked.sort(
+                key=lambda pair: (
+                    pair[1]["name_score"] >= _V_EXACT_NAME,
+                    not pair[1]["ep_missing"],
+                    _hint_rank(pair[1]),
+                    pair[1]["score"],
+                    1 if pair[0] == "tmdb" else 0,
+                ),
+                reverse=True,
+            )
+            win_src, win_hit = ranked[0]
+            _v_merge_meta(meta, win_hit["meta"], overwrite_title=(media_type != "anime" and not meta.get("title") or (win_src == "tmdb" and media_type != "anime")))
+            sources_hit.append(win_src)
+
+            # Backfill missing IMDb ID, original_language, or poster from matching runners-up
+            for other_src, other_hit in ranked[1:]:
+                same_imdb = bool(meta.get("imdb_id") and other_hit["meta"].get("imdb_id") == meta.get("imdb_id"))
+                same_name = _v_title_similarity(meta.get("title") or "", other_hit["meta"].get("title") or "") >= 0.85
+                if same_imdb or same_name:
+                    _v_merge_meta(meta, other_hit["meta"])
+                    sources_hit.append(other_src)
+
+            # Enrich tmdb_id/original_language via IMDb ID when non-TMDB won and TMDB key exists
+            if has_tmdb_key and win_src != "tmdb" and meta.get("imdb_id") and not meta.get("tmdb_id"):
+                found = await _tmdb_get(f"/find/{meta['imdb_id']}", {"external_source": "imdb_id"}) or {}
+                fhits = found.get("movie_results" if tmdb_is_movie else "tv_results") or []
+                if fhits:
+                    _v_merge_meta(meta, {"tmdb_id": fhits[0].get("id"), "original_language": fhits[0].get("original_language")})
 
         # 3. Strict IMDb Suggest fallback (never crosses movie <-> series, checks similarity)
         if use_cinemeta and not meta.get("imdb_id"):
@@ -1904,24 +2163,24 @@ async def _resolve_video_metadata(
                 _v_merge_meta(meta, om)
                 sources_hit.append("omdb")
 
-        # 5. Auto-Detect Anime Backfill: if TMDB/Cinemeta revealed East Asian Animation, pull AniList/Kitsu/MAL IDs too
+        # 5. Auto-Detect Anime Backfill: if TMDB/Cinemeta/TVMaze revealed East Asian Animation, pull AniList/Kitsu/MAL IDs too
         g_low = {str(g).lower() for g in (meta.get("genres") or [])}
         olang = str(meta.get("original_language") or "").lower()
         if media_type != "anime" and ("animation" in g_low or "anime" in g_low) and olang in ("ja", "zh", "cn", "ko"):
             ani_q = meta.get("title") or query_title
             if use_anilist and not meta.get("anilist_id"):
                 ani = await _anilist_search(ani_q, year=meta.get("year") or year, is_movie=tmdb_is_movie)
-                if ani and _v_alias_similarity(ani_q, ani.get("title") or "", [ani.get("alt_title")]) >= 0.55:
+                if ani:
                     _v_merge_meta(meta, ani)
                     sources_hit.append("anilist")
             if use_kitsu and not meta.get("kitsu_id"):
-                kit = await _kitsu_search(ani_q)
-                if kit and _v_title_similarity(ani_q, kit.get("title") or "") >= 0.55:
+                kit = await _kitsu_search(ani_q, year=meta.get("year") or year, is_movie=tmdb_is_movie)
+                if kit:
                     _v_merge_meta(meta, kit)
                     sources_hit.append("kitsu")
             if use_jikan and not meta.get("mal_id"):
-                mal = await _jikan_mal_search(ani_q)
-                if mal and _v_title_similarity(ani_q, mal.get("title") or "") >= 0.55:
+                mal = await _jikan_mal_search(ani_q, year=meta.get("year") or year, is_movie=tmdb_is_movie)
+                if mal:
                     _v_merge_meta(meta, mal)
                     sources_hit.append("mal")
 
@@ -2466,6 +2725,9 @@ async def _v_parse_subtitle_message(msg, chat_id: int, topic_id=None, source_key
     meta = await _resolve_video_metadata(
         parsed["clean_title"], year=parsed["year"],
         media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
+        season=parsed.get("season"), episode=parsed.get("episode"),
+        hints=_v_build_release_hints(parsed),
+        explicit_id=_v_extract_explicit_id(f"{msg.caption or ''}\n{fname}", msg=msg),
     )
     if not meta.get("canonical_id"):
         return None
@@ -2741,6 +3003,9 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
         meta = await _resolve_video_metadata(
             parsed["clean_title"], year=parsed["year"],
             media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
+            season=parsed.get("season"), episode=parsed.get("episode"),
+            hints=_v_build_release_hints(parsed),
+            explicit_id=_v_extract_explicit_id(f"{caption}\n{zip_name}\n{base_file}", msg=msg),
         )
         item = {
             "id": iid,
