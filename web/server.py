@@ -1072,7 +1072,7 @@ async def _api_cancel_watcher(request):
 from collections import deque
 
 _LOG_ERR_RE = re.compile(r"( - ERROR - | - WARNING - |Traceback|Exception|Error:)", re.I)
-_LOG_MEDIA_RE = re.compile(r"(\[VideoAddon\]|\[MusicAddon\]|\[GDrive\]|\[HttpIndex\]|\[TG RAW\]|/stremio/|/music/)", re.I)
+_LOG_MEDIA_RE = re.compile(r"(\[VideoAddon\]|\[MusicAddon\]|\[GDrive\]|\[HttpIndex\]|\[TG RAW\]|\[TG HYPER-STREAM\]|\[HyperDL\]|/stremio/|/music/)", re.I)
 
 def _read_logs_sync(level="all", limit=200):
     """Streams bot.log with low RAM and filters server-side so tracebacks don't wipe out media logs."""
@@ -2387,7 +2387,7 @@ async def _api_spectrogram_web_handler(request):
                 
             msg = await uclient.get_messages(chat_id, msg_id)
             if msg.empty: return web.json_response({"status": "error", "message": "Message not found or inaccessible"})
-            await uclient.download_media(msg, file_name=str(original_file))
+            await hyper_download_media(uclient, msg, file_name=str(original_file), user_id=uid)
         elif url.startswith("http"):
             await full_download_http(url, original_file)
         else:
@@ -3110,7 +3110,7 @@ async def _init_worker_bots_locked(user_id=None):
             tok = str(token or "").strip()
             if not tok:
                 return idx, None
-            extra = get_transmission_kwargs(workers=workers_n, is_bot=True) if kind in ("stream", "music") else {}
+            extra = get_transmission_kwargs(workers=workers_n, is_bot=True) if kind in ("stream", "music", "task") else {}
             for attempt in range(2):
                 bot_client = Client(
                     f"{kind}_bot_{uid}_{idx}",
@@ -4083,11 +4083,12 @@ async def _api_edit_media_handler(request):
         except: pass
         
         uclient = USER_CLIENTS.get(uid)
+        task_bots = USER_TASK_BOTS.get(uid, [])
         stream_bots = USER_STREAM_BOTS.get(uid, [])
         has_access = False
         
-        # Priority 1: Test Stream Bots and Main Bot
-        for b in stream_bots + [app]:
+        # Priority 1: Test Task Bots, Stream Bots, and Main Bot
+        for b in task_bots + stream_bots + [app]:
             try:
                 if not getattr(b, "is_connected", False): await b.connect()
                 await b.get_chat(upload_chat_id)
@@ -4280,6 +4281,28 @@ async def _api_edit_media_handler(request):
                 return {"duration": duration, "performer": artist, "title": title, "thumb": cover_path}
             except Exception:
                 return {}
+
+        async def _pick_editor_uploader(target_chat_id, fsize, is_prem, uclient_ref):
+            if fsize > (1980 * 1024 * 1024) and is_prem:
+                if uclient_ref and getattr(uclient_ref, "is_connected", False):
+                    return uclient_ref, False
+            loads = globals().get("_HYPER_WORK_LOADS") or {}
+            for pool_bots in (USER_TASK_BOTS.get(uid, []), USER_STREAM_BOTS.get(uid, [])):
+                for b in sorted(list(pool_bots), key=lambda c: loads.get(id(c), 0)):
+                    try:
+                        if not getattr(b, "is_connected", False):
+                            await b.connect()
+                        await b.get_chat(target_chat_id)
+                        return b, True
+                    except Exception:
+                        pass
+            try:
+                await app.get_chat(target_chat_id)
+                return app, True
+            except Exception:
+                if uclient_ref and getattr(uclient_ref, "is_connected", False):
+                    return uclient_ref, False
+            return app, True
         
         try:
             status_msg = await app.send_message(uid, f"⚙️ **Media Editor Task Started!**\n\n📄 **Target:** `{new_name}`\n⏳ **Phase:** Downloading sources...")
@@ -4313,7 +4336,7 @@ async def _api_edit_media_handler(request):
                                 wp, _ = await _get_working_tg_pool(uid, eparsed["chat_id"], eparsed["msg_id"])
                                 eclient = wp[0] if wp else app
                                 emsg = await get_client_msg(eclient, eparsed["chat_id"], eparsed["msg_id"])
-                                await eclient.download_media(emsg, file_name=str(ext_path))
+                                await hyper_download_media(eclient, emsg, file_name=str(ext_path), user_id=uid)
                             else:
                                 await full_download_http(ext_link, str(ext_path), task_uuid=task_uuid)
                         except Exception: pass
@@ -4377,22 +4400,53 @@ async def _api_edit_media_handler(request):
                 EDITOR_UI_STATE[task_uuid]["phase"] = f"Downloading {num_parts} Part{'s' if num_parts > 1 else ''}"
                 await safe_tg_edit(status_msg, f"📥 **Downloading & Stitching {num_parts} Part{'s' if num_parts > 1 else ''}...**\n\n📄 `{new_name}`")
                 
-                # STITCHING DOWNLOADER (Streams all parts directly into a single massive file)
-                with open(input_file, "wb") as f_out:
-                    downloaded = 0
-                    for m_idx, msg in enumerate(messages_to_stitch):
-                        async for chunk in client_to_use.stream_media(msg):
-                            f_out.write(chunk)
-                            downloaded += len(chunk)
-                            
-                            try:
-                                if asyncio.iscoroutinefunction(progress):
-                                    await progress(downloaded, total_bytes, "down", task_uuid)
-                                else:
-                                    progress(downloaded, total_bytes, "down", task_uuid)
-                            except Exception as e:
-                                if "CANCELLED" in str(e).upper():
-                                    raise Exception("Download Cancelled by User")
+                # HYPER-DL / MULTI-BOT STITCHING DOWNLOADER
+                if num_parts == 1:
+                    ed_dump = upload_chat_id if dest not in ("tg", "gofile") else None
+                    ed_thread = upload_thread_id if dest not in ("tg", "gofile") else None
+                    await hyper_download_media(
+                        client_to_use, messages_to_stitch[0], file_name=str(input_file),
+                        user_id=uid, dump_chat=ed_dump, dump_thread_id=ed_thread,
+                        progress=progress, progress_args=["down", task_uuid],
+                    )
+                else:
+                    parts_map = []
+                    cur_off = 0
+                    for m in messages_to_stitch:
+                        mdoc = m.document or m.video or m.audio
+                        psz = int(getattr(mdoc, "file_size", 0) or 0)
+                        if psz > 0:
+                            parts_map.append({"msg_id": m.id, "start": cur_off, "end": cur_off + psz, "size": psz})
+                            cur_off += psz
+                    with open(input_file, "wb") as f_out:
+                        downloaded = 0
+                        if parts_map and cur_off > 0:
+                            async for chunk in parallel_stream_generator(
+                                client_to_use, chat_id, parts_map, 0, cur_off, valid_pool=working_pool
+                            ):
+                                await asyncio.to_thread(f_out.write, chunk)
+                                downloaded += len(chunk)
+                                try:
+                                    if asyncio.iscoroutinefunction(progress):
+                                        await progress(downloaded, cur_off, "down", task_uuid)
+                                    else:
+                                        progress(downloaded, cur_off, "down", task_uuid)
+                                except Exception as e:
+                                    if "CANCELLED" in str(e).upper():
+                                        raise Exception("Download Cancelled by User")
+                        else:
+                            for msg in messages_to_stitch:
+                                async for chunk in client_to_use.stream_media(msg):
+                                    await asyncio.to_thread(f_out.write, chunk)
+                                    downloaded += len(chunk)
+                                    try:
+                                        if asyncio.iscoroutinefunction(progress):
+                                            await progress(downloaded, total_bytes, "down", task_uuid)
+                                        else:
+                                            progress(downloaded, total_bytes, "down", task_uuid)
+                                    except Exception as e:
+                                        if "CANCELLED" in str(e).upper():
+                                            raise Exception("Download Cancelled by User")
             else:
                 await full_download_http(link, str(input_file), task_uuid=task_uuid)
                 
@@ -4478,38 +4532,7 @@ async def _api_edit_media_handler(request):
                     file_size = os.path.getsize(track_path)
                     max_size = (3980 * 1024 * 1024) if is_premium else (1980 * 1024 * 1024)
                     
-                    upload_client = app
-                    is_bot = True
-
-                    if file_size > (1980 * 1024 * 1024) and is_premium:
-                        if uclient and getattr(uclient, "is_connected", False):
-                            upload_client = uclient
-                            is_bot = False
-                    else:
-                        stream_bots = USER_STREAM_BOTS.get(uid, [])
-                        valid_bot = None
-                        import random
-                        shuffled_bots = list(stream_bots)
-                        random.shuffle(shuffled_bots)
-                        for b in shuffled_bots:
-                            try:
-                                if not getattr(b, "is_connected", False): await b.connect()
-                                await b.get_chat(final_chat_id)
-                                valid_bot = b
-                                break
-                            except: pass
-                            
-                        if valid_bot:
-                            upload_client = valid_bot
-                        else:
-                            try:
-                                await app.get_chat(final_chat_id)
-                                upload_client = app
-                            except:
-                                if uclient and uclient.is_connected:
-                                    upload_client = uclient
-                                    is_bot = False
-
+                    upload_client, is_bot = await _pick_editor_uploader(final_chat_id, file_size, is_premium, uclient)
                     EDITOR_UI_STATE[task_uuid]["uploader"] = _lbl(upload_client)
                     
                     if file_size > max_size:
@@ -4523,13 +4546,14 @@ async def _api_edit_media_handler(request):
                                 part_path = temp_dir / f"{track_path.name}.{part_num:03d}"
                                 with open(part_path, 'wb') as pf: pf.write(chunk)
                                 part_caption = await generate_rich_caption(part_path, part_path.name)
-                                await safe_send(
-                                    upload_client, uid, final_chat_id, task_uuid, is_bot, upload_client.send_document,
-                                    progress=progress, progress_args=["up", task_uuid],
-                                    chat_id=final_chat_id, message_thread_id=upload_thread_id,
-                                    document=str(part_path), thumb=str(thumb_path) if (thumb_path and thumb_path.exists()) else None,
-                                    caption=part_caption
-                                )
+                                async with hyper_upload_lease(upload_client):
+                                    await safe_send(
+                                        upload_client, uid, final_chat_id, task_uuid, is_bot, upload_client.send_document,
+                                        progress=progress, progress_args=["up", task_uuid],
+                                        chat_id=final_chat_id, message_thread_id=upload_thread_id,
+                                        document=str(part_path), thumb=str(thumb_path) if (thumb_path and thumb_path.exists()) else None,
+                                        caption=part_caption
+                                    )
                                 try: os.remove(part_path)
                                 except Exception: pass
                                 part_num += 1
@@ -4564,13 +4588,14 @@ async def _api_edit_media_handler(request):
                                 doc_key = "video"
                                 extra_kw = {"supports_streaming": True}
                         
-                        await safe_send(
-                            upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn,
-                            progress=progress, progress_args=["up", task_uuid],
-                            chat_id=final_chat_id, message_thread_id=upload_thread_id,
-                            thumb=str(track_thumb) if track_thumb else None, 
-                            caption=caption_text, **{doc_key: str(track_path)}, **extra_kw
-                        )
+                        async with hyper_upload_lease(upload_client):
+                            await safe_send(
+                                upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn,
+                                progress=progress, progress_args=["up", task_uuid],
+                                chat_id=final_chat_id, message_thread_id=upload_thread_id,
+                                thumb=str(track_thumb) if track_thumb else None, 
+                                caption=caption_text, **{doc_key: str(track_path)}, **extra_kw
+                            )
                         
                         try: os.remove(track_path)
                         except Exception: pass
@@ -4657,38 +4682,7 @@ async def _api_edit_media_handler(request):
                     file_size = os.path.getsize(ex_file)
                     max_size = (3980 * 1024 * 1024) if is_premium else (1980 * 1024 * 1024)
                     
-                    upload_client = app
-                    is_bot = True
-
-                    if file_size > (1980 * 1024 * 1024) and is_premium:
-                        if uclient and getattr(uclient, "is_connected", False):
-                            upload_client = uclient
-                            is_bot = False
-                    else:
-                        stream_bots = USER_STREAM_BOTS.get(uid, [])
-                        valid_bot = None
-                        import random
-                        shuffled_bots = list(stream_bots)
-                        random.shuffle(shuffled_bots)
-                        for b in shuffled_bots:
-                            try:
-                                if not getattr(b, "is_connected", False): await b.connect()
-                                await b.get_chat(final_chat_id)
-                                valid_bot = b
-                                break
-                            except: pass
-                            
-                        if valid_bot:
-                            upload_client = valid_bot
-                        else:
-                            try:
-                                await app.get_chat(final_chat_id)
-                                upload_client = app
-                            except:
-                                if uclient and uclient.is_connected:
-                                    upload_client = uclient
-                                    is_bot = False
-
+                    upload_client, is_bot = await _pick_editor_uploader(final_chat_id, file_size, is_premium, uclient)
                     EDITOR_UI_STATE[task_uuid]["uploader"] = _lbl(upload_client)
                     
                     if file_size > max_size:
@@ -4702,13 +4696,14 @@ async def _api_edit_media_handler(request):
                                 part_path = temp_dir / f"{ex_file.name}.{part_num:03d}"
                                 with open(part_path, 'wb') as pf: pf.write(chunk)
                                 part_caption = await generate_rich_caption(part_path, part_path.name)
-                                await safe_send(
-                                    upload_client, uid, final_chat_id, task_uuid, is_bot, upload_client.send_document,
-                                    progress=progress, progress_args=["up", task_uuid],
-                                    chat_id=final_chat_id, message_thread_id=upload_thread_id,
-                                    document=str(part_path), thumb=str(thumb_path) if (thumb_path and thumb_path.exists()) else None,
-                                    caption=part_caption
-                                )
+                                async with hyper_upload_lease(upload_client):
+                                    await safe_send(
+                                        upload_client, uid, final_chat_id, task_uuid, is_bot, upload_client.send_document,
+                                        progress=progress, progress_args=["up", task_uuid],
+                                        chat_id=final_chat_id, message_thread_id=upload_thread_id,
+                                        document=str(part_path), thumb=str(thumb_path) if (thumb_path and thumb_path.exists()) else None,
+                                        caption=part_caption
+                                    )
                                 try: os.remove(part_path)
                                 except Exception: pass
                                 part_num += 1
@@ -4731,7 +4726,8 @@ async def _api_edit_media_handler(request):
                             extra_kwargs = {"thumb": str(thumb_path) if (thumb_path and thumb_path.exists()) else None}
                             
                         cap = await generate_rich_caption(ex_file, ex_file.name)
-                        await safe_send(upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn, progress=progress, progress_args=["up", task_uuid], chat_id=final_chat_id, message_thread_id=upload_thread_id, caption=cap, **{doc_key: str(ex_file)}, **extra_kwargs)
+                        async with hyper_upload_lease(upload_client):
+                            await safe_send(upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn, progress=progress, progress_args=["up", task_uuid], chat_id=final_chat_id, message_thread_id=upload_thread_id, caption=cap, **{doc_key: str(ex_file)}, **extra_kwargs)
                         try: os.remove(ex_file)
                         except Exception: pass
                     
@@ -4813,40 +4809,7 @@ async def _api_edit_media_handler(request):
                 max_size = (3980 * 1024 * 1024) if is_premium else (1980 * 1024 * 1024)
                 needs_split = file_size > max_size
                 
-                upload_client = app
-                is_bot = True
-
-                # 🟢 CRITICAL FIX: If ANY chunk is going to be >2GB, we absolutely MUST use the User Session!
-                if file_size > (1980 * 1024 * 1024) and is_premium:
-                    if uclient and getattr(uclient, "is_connected", False):
-                        upload_client = uclient
-                        is_bot = False
-                else:
-                    # 🟢 FIX: Bot Load Balancer (Prevents File Splits from Failing)
-                    stream_bots = USER_STREAM_BOTS.get(uid, [])
-                    valid_bot = None
-                    import random
-                    shuffled_bots = list(stream_bots)
-                    random.shuffle(shuffled_bots)
-                    for b in shuffled_bots:
-                        try:
-                            if not getattr(b, "is_connected", False): await b.connect()
-                            await b.get_chat(final_chat_id)
-                            valid_bot = b
-                            break
-                        except: pass
-                        
-                    if valid_bot:
-                        upload_client = valid_bot
-                    else:
-                        try:
-                            await app.get_chat(final_chat_id)
-                            upload_client = app
-                        except:
-                            if uclient and uclient.is_connected:
-                                upload_client = uclient
-                                is_bot = False
-
+                upload_client, is_bot = await _pick_editor_uploader(final_chat_id, file_size, is_premium, uclient)
                 EDITOR_UI_STATE[task_uuid]["uploader"] = _lbl(upload_client)
                 total_parts = math.ceil(file_size / max_size)
                 final_thumb = str(thumb_path) if (thumb_path and thumb_path.exists()) else None
@@ -4871,13 +4834,14 @@ async def _api_edit_media_handler(request):
                             # Generate rich caption for parts
                             part_caption = await generate_rich_caption(part_path, part_path.name, pre_probed_info=intact_media_info)
                             
-                            await safe_send(
-                                upload_client, uid, final_chat_id, task_uuid, is_bot, upload_client.send_document, 
-                                progress=progress, progress_args=["up", task_uuid],
-                                chat_id=final_chat_id, message_thread_id=upload_thread_id,
-                                document=str(part_path), thumb=final_thumb,
-                                caption=part_caption
-                            )
+                            async with hyper_upload_lease(upload_client):
+                                await safe_send(
+                                    upload_client, uid, final_chat_id, task_uuid, is_bot, upload_client.send_document, 
+                                    progress=progress, progress_args=["up", task_uuid],
+                                    chat_id=final_chat_id, message_thread_id=upload_thread_id,
+                                    document=str(part_path), thumb=final_thumb,
+                                    caption=part_caption
+                                )
                             try: os.remove(part_path)
                             except Exception: pass
                             part_num += 1
@@ -4918,13 +4882,14 @@ async def _api_edit_media_handler(request):
                     # Generate rich caption for single file
                     final_caption = await generate_rich_caption(output_file, new_name, pre_probed_info=intact_media_info)
                         
-                    await safe_send(
-                        upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn,
-                        progress=progress, progress_args=["up", task_uuid],
-                        chat_id=final_chat_id, message_thread_id=upload_thread_id,
-                        thumb=str(track_thumb) if track_thumb else None, 
-                        caption=final_caption, **{doc_key: str(output_file)}, **extra_kwargs
-                    )
+                    async with hyper_upload_lease(upload_client):
+                        await safe_send(
+                            upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn,
+                            progress=progress, progress_args=["up", task_uuid],
+                            chat_id=final_chat_id, message_thread_id=upload_thread_id,
+                            thumb=str(track_thumb) if track_thumb else None, 
+                            caption=final_caption, **{doc_key: str(output_file)}, **extra_kwargs
+                        )
                     
                     if audio_meta.get("thumb"):
                         try: os.remove(audio_meta["thumb"])
