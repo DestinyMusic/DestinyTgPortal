@@ -964,9 +964,16 @@ def _video_quality_rank(item: dict) -> int:
 
 
 def _v_refine_media_type(item: dict, source_category: str = "auto") -> dict:
-    """Auto-separates Anime (series + movies) and Asian Dramas on Auto-Detect sources."""
+    """Refines media_type on Auto-Detect, or applies cross-type fallback when a locked source missed."""
     cat = (source_category or "auto").lower()
     if cat in ("movie", "series", "anime", "asian_drama"):
+        fb_type = (item.get("resolved_media_type") or "").lower()
+        if fb_type in ("movie", "series", "anime", "asian_drama") and fb_type != cat:
+            item["media_type"] = fb_type
+            if item.get("resolved_is_anime_movie"):
+                item["is_anime_movie"] = True
+            else:
+                item.pop("is_anime_movie", None)
         return item
 
     mtype = (item.get("media_type") or "movie").lower()
@@ -1942,9 +1949,24 @@ def _v_merge_meta(dest: dict, src: dict, overwrite_title: bool = False):
             dest[k] = v
 
 
+def _v_fallback_types(primary_type: str, has_episode: bool) -> list:
+    p = (primary_type or "movie").lower()
+    if p == "movie":
+        order = ["series", "asian_drama", "anime"] if has_episode else ["anime", "series", "asian_drama"]
+    elif p == "series":
+        order = ["asian_drama", "anime", "movie"] if has_episode else ["movie", "asian_drama", "anime"]
+    elif p == "anime":
+        order = ["series", "movie", "asian_drama"]
+    elif p == "asian_drama":
+        order = ["series", "movie", "anime"]
+    else:
+        order = ["movie", "series", "anime", "asian_drama"]
+    return [t for t in order if t != p]
+
+
 async def _resolve_video_metadata(
     clean_title: str, year=None, media_type: str = "movie", is_anime_movie: bool = False,
-    season=None, episode=None, hints=None, explicit_id=None,
+    season=None, episode=None, hints=None, explicit_id=None, allow_type_fallback: bool = True,
 ):
     norm_t = _v_normalize_title(clean_title)
     if not norm_t and not explicit_id:
@@ -2197,6 +2219,23 @@ async def _resolve_video_metadata(
         else:
             slug = hashlib.md5(f"{media_type}:{norm_t}:{year or ''}".encode()).hexdigest()[:12]
             meta["canonical_id"] = f"destiny_{'m' if tmdb_is_movie else 's'}_{slug}"
+
+        if not is_matched and allow_type_fallback and not explicit_id and norm_t:
+            has_ep = bool(season is not None or episode is not None)
+            for fb_type in _v_fallback_types(media_type, has_ep):
+                fb_is_ani_mov = (fb_type == "anime" and not has_ep)
+                fb_meta = await _resolve_video_metadata(
+                    clean_title, year=year, media_type=fb_type,
+                    is_anime_movie=fb_is_ani_mov, season=season, episode=episode,
+                    hints=hints, explicit_id=None, allow_type_fallback=False,
+                )
+                if fb_meta.get("imdb_id") or fb_meta.get("tmdb_id") or fb_meta.get("kitsu_id") or fb_meta.get("anilist_id"):
+                    fb_meta = dict(fb_meta)
+                    fb_meta["resolved_media_type"] = fb_type
+                    fb_meta["resolved_is_anime_movie"] = fb_is_ani_mov
+                    meta = fb_meta
+                    is_matched = True
+                    break
 
         VIDEO_META_CACHE.set(cache_key, meta)
         # Only persist positive matches to MongoDB (prevents transient API timeouts from poisoning cache)
@@ -2904,6 +2943,8 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "genres": meta.get("genres"),
         "rating": meta.get("rating"),
         "meta_source": meta.get("meta_source"),
+        "resolved_media_type": meta.get("resolved_media_type"),
+        "resolved_is_anime_movie": meta.get("resolved_is_anime_movie"),
         "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
         "resolution": parsed["resolution"],
         "hdr": parsed["hdr"],
