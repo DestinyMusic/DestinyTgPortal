@@ -631,7 +631,11 @@ async def resolve_task_clients(user_id, source_link, dest_chat_id, needs_reuploa
     triggering failing API attempts or breaking delays.
     """
     user_client = USER_CLIENTS.get(user_id)
-    worker_bots = USER_TASK_BOTS.get(user_id, [])
+    loads = globals().get("_HYPER_WORK_LOADS") or {}
+    worker_bots = sorted(
+        list(USER_TASK_BOTS.get(user_id, [])),
+        key=lambda wb: loads.get(id(wb), 0),
+    )
     parsed = _parse_source_link(source_link)
     
     is_private_src = parsed.get("kind") in ["private_c", "private"] or (isinstance(parsed.get("chat_id"), int) and parsed.get("chat_id") > 0)
