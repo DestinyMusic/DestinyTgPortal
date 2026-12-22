@@ -515,15 +515,15 @@ _RE_ASIAN_DRAMA_HINT = re.compile(
 )
 _RE_TECH_CUT = re.compile(
     r"\b(2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd|"
-    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|hdtv|hdcam|telesync|"
-    r"x265|h\.?265|hevc|x264|h\.?264|avc|av1|vp9|10bit|8bit|hi10p)\b",
+    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|dvd9|dvd5|bd25|bd50|bdmv|untouched|hdtv|hdcam|telesync|"
+    r"x265|h\.?265|hevc|x264|h\.?264|avc|av1|vp9|10bit|8bit|hi10p|ddp?[ .\-_]?(?:7\.1|5\.1|2\.0))\b",
     re.I,
 )
 _RE_NOISE_CUT = re.compile(
     r"\b(2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd|hdr10\+?|hdr|dv|dovi|dolby\s*vision|hlg|"
-    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|hdtv|cam|hdcam|ts|telesync|"
+    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|dvd9|dvd5|dvd|bd25|bd50|bdmv|untouched|hdtv|cam|hdcam|ts|telesync|"
     r"x265|h\.?265|hevc|x264|h\.?264|avc|av1|vp9|10bit|8bit|hi10p|"
-    r"atmos|truehd|dts[-\s]?hd|dts|ddp|dd\+|eac3|ec3|ac3|aac|flac|opus|mp3|5\.1|7\.1|2\.0|"
+    r"atmos|truehd|dts[-\s]?hd|dts|ddp?[ .\-_]?(?:7\.1|5\.1|2\.0)|ddp|dd\+|eac3|ec3|ac3|aac|flac|opus|mp3|5\.1|7\.1|2\.0|"
     r"dual\s*audio|multi\s*audio|esub|msub|hcsub|uncut|unrated|extended|director'?s\s*cut|imax|proper|repack|"
     r"telugu|hindi|tamil|malayalam|kannada|english|japanese|korean|bengali|marathi|punjabi)\b",
     re.I,
@@ -601,7 +601,7 @@ _V_NETWORK_TAGS = [
 
 
 _V_STRIP_EXT_RE = re.compile(
-    r"\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|iso|zip|rar|7z)$",
+    r"(?:\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|iso|zip|rar|7z))+$",
     re.I,
 )
 # Unambiguous non-English-word TLDs safe for inline/space stripping (never eats "Jurassic.World", "Fight.Club", "Player.One", "Lost.in")
@@ -636,7 +636,8 @@ _V_HARD_TITLE_NOISE = frozenset({
     "dual", "audio", "multi", "org", "hq", "esub", "esubs", "msub", "msubs", "hcsub",
     "hcsubs", "subs", "subbed", "uncut", "unrated", "extended", "remastered", "proper",
     "repack", "complete", "hd", "fhd", "uhd", "4k", "cam", "hdcam", "hdts", "predvd",
-    "dvdscr", "dvdrip", "bdrip", "brrip", "webrip", "webdl", "hdtv", "hdrip", "bluray",
+    "dvdscr", "dvdrip", "dvd9", "dvd5", "dvd", "bd25", "bd50", "bdmv", "untouched",
+    "iso", "zip", "bdrip", "brrip", "webrip", "webdl", "hdtv", "hdrip", "bluray",
     "remux", "aac", "ddp", "atmos", "hevc", "x264", "x265", "av1", "10bit", "8bit",
 })
 _V_SOFT_TITLE_NOISE = frozenset({
@@ -649,8 +650,8 @@ _V_YEAR_SPAN_NOISE = _V_HARD_TITLE_NOISE | _V_SOFT_TITLE_NOISE | {
 }
 _V_ARTICLES = frozenset({"the", "a", "an"})
 _V_GENERIC_TITLE_RE = re.compile(
-    r"^(?:untitled|video|file|movie|clip|doc|document|media|download|sample|part|"
-    r"ep|episode|vid|img|mkv|mp4|stream|channel|telegram|s\d{1,2}e\d{1,3})[\s._-]*\d*$",
+    r"^(?:untitled|video|video[\s._-]*ts|vts[\s._-]*\d+|disc|disk|dvd\d*|file|movie|clip|doc|document|media|download|sample|part|"
+    r"ep|episode|vid|img|iso|mkv|mp4|stream|channel|telegram|s\d{1,2}e\d{1,3})[\s._-]*\d*$",
     re.I,
 )
 _V_CAP_PROMO_RE = re.compile(
@@ -777,7 +778,7 @@ def _v_score_parsed_candidate(parsed: dict, raw_source: str, is_caption: bool = 
 
 def _video_parse_release_info(file_name: str, caption: str = "", source_category: str = "auto", width: int = 0, height: int = 0):
     raw_name = _v_decode_percent(file_name or "").strip()
-    sp_info = _v_parse_split_info(raw_name, caption)
+    sp_info = _v_parse_split_info(raw_name, "")
     if sp_info:
         raw_name = sp_info[2]
     stem = _V_STRIP_EXT_RE.sub("", raw_name)
@@ -924,6 +925,12 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
         rip = "WEBRip"
     elif re.search(r"\bhdrip\b", low_c):
         rip = "HDRip"
+    elif re.search(r"\bdvd9\b", low_c):
+        rip = "DVD9"
+    elif re.search(r"\bdvd5\b", low_c):
+        rip = "DVD5"
+    elif re.search(r"\bdvdrip\b", low_c):
+        rip = "DVDRip"
     elif re.search(r"\bhdtv\b", low_c):
         rip = "HDTV"
     else:
@@ -2849,6 +2856,228 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0):
                             await _unwrap_deflated_nested_zip(lh["data_offset"], phys_sz, lh["size"])
     return entries
 
+
+async def _v_extract_iso_main_feature(iso_read, iso_size: int):
+    """
+    Pure-Python ISO-9660 + UDF 1.02 reader for DVD9/Blu-ray .iso images.
+    Skips DVD menu clips (VIDEO_TS.VOB / VTS_*_0.VOB) and returns the main movie VOB/M2TS byte range(s).
+    """
+    if iso_size < 0x8800:
+        return None
+
+    def _pick_disc_feature(files):
+        # 1. DVD-Video: group VTS_XX_1..N.VOB (explicitly skips _0.VOB menus & VIDEO_TS.VOB)
+        vts_groups = {}
+        for path_u, off, sz in files:
+            m = re.match(r"^(?:.*/)?VIDEO_TS/VTS_(\d{2})_([1-9]\d*)\.VOB$", path_u)
+            if m and sz > 0 and off >= 0 and off + sz <= iso_size:
+                vts_groups.setdefault(m.group(1), []).append((int(m.group(2)), off, sz))
+        if vts_groups:
+            best_ts, best_list = max(vts_groups.items(), key=lambda kv: sum(x[2] for x in kv[1]))
+            best_list.sort(key=lambda x: (x[0], x[1]))
+            total_sz = sum(x[2] for x in best_list)
+            if total_sz >= 10 * 1024 * 1024:
+                contiguous = all(
+                    best_list[i][1] + best_list[i][2] == best_list[i + 1][1]
+                    for i in range(len(best_list) - 1)
+                )
+                return {
+                    "ext": "vob",
+                    "offset": best_list[0][1],
+                    "size": total_sz,
+                    "slices": None if contiguous else [[x[1], x[2]] for x in best_list],
+                    "label": f"VIDEO_TS VTS_{best_ts} ({len(best_list)} VOBs)",
+                }
+
+        # 2. Blu-ray: largest BDMV/STREAM/*.m2ts
+        m2ts = [
+            (p, off, sz)
+            for p, off, sz in files
+            if p.endswith(".M2TS") and "BDMV/STREAM/" in f"/{p}" and sz >= 50 * 1024 * 1024 and off + sz <= iso_size
+        ]
+        if m2ts:
+            best_p, b_off, b_sz = max(m2ts, key=lambda x: x[2])
+            return {
+                "ext": "m2ts",
+                "offset": b_off,
+                "size": b_sz,
+                "slices": None,
+                "label": f"BDMV {best_p.rsplit('/', 1)[-1]}",
+            }
+        return None
+
+    # --- A. ISO-9660 Bridge reader (handles ~99% of DVD9 ISOs in 3 tiny reads) ---
+    try:
+        vds = await iso_read(0x8000, min(32768, iso_size - 0x8000))
+        pvd = None
+        for sec_off in range(0, len(vds) - 2047, 2048):
+            dtype = vds[sec_off]
+            if vds[sec_off + 1:sec_off + 6] != b"CD001":
+                continue
+            if dtype == 1:
+                pvd = vds[sec_off:sec_off + 2048]
+                break
+            if dtype == 255:
+                break
+
+        if pvd is not None:
+            root_lba = _v_u32(pvd, 158)
+            root_len = _v_u32(pvd, 166)
+
+            async def _iso9660_dir(lba: int, dlen: int):
+                if lba <= 0 or dlen <= 0:
+                    return []
+                buf = await iso_read(lba * 2048, min(dlen, 262144))
+                out = []
+                pos = 0
+                while pos < len(buf):
+                    rlen = buf[pos]
+                    if rlen == 0:
+                        pos = ((pos // 2048) + 1) * 2048
+                        continue
+                    if rlen < 34 or pos + rlen > len(buf):
+                        break
+                    e_lba = _v_u32(buf, pos + 2)
+                    e_len = _v_u32(buf, pos + 10)
+                    flags = buf[pos + 25]
+                    nlen = buf[pos + 32]
+                    raw_n = buf[pos + 33:pos + 33 + nlen]
+                    pos += rlen
+                    if raw_n in (b"\x00", b"\x01"):
+                        continue
+                    name = raw_n.decode("latin-1", "ignore").split(";", 1)[0].strip().upper()
+                    out.append((name, bool(flags & 0x02), e_lba, e_len))
+                return out
+
+            iso_files = []
+            for name, is_dir, e_lba, e_len in await _iso9660_dir(root_lba, root_len):
+                if is_dir and name == "VIDEO_TS":
+                    for fn, fdir, flba, flen in await _iso9660_dir(e_lba, e_len):
+                        if not fdir:
+                            iso_files.append((f"VIDEO_TS/{fn}", flba * 2048, flen))
+                elif is_dir and name == "BDMV":
+                    for dn, ddir, dlba, dlen in await _iso9660_dir(e_lba, e_len):
+                        if ddir and dn == "STREAM":
+                            for fn, fdir, flba, flen in await _iso9660_dir(dlba, dlen):
+                                if not fdir:
+                                    iso_files.append((f"BDMV/STREAM/{fn}", flba * 2048, flen))
+            hit = _pick_disc_feature(iso_files)
+            if hit:
+                return hit
+    except Exception:
+        pass
+
+    # --- B. UDF 1.02 fallback (for UDF-only DVD9 / Blu-ray ISOs without ISO-9660) ---
+    try:
+        if iso_size <= 0x80800:
+            return None
+        avdp = await iso_read(256 * 2048, 2048)
+        if len(avdp) < 24 or _v_u16(avdp, 0) != 2:
+            return None
+        mvds_len, mvds_loc = _v_u32(avdp, 16), _v_u32(avdp, 20)
+        if mvds_len < 2048 or mvds_loc <= 0:
+            return None
+        mvds = await iso_read(mvds_loc * 2048, min(mvds_len, 65536))
+        part_start, block_size, fsd_lbn = None, 2048, None
+        for p in range(0, len(mvds) - 2047, 2048):
+            tag = _v_u16(mvds, p)
+            if tag == 5:
+                part_start = _v_u32(mvds, p + 188)
+            elif tag == 6:
+                bs = _v_u32(mvds, p + 212)
+                if bs in (512, 1024, 2048, 4096):
+                    block_size = bs
+                fsd_lbn = _v_u32(mvds, p + 252)
+            elif tag == 8:
+                break
+        if part_start is None or fsd_lbn is None:
+            return None
+
+        fsd = await iso_read((part_start + fsd_lbn) * block_size, block_size)
+        if len(fsd) < 416 or _v_u16(fsd, 0) != 256:
+            return None
+        root_lbn = _v_u32(fsd, 404)
+
+        async def _udf_fe(icb_lbn: int):
+            blk = await iso_read((part_start + icb_lbn) * block_size, block_size)
+            if len(blk) < 176:
+                return [], b""
+            tag = _v_u16(blk, 0)
+            if tag == 261:
+                l_ea, l_ad, base_ad = _v_u32(blk, 168), _v_u32(blk, 172), 176
+            elif tag == 266 and len(blk) >= 216:
+                l_ea, l_ad, base_ad = _v_u32(blk, 208), _v_u32(blk, 212), 216
+            else:
+                return [], b""
+            alloc_t = _v_u16(blk, 34) & 7
+            ad = blk[base_ad + l_ea:base_ad + l_ea + l_ad]
+            if alloc_t == 3:
+                return [], ad
+            step = 8 if alloc_t == 0 else (16 if alloc_t == 1 else 0)
+            if not step:
+                return [], b""
+            exts = []
+            for i in range(0, len(ad) - step + 1, step):
+                elen = _v_u32(ad, i) & 0x3FFFFFFF
+                elbn = _v_u32(ad, i + 4)
+                if elen > 0:
+                    exts.append(((part_start + elbn) * block_size, elen))
+            return exts, b""
+
+        async def _udf_dir(icb_lbn: int):
+            exts, inline = await _udf_fe(icb_lbn)
+            if inline:
+                data = inline
+            else:
+                buf = bytearray()
+                for eo, el in exts:
+                    if len(buf) >= 262144:
+                        break
+                    buf.extend(await iso_read(eo, min(el, 262144 - len(buf))))
+                data = bytes(buf)
+            entries_out = []
+            pos = 0
+            while pos + 38 <= len(data):
+                if _v_u16(data, pos) != 257:
+                    break
+                flags = data[pos + 18]
+                l_fi = data[pos + 19]
+                c_lbn = _v_u32(data, pos + 24)
+                l_iu = _v_u16(data, pos + 36)
+                raw_n = data[pos + 38 + l_iu:pos + 38 + l_iu + l_fi]
+                pos += ((38 + l_iu + l_fi + 3) // 4) * 4
+                if (flags & 0x04) or (flags & 0x08) or not raw_n:
+                    continue
+                cs = raw_n[0]
+                if cs == 8:
+                    nm = raw_n[1:].decode("latin-1", "ignore").strip().upper()
+                elif cs == 16:
+                    nm = raw_n[1:].decode("utf-16-be", "ignore").strip().upper()
+                else:
+                    nm = raw_n.decode("latin-1", "ignore").strip().upper()
+                entries_out.append((nm, bool(flags & 0x02), c_lbn))
+            return entries_out
+
+        udf_files = []
+        for nm, is_dir, clbn in await _udf_dir(root_lbn):
+            if is_dir and nm == "VIDEO_TS":
+                for fn, fdir, flbn in await _udf_dir(clbn):
+                    if not fdir and fn.endswith(".VOB"):
+                        fexts, _ = await _udf_fe(flbn)
+                        for eo, el in fexts:
+                            udf_files.append((f"VIDEO_TS/{fn}", eo, el))
+            elif is_dir and nm == "BDMV":
+                for dn, ddir, dlbn in await _udf_dir(clbn):
+                    if ddir and dn == "STREAM":
+                        for fn, fdir, flbn in await _udf_dir(dlbn):
+                            if not fdir and fn.endswith(".M2TS"):
+                                fexts, _ = await _udf_fe(flbn)
+                                for eo, el in fexts:
+                                    udf_files.append((f"BDMV/STREAM/{fn}", eo, el))
+        return _pick_disc_feature(udf_files)
+    except Exception:
+        return None
+
 async def _v_parse_subtitle_message(msg, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto"):
     if not _v_is_subtitle_message(msg):
         return None
@@ -2918,6 +3147,22 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
 
     raw_ext = _v_safe_ext(file_name)
     ext = raw_ext if raw_ext in VIDEO_FILE_EXTS else "mkv"
+    iso_data_offset = 0
+    iso_slices = None
+    if ext == "iso" and size_bytes > 0x8006 and client is not None:
+        owner_id_iso = int(VIDEO_STATE.get("owner_user_id") or 0)
+        iso_parts = parts_map or [{"msg_id": anchor_msg_id, "start": 0, "end": size_bytes, "size": size_bytes}]
+        async def _standalone_iso_read(off, length):
+            return await _v_read_parts_range(owner_id_iso, chat_id, iso_parts, off, length, client)
+        iso_res = await _v_extract_iso_main_feature(_standalone_iso_read, size_bytes)
+        if iso_res:
+            iso_data_offset = int(iso_res["offset"])
+            iso_slices = iso_res.get("slices")
+            size_bytes = int(iso_res["size"])
+            ext = iso_res["ext"]
+            raw_ext = ext
+            file_name = re.sub(r"(?i)\.iso$", f".{ext}", file_name)
+            logger.info(f"📀 [VideoAddon] ISO unwrapped -> {iso_res['label']} ({_v_pretty_size(size_bytes)})")
     width = int(getattr(vid, "width", 0) or 0)
     height = int(getattr(vid, "height", 0) or 0)
     duration = int(getattr(vid, "duration", 0) or 0) or None
@@ -3015,6 +3260,8 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "sourceFolder": _v_get_source_folder(skey, chat_id),
         "is_split_video": True if is_split_video else None,
         "split_parts_count": len(parts_map) if parts_map else None,
+        "zip_data_offset": iso_data_offset or None,
+        "iso_slices": iso_slices or None,
         "zip_parts": parts_map,
         "media_type": parsed["media_type"],
         "is_anime_movie": True if parsed["is_anime_movie"] else None,
@@ -3135,12 +3382,55 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
         if VIDEO_STATE["stop_requested"]:
             break
         iid = _v_make_item_id(chat_id, anchor_msg_id, zip_idx=idx)
-        prev = VIDEO_BY_ID.get(iid)
-        if prev and int(prev.get("split_parts_count") or 1) >= len(parts_map):
-            continue
         base_file, ext = _v_decode_percent(e["base"]), e["ext"]
+        entry_offset = int(e["data_offset"])
+        entry_size = int(e["size"])
+        iso_slices = None
+
+        if ext == "iso" and int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0 and entry_size > 0x8006:
+            async def _zip_iso_read(off, length, _base=entry_offset, _lim=entry_size):
+                if off < 0 or off >= _lim or length <= 0:
+                    return b""
+                return await zip_read(_base + off, min(length, _lim - off))
+            iso_res = await _v_extract_iso_main_feature(_zip_iso_read, entry_size)
+            if iso_res:
+                if iso_res.get("slices"):
+                    iso_slices = [[entry_offset + int(s[0]), int(s[1])] for s in iso_res["slices"]]
+                entry_offset = entry_offset + int(iso_res["offset"])
+                entry_size = int(iso_res["size"])
+                ext = iso_res["ext"]
+                base_file = re.sub(r"(?i)\.iso$", f".{ext}", base_file)
+                logger.info(f"📀 [VideoAddon] ZIP+ISO unwrapped ({zip_name}) -> {iso_res['label']} ({_v_pretty_size(entry_size)})")
+
+        prev = VIDEO_BY_ID.get(iid)
+        if (
+            prev
+            and int(prev.get("split_parts_count") or 1) >= len(parts_map)
+            and prev.get("matched")
+            and not (str(prev.get("fileName") or "").lower().endswith(".iso") and ext != "iso")
+        ):
+            continue
+
         VIDEO_STATE["current_item"] = f"#{anchor_msg_id} [ZIP] • {base_file[:50]}"
-        parsed = _video_parse_release_info(base_file, caption=f"{zip_name} {caption}", source_category=source_category)
+        zip_cap_full = f"{zip_name}\n{caption}".strip()
+        parsed_fn = _video_parse_release_info(base_file, caption=zip_cap_full, source_category=source_category)
+        parsed_zip = _video_parse_release_info(zip_name, caption=caption, source_category=source_category)
+        if _v_score_parsed_candidate(parsed_zip, zip_name, is_caption=True) > _v_score_parsed_candidate(parsed_fn, base_file, is_caption=False):
+            parsed = dict(parsed_zip)
+            if parsed.get("season") is None and parsed.get("episode") is None and (
+                parsed_fn.get("season") is not None or parsed_fn.get("episode") is not None
+            ):
+                parsed["season"] = parsed_fn["season"]
+                parsed["episode"] = parsed_fn["episode"]
+                parsed["episode_end"] = parsed_fn["episode_end"]
+                if (source_category or "auto").lower() == "auto" and parsed.get("media_type") == "movie":
+                    parsed["media_type"] = parsed_fn["media_type"]
+                    parsed["is_anime_movie"] = parsed_fn.get("is_anime_movie", False)
+        else:
+            parsed = dict(parsed_fn)
+            if parsed.get("year") is None and parsed_zip.get("year") is not None:
+                parsed["year"] = parsed_zip["year"]
+
         meta = await _resolve_video_metadata(
             parsed["clean_title"], year=parsed["year"],
             media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
@@ -3159,7 +3449,8 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "is_split_video": True if is_split else None,
             "split_parts_count": len(parts_map) if is_split else None,
             "zip_idx": int(idx),
-            "zip_data_offset": int(e["data_offset"]),
+            "zip_data_offset": entry_offset,
+            "iso_slices": iso_slices or None,
             "zip_method": int(e.get("method") or 0) or None,
             "zip_comp_size": int(e.get("comp_size") or 0) if int(e.get("method") or 0) == 8 else None,
             "zip_outer_method": int(e.get("outer_method") or 0) or None,
@@ -3202,7 +3493,7 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "network": parsed["network"],
             "subbed": True if parsed["subbed"] else None,
             "languages": parsed["languages"] or None,
-            "sizeBytes": int(e["size"]),
+            "sizeBytes": entry_size,
             "fileName": base_file,
             "mimeType": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
             "added_at": int(time.time()),
@@ -3336,8 +3627,9 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
                         or (existing.get("season") != rep.get("season"))
                         or (existing.get("episode") != rep.get("episode"))
                     )
+                stale_iso = bool(rescan_unmatched and existing and str(existing.get("fileName") or "").lower().endswith(".iso"))
                 if (
-                    (existing and not unstitched_split and not stale_parse and (not rescan_unmatched or existing.get("matched")))
+                    (existing and not unstitched_split and not stale_parse and not stale_iso and (not rescan_unmatched or existing.get("matched")))
                     or sub_id in VIDEO_SUB_BY_ID
                     or (int(chat_id), rm_id) in VIDEO_INDEXED_ZIP_MSGS
                     or (int(chat_id), rm_id) in VIDEO_INDEXED_SPLIT_MSGS
@@ -4832,7 +5124,7 @@ async def _v_meta_handler(request):
 def _v_direct_worker_url(item: dict, count_dispatch: bool = False, ttl: int = 172800):
     if not item or int(item.get("sizeBytes") or 0) <= 0:
         return None
-    if int(item.get("zip_outer_method") or 0) == 8:
+    if int(item.get("zip_outer_method") or 0) == 8 or item.get("iso_slices"):
         return None
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
     if wp is None:
@@ -5295,14 +5587,41 @@ async def _v_stream_video(item_id: str, request):
         except Exception:
             pass
         return response
+    iso_slices = item.get("iso_slices")
     phys_end = (
-        (zip_outer_offset + zip_outer_comp_size) if (zip_outer_method == 8 and zip_outer_comp_size > 0)
+        max((int(s[0]) + int(s[1]) for s in iso_slices), default=total_size) if iso_slices
+        else (zip_outer_offset + zip_outer_comp_size) if (zip_outer_method == 8 and zip_outer_comp_size > 0)
         else (zip_offset + zip_comp_size) if (zip_method == 8 and zip_comp_size > 0)
         else (zip_offset + total_size)
     )
     parts_map = item.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": phys_end, "size": phys_end}]
 
-    if is_deflate:
+    if iso_slices:
+        async def _v_iso_slices_gen():
+            cur_v = 0
+            need_start = int(rem_start)
+            need_end = need_start + int(rem_len)
+            for s_off, s_len in iso_slices:
+                s_off, s_len = int(s_off), int(s_len)
+                v_end = cur_v + s_len
+                if v_end > need_start and cur_v < need_end:
+                    sub_off = max(need_start, cur_v) - cur_v
+                    sub_len = min(need_end, v_end) - max(need_start, cur_v)
+                    sub_gen = parallel_stream_generator(primary, chat_id, parts_map, s_off + sub_off, sub_len, valid_pool=pool)
+                    try:
+                        async for ch in sub_gen:
+                            yield ch
+                    finally:
+                        if hasattr(sub_gen, "aclose"):
+                            try:
+                                await asyncio.wait_for(sub_gen.aclose(), timeout=1.0)
+                            except Exception:
+                                pass
+                cur_v = v_end
+                if cur_v >= need_end:
+                    break
+        gen = _v_iso_slices_gen()
+    elif is_deflate:
         import zlib
 
         async def _v_deflate_gen():
