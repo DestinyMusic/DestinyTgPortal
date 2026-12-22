@@ -2,14 +2,27 @@
 # --- CONFIGURATION ---
 # ==============================================================================
 
+import logging
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dotenv import load_dotenv
+from dotenv import dotenv_values
+import psutil
 
-# Load the variables from config.env and .env (never overrides real OS/Docker env vars)
-load_dotenv("config.env")
-load_dotenv()
+logger = logging.getLogger("Config")
+
+
+def _load_env_files():
+    """Loads non-empty vars from .env and config.env without overriding Render/Koyeb/Docker env vars."""
+    for env_file in (".env", "config.env"):
+        if not os.path.exists(env_file):
+            continue
+        for key, val in dotenv_values(env_file).items():
+            if val is not None and val.strip() and not os.environ.get(key, "").strip():
+                os.environ[key] = val
+
+
+_load_env_files()
 
 # --------------------------------------------------------------------------
 # 🔴 COMPULSORY (Core Bot Credentials & Database)
@@ -19,8 +32,12 @@ API_ID = int(os.environ.get("API_ID") or 0)
 API_HASH = (os.environ.get("API_HASH") or "").strip()
 BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
 
-DB_URI = (os.environ.get("DB_URI") or "").strip()
-DB_NAME = (os.environ.get("DB_NAME") or "").strip()
+DB_URI = (os.environ.get("DB_URI") or os.environ.get("DATABASE") or "").strip()
+DB_NAME = (
+    os.environ.get("DB_NAME")
+    or os.environ.get("DATABASE_NAME")
+    or "DestinyTgPortal"
+).strip() or "DestinyTgPortal"
 
 if not DB_URI:
     print("CRITICAL ERROR: DB_URI is empty! Please check your Render Environment Variables.")
@@ -30,7 +47,13 @@ if not DB_URI:
 # --------------------------------------------------------------------------
 _raw_log = (os.environ.get("LOG_CHANNEL") or "").strip()
 if _raw_log:
-    LOG_CHANNEL = _raw_log if "/" in _raw_log else (int(_raw_log) if _raw_log.replace("-", "").isdigit() else 0)
+    if "/" in _raw_log:
+        LOG_CHANNEL = _raw_log
+    else:
+        try:
+            LOG_CHANNEL = int(_raw_log)
+        except ValueError:
+            LOG_CHANNEL = 0
 else:
     LOG_CHANNEL = 0
 
