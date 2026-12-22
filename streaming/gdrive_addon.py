@@ -471,62 +471,127 @@ def _gd_is_video_file(f: dict) -> bool:
     return mime.startswith("video/") or ext in VIDEO_FILE_EXTS
 
 
-def _gd_make_item_id(account_id: str, file_id: str) -> str:
+def _gd_is_zip_file(f: dict) -> bool:
+    fname = str(f.get("name") or "").strip()
+    size_b = int(f.get("size") or 0)
+    return size_b >= 25 * 1024 * 1024 and _v_is_zip_filename(fname, "")
+
+
+def _gd_is_media_candidate(f: dict) -> bool:
+    fname = str(f.get("name") or "").strip()
+    size_b = int(f.get("size") or 0)
+    if size_b <= 0:
+        return False
+    if _gd_is_video_file(f) or _gd_is_zip_file(f):
+        return True
+    return bool(_v_parse_split_info(fname, ""))
+
+
+def _gd_group_split_files(raw_files: list) -> list:
+    """Stitches split files (.iso.001, .mkv.001, .iso.zip.001, .zip.zip.001) within the same Drive folder."""
+    singles = []
+    groups = {}
+    for f in raw_files:
+        fname = str(f.get("name") or "").strip()
+        sp = _v_parse_split_info(fname, "")
+        if not sp:
+            singles.append(f)
+            continue
+        norm_key, pnum, stripped, is_zip = sp
+        parent_id = (f.get("parents") or [f.get("driveId") or "root"])[0]
+        groups.setdefault((parent_id, norm_key), []).append((pnum, stripped, is_zip, f))
+
+    for (_pid, _nk), entries in groups.items():
+        by_num = {}
+        for pnum, stripped, is_zip, f in entries:
+            by_num.setdefault(pnum, (stripped, is_zip, f))
+        nums = sorted(by_num.keys())
+        if len(nums) < 2 or nums != list(range(1, len(nums) + 1)):
+            continue
+        stripped, is_zip, first_f = by_num[1]
+        parts_map = []
+        cum = 0
+        for n in nums:
+            pf = by_num[n][2]
+            sz = int(pf.get("size") or 0)
+            if sz <= 0:
+                parts_map = []
+                break
+            parts_map.append({"file_id": str(pf["id"]), "start": cum, "end": cum + sz, "size": sz})
+            cum += sz
+        if len(parts_map) < 2:
+            continue
+        merged = dict(first_f)
+        merged["name"] = stripped
+        merged["size"] = str(cum)
+        merged["_gd_parts"] = parts_map
+        merged["_gd_is_zip"] = is_zip
+        merged["_gd_raw_name"] = str(first_f.get("name") or stripped).strip()
+        singles.append(merged)
+    return singles
+
+
+async def _gd_read_single_range(account: dict, file_id: str, off: int, length: int) -> bytes:
+    if length <= 0 or off < 0:
+        return b""
+    url = GDRIVE_STREAM_URL.format(file_id=file_id)
+    sess = await _video_http()
+    end = off + length - 1
+    for attempt in range(2):
+        tok = await _gd_get_access_token(account, force_refresh=(attempt > 0))
+        headers = {"Authorization": f"Bearer {tok}", "Range": f"bytes={off}-{end}"}
+        async with sess.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=25, connect=10)) as resp:
+            if resp.status == 401 and attempt == 0:
+                continue
+            if resp.status in (200, 206):
+                return await resp.read()
+            return b""
+    return b""
+
+
+async def _gd_read_parts_range(account: dict, parts_map: list, off: int, length: int) -> bytes:
+    if length <= 0 or off < 0 or not parts_map:
+        return b""
+    total_sz = int(parts_map[-1]["end"])
+    if off >= total_sz:
+        return b""
+    need_end = min(total_sz, off + length)
+    out = bytearray()
+    for p in parts_map:
+        ps, pe = int(p["start"]), int(p["end"])
+        if pe <= off or ps >= need_end:
+            continue
+        sub_s = max(off, ps) - ps
+        sub_e = min(need_end, pe) - ps
+        chunk = await _gd_read_single_range(account, str(p["file_id"]), sub_s, sub_e - sub_s)
+        if not chunk:
+            break
+        out.extend(chunk)
+    return bytes(out[:length])
+
+
+def _gd_make_item_id(account_id: str, file_id: str, zip_idx=None) -> str:
     h = hashlib.md5(f"{account_id}:{file_id}".encode("utf-8")).hexdigest()[:16]
-    return f"gd_{h}"
+    return f"gd_{h}_z{int(zip_idx)}" if zip_idx is not None else f"gd_{h}"
 
-
-async def _gd_build_catalog_item(account: dict, f: dict, path_parts: list) -> dict:
+async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> list:
     acc_id = str(account["id"])
     acc_label = str(account.get("label") or acc_id)
     file_id = str(f["id"])
     fname = str(f.get("name") or f"{file_id}.mkv").strip()
-    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
-    size_bytes = int(f.get("size") or 0)
+    raw_name = str(f.get("_gd_raw_name") or fname).strip()
+    raw_size = int(f.get("size") or 0)
+    gd_parts = f.get("_gd_parts")
+    is_split = bool(gd_parts and len(gd_parts) > 1)
+    parts_for_read = gd_parts or [{"file_id": file_id, "start": 0, "end": raw_size, "size": raw_size}]
+
     vmeta = f.get("videoMediaMetadata") or {}
     width = int(vmeta.get("width") or 0)
     height = int(vmeta.get("height") or 0)
     dur_ms = int(vmeta.get("durationMillis") or 0)
     duration = int(dur_ms // 1000) if dur_ms > 0 else None
-
     folder_cat, folder_season, folder_title = _gd_infer_folder_context(path_parts)
     folder_path_str = " / ".join(p for p in path_parts if p) or "My Drive"
-
-    # Smart parse: if filename lacks show/movie title (e.g., "01.mkv", "E05.1080p.mkv", "movie.mkv"),
-    # prepend the parent folder name so the parser + TMDB/AniList resolves accurately.
-    stem = fname.rsplit(".", 1)[0] if "." in fname else fname
-    parse_name = fname
-    if folder_title:
-        pre = _video_parse_release_info(fname, caption=folder_path_str, source_category=folder_cat, width=width, height=height)
-        ct = (pre.get("clean_title") or "").strip()
-        if (
-            not ct
-            or len(ct) <= 2
-            or ct.isdigit()
-            or bool(_GD_GENERIC_STEM_RE.match(ct))
-            or bool(_GD_GENERIC_STEM_RE.match(stem.strip()))
-        ):
-            s_prefix = f"S{folder_season:02d} " if (folder_season and not re.search(r"\bS\d{1,2}\b", fname, re.I)) else ""
-            parse_name = f"{folder_title} {s_prefix}{fname}"
-
-    parsed = _video_parse_release_info(
-        parse_name,
-        caption=folder_path_str,
-        source_category=folder_cat,
-        width=width,
-        height=height,
-    )
-    if folder_season and parsed.get("media_type") in ("series", "anime", "asian_drama") and not parsed.get("is_anime_movie"):
-        if not parsed.get("season") or (parsed["season"] == 1 and not re.search(r"\bS0?1\b|Season[\s._-]*0?1\b", fname, re.I)):
-            parsed["season"] = folder_season
-
-    async with _GD_SYNC_META_SEM:
-        meta = await _resolve_video_metadata(
-            parsed["clean_title"],
-            year=parsed["year"],
-            media_type=parsed["media_type"],
-            is_anime_movie=parsed["is_anime_movie"],
-        )
 
     created_ts = int(time.time())
     raw_ct = str(f.get("createdTime") or f.get("modifiedTime") or "").strip()
@@ -536,61 +601,211 @@ async def _gd_build_catalog_item(account: dict, f: dict, path_parts: list) -> di
         except Exception:
             pass
 
-    source_key = f"gdrive:{acc_id}"
-    item = {
-        "id": _gd_make_item_id(acc_id, file_id),
-        "provider": "gdrive",
-        "gdrive_account_id": acc_id,
-        "gdrive_file_id": file_id,
-        "gdrive_folder_path": folder_path_str,
-        "chat_id": 0,
-        "msg_id": 0,
-        "source_key": source_key,
-        "sourceFolder": f"GDrive • {acc_label}",
-        "media_type": parsed["media_type"],
-        "is_anime_movie": True if parsed["is_anime_movie"] else None,
-        "clean_title": parsed["clean_title"],
-        "title": meta.get("title") or parsed["clean_title"],
-        "year": meta.get("year") or parsed["year"],
-        "original_language": meta.get("original_language"),
-        "season": parsed["season"],
-        "episode": parsed["episode"],
-        "episode_end": parsed["episode_end"],
-        "segment_part": parsed["segment_part"],
-        "canonical_id": meta.get("canonical_id"),
-        "imdb_id": meta.get("imdb_id"),
-        "tmdb_id": meta.get("tmdb_id"),
-        "kitsu_id": meta.get("kitsu_id"),
-        "anilist_id": meta.get("anilist_id"),
-        "mal_id": meta.get("mal_id"),
-        "poster": meta.get("poster") or f.get("thumbnailLink"),
-        "background": meta.get("background"),
-        "description": meta.get("description"),
-        "genres": meta.get("genres"),
-        "rating": meta.get("rating"),
-        "meta_source": meta.get("meta_source"),
-        "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
-        "resolution": parsed["resolution"],
-        "hdr": parsed["hdr"],
-        "visual_tags": parsed["visual_tags"] or None,
-        "vcodec": parsed["vcodec"],
-        "audio": parsed["audio"],
-        "audio_tags": parsed["audio_tags"] or None,
-        "audio_channels": parsed["audio_channels"] or None,
-        "rip": parsed["rip"],
-        "editions": parsed["editions"] or None,
-        "network": parsed["network"],
-        "subbed": True if parsed["subbed"] else None,
-        "languages": parsed["languages"] or None,
-        "duration": duration,
-        "sizeBytes": size_bytes,
-        "fileName": fname,
-        "mimeType": VIDEO_EXT_TO_MIME.get(ext, f.get("mimeType") or "video/x-matroska"),
-        "added_at": created_ts,
-    }
-    _v_refine_media_type(item, folder_cat)
-    return {k: v for k, v in item.items() if v is not None}
+    async def _gd_read(off, length):
+        return await _gd_read_parts_range(account, parts_for_read, off, length)
 
+    ext_top = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
+    is_zip_top = bool(f.get("_gd_is_zip")) or ext_top == "zip"
+
+    # Resolve inner entries for ZIP / .iso.zip / .zip.zip OR unwrap standalone .iso
+    entries = []
+    if is_zip_top and raw_size >= 64:
+        magic = await _gd_read(0, 4)
+        if not magic.startswith(b"PK"):
+            iso_sig = await _gd_read(0x8000, 6) if raw_size > 0x8006 else b""
+            if iso_sig[1:6] in (b"CD001", b"BEA01") or fname.lower().endswith(".iso.zip"):
+                raw_iso = fname[:-4] if fname.lower().endswith(".zip") else f"{fname}.iso"
+                raw_entries = [{"base": raw_iso, "ext": "iso", "data_offset": 0, "size": raw_size, "method": 0}]
+            else:
+                return []
+        else:
+            raw_entries = await _v_resolve_zip64_entries(_gd_read, raw_size)
+        if not raw_entries:
+            return []
+
+        for zidx, e in enumerate(raw_entries):
+            e_base, e_ext = _v_decode_percent(e["base"]), e["ext"]
+            e_off = int(e["data_offset"])
+            e_sz = int(e["size"])
+            e_slices = None
+            if e_ext == "iso" and int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0 and e_sz > 0x8006:
+                async def _z_iso_read(off, length, _b=e_off, _l=e_sz):
+                    if off < 0 or off >= _l or length <= 0:
+                        return b""
+                    return await _gd_read(_b + off, min(length, _l - off))
+                iso_res = await _v_extract_iso_main_feature(_z_iso_read, e_sz)
+                if iso_res:
+                    if iso_res.get("slices"):
+                        e_slices = [[e_off + int(s[0]), int(s[1])] for s in iso_res["slices"]]
+                    e_off += int(iso_res["offset"])
+                    e_sz = int(iso_res["size"])
+                    e_ext = iso_res["ext"]
+                    e_base = re.sub(r"(?i)\.iso$", f".{e_ext}", e_base)
+                    logger.info(f"📀 [GDrive] ZIP+ISO unwrapped ({fname}) -> {iso_res['label']} ({_v_pretty_size(e_sz)})")
+            entries.append({
+                "zip_idx": zidx,
+                "is_zip_entry": True,
+                "fileName": e_base,
+                "ext": e_ext,
+                "sizeBytes": e_sz,
+                "zip_data_offset": e_off,
+                "iso_slices": e_slices,
+                "iso_checked": True if e_ext == "iso" else None,
+                "zip_method": int(e.get("method") or 0) or None,
+                "zip_comp_size": int(e.get("comp_size") or 0) if int(e.get("method") or 0) == 8 else None,
+                "zip_outer_method": int(e.get("outer_method") or 0) or None,
+                "zip_outer_offset": int(e.get("outer_offset") or 0) if int(e.get("outer_method") or 0) == 8 else None,
+                "zip_outer_comp_size": int(e.get("outer_comp_size") or 0) if int(e.get("outer_method") or 0) == 8 else None,
+                "zip_inner_skip": int(e.get("inner_skip") or 0) if int(e.get("outer_method") or 0) == 8 else None,
+            })
+    else:
+        e_name, e_ext, e_sz, e_off, e_slices, iso_chk = fname, ext_top, raw_size, 0, None, None
+        if ext_top == "iso" and raw_size > 0x8006:
+            iso_chk = True
+            iso_res = await _v_extract_iso_main_feature(_gd_read, raw_size)
+            if iso_res:
+                e_off = int(iso_res["offset"])
+                e_slices = iso_res.get("slices")
+                e_sz = int(iso_res["size"])
+                e_ext = iso_res["ext"]
+                e_name = re.sub(r"(?i)\.iso$", f".{e_ext}", e_name)
+                logger.info(f"📀 [GDrive] ISO unwrapped ({fname}) -> {iso_res['label']} ({_v_pretty_size(e_sz)})")
+        entries.append({
+            "zip_idx": None,
+            "is_zip_entry": None,
+            "fileName": e_name,
+            "ext": e_ext,
+            "sizeBytes": e_sz,
+            "zip_data_offset": e_off or None,
+            "iso_slices": e_slices,
+            "iso_checked": iso_chk,
+        })
+
+    out_items = []
+    source_key = f"gdrive:{acc_id}"
+    for ent in entries:
+        efname = ent["fileName"]
+        eext = ent["ext"]
+        stem = efname.rsplit(".", 1)[0] if "." in efname else efname
+        parse_name = efname
+        if folder_title:
+            pre = _video_parse_release_info(efname, caption=folder_path_str, source_category=folder_cat, width=width, height=height)
+            ct = (pre.get("clean_title") or "").strip()
+            if (
+                not ct
+                or len(ct) <= 2
+                or ct.isdigit()
+                or bool(_GD_GENERIC_STEM_RE.match(ct))
+                or bool(_GD_GENERIC_STEM_RE.match(stem.strip()))
+            ):
+                s_prefix = f"S{folder_season:02d} " if (folder_season and not re.search(r"\bS\d{1,2}\b", efname, re.I)) else ""
+                parse_name = f"{folder_title} {s_prefix}{efname}"
+
+        parsed_fn = _video_parse_release_info(parse_name, caption=f"{fname}\n{folder_path_str}", source_category=folder_cat, width=width, height=height)
+        if ent.get("is_zip_entry"):
+            parsed_zip = _video_parse_release_info(fname, caption=folder_path_str, source_category=folder_cat, width=width, height=height)
+            if _v_score_parsed_candidate(parsed_zip, fname, is_caption=True) > _v_score_parsed_candidate(parsed_fn, efname, is_caption=False):
+                parsed = dict(parsed_zip)
+                if parsed.get("season") is None and parsed.get("episode") is None and (
+                    parsed_fn.get("season") is not None or parsed_fn.get("episode") is not None
+                ):
+                    parsed["season"] = parsed_fn["season"]
+                    parsed["episode"] = parsed_fn["episode"]
+                    parsed["episode_end"] = parsed_fn["episode_end"]
+            else:
+                parsed = dict(parsed_fn)
+                if parsed.get("year") is None and parsed_zip.get("year") is not None:
+                    parsed["year"] = parsed_zip["year"]
+        else:
+            parsed = parsed_fn
+
+        if folder_season and parsed.get("media_type") in ("series", "anime", "asian_drama") and not parsed.get("is_anime_movie"):
+            if not parsed.get("season") or (parsed["season"] == 1 and not re.search(r"\bS0?1\b|Season[\s._-]*0?1\b", efname, re.I)):
+                parsed["season"] = folder_season
+
+        async with _GD_SYNC_META_SEM:
+            meta = await _resolve_video_metadata(
+                parsed["clean_title"],
+                year=parsed["year"],
+                media_type=parsed["media_type"],
+                is_anime_movie=parsed["is_anime_movie"],
+                season=parsed.get("season"),
+                episode=parsed.get("episode"),
+                hints=_v_build_release_hints(parsed),
+                explicit_id=_v_extract_explicit_id(f"{folder_path_str}\n{fname}\n{efname}"),
+            )
+
+        item = {
+            "id": _gd_make_item_id(acc_id, file_id, zip_idx=ent["zip_idx"]),
+            "provider": "gdrive",
+            "gdrive_account_id": acc_id,
+            "gdrive_file_id": file_id,
+            "gdrive_anchor_file_id": file_id,
+            "gdrive_raw_name": raw_name,
+            "gdrive_raw_size": raw_size,
+            "gdrive_folder_path": folder_path_str,
+            "gdrive_parts": gd_parts if is_split else None,
+            "is_split_video": True if is_split else None,
+            "split_parts_count": len(gd_parts) if is_split else None,
+            "is_zip_entry": ent.get("is_zip_entry"),
+            "zip_idx": ent.get("zip_idx"),
+            "zip_data_offset": ent.get("zip_data_offset"),
+            "iso_slices": ent.get("iso_slices"),
+            "iso_checked": ent.get("iso_checked"),
+            "zip_method": ent.get("zip_method"),
+            "zip_comp_size": ent.get("zip_comp_size"),
+            "zip_outer_method": ent.get("zip_outer_method"),
+            "zip_outer_offset": ent.get("zip_outer_offset"),
+            "zip_outer_comp_size": ent.get("zip_outer_comp_size"),
+            "zip_inner_skip": ent.get("zip_inner_skip"),
+            "chat_id": 0,
+            "msg_id": 0,
+            "source_key": source_key,
+            "sourceFolder": f"GDrive • {acc_label}",
+            "media_type": parsed["media_type"],
+            "is_anime_movie": True if parsed["is_anime_movie"] else None,
+            "clean_title": parsed["clean_title"],
+            "title": meta.get("title") or parsed["clean_title"],
+            "year": meta.get("year") or parsed["year"],
+            "original_language": meta.get("original_language"),
+            "season": parsed["season"],
+            "episode": parsed["episode"],
+            "episode_end": parsed["episode_end"],
+            "segment_part": None if is_split else parsed["segment_part"],
+            "canonical_id": meta.get("canonical_id"),
+            "imdb_id": meta.get("imdb_id"),
+            "tmdb_id": meta.get("tmdb_id"),
+            "kitsu_id": meta.get("kitsu_id"),
+            "anilist_id": meta.get("anilist_id"),
+            "mal_id": meta.get("mal_id"),
+            "poster": meta.get("poster") or f.get("thumbnailLink"),
+            "background": meta.get("background"),
+            "description": meta.get("description"),
+            "genres": meta.get("genres"),
+            "rating": meta.get("rating"),
+            "meta_source": meta.get("meta_source"),
+            "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
+            "resolution": parsed["resolution"],
+            "hdr": parsed["hdr"],
+            "visual_tags": parsed["visual_tags"] or None,
+            "vcodec": parsed["vcodec"],
+            "audio": parsed["audio"],
+            "audio_tags": parsed["audio_tags"] or None,
+            "audio_channels": parsed["audio_channels"] or None,
+            "rip": parsed["rip"],
+            "editions": parsed["editions"] or None,
+            "network": parsed["network"],
+            "subbed": True if parsed["subbed"] else None,
+            "languages": parsed["languages"] or None,
+            "duration": duration,
+            "sizeBytes": int(ent["sizeBytes"]),
+            "fileName": efname,
+            "mimeType": VIDEO_EXT_TO_MIME.get(eext, f.get("mimeType") or "video/x-matroska"),
+            "added_at": created_ts,
+        }
+        _v_refine_media_type(item, folder_cat)
+        out_items.append({k: v for k, v in item.items() if v is not None})
+    return out_items
 
 async def _gd_build_subtitle_item(account: dict, f: dict, path_parts: list) -> dict:
     acc_id = str(account["id"])
@@ -709,7 +924,8 @@ async def _gd_walk_selected_folders(account: dict, root_folder_ids: list, folder
             f"trashed=false and ({parents_clause}) and ("
             "mimeType='application/vnd.google-apps.folder' "
             "or mimeType contains 'video/' "
-            "or name contains '.mkv' or name contains '.ts' "
+            "or name contains '.mkv' or name contains '.ts' or name contains '.m2ts' "
+            "or name contains '.vob' or name contains '.iso' or name contains '.zip' "
             "or name contains '.srt' or name contains '.vtt' or name contains '.ass')"
         )
         rows = await _gd_paginate_files(
@@ -731,7 +947,7 @@ async def _gd_walk_selected_folders(account: dict, root_folder_ids: list, folder
                 }
                 if fid not in seen_folders:
                     queue.append(fid)
-            elif _gd_is_video_file(f):
+            elif _gd_is_media_candidate(f):
                 videos_by_id[fid] = f
             elif _v_is_subtitle_filename(f.get("name") or "") and int(f.get("size") or 0) <= 10_000_000:
                 subs_by_id[fid] = f
@@ -760,7 +976,10 @@ async def _gd_sync_single_account(account: dict):
 
         vid_fields = "id,name,size,mimeType,parents,driveId,starred,thumbnailLink,createdTime,modifiedTime,videoMediaMetadata"
         sub_fields = "id,name,size,parents,driveId,starred"
-        video_q = "trashed=false and (mimeType contains 'video/' or name contains '.mkv' or name contains '.ts')"
+        video_q = (
+            "trashed=false and (mimeType contains 'video/' or name contains '.mkv' or name contains '.ts' "
+            "or name contains '.m2ts' or name contains '.vob' or name contains '.iso' or name contains '.zip')"
+        )
         sub_q = "trashed=false and (name contains '.srt' or name contains '.vtt' or name contains '.ass')"
 
         # 1. Fast video + subtitle discovery (NO upfront 20,000-folder global scan!)
@@ -776,7 +995,7 @@ async def _gd_sync_single_account(account: dict):
                 )
                 seen_v = {v["id"] for v in filtered_videos}
                 for sv in starred_v:
-                    if _gd_is_video_file(sv) and sv["id"] not in seen_v:
+                    if _gd_is_media_candidate(sv) and sv["id"] not in seen_v:
                         filtered_videos.append(sv)
                         seen_v.add(sv["id"])
         else:
@@ -835,7 +1054,7 @@ async def _gd_sync_single_account(account: dict):
             seen_vids, filtered_videos = set(), []
             for f in raw_videos:
                 fid = f.get("id")
-                if fid and fid not in seen_vids and _gd_is_video_file(f) and _in_scope(f):
+                if fid and fid not in seen_vids and _gd_is_media_candidate(f) and _in_scope(f):
                     seen_vids.add(fid)
                     filtered_videos.append(f)
 
@@ -846,7 +1065,15 @@ async def _gd_sync_single_account(account: dict):
                     seen_sids.add(fid)
                     filtered_subs.append(f)
 
-        # 2. Diff against cached videos & subtitles FIRST so unchanged items trigger zero folder/API/DB work
+        # 2. Group split parts & diff against cached videos/subtitles FIRST
+        filtered_videos = _gd_group_split_files(filtered_videos)
+        existing_by_anchor = {}
+        for v in VIDEO_INDEX:
+            if v.get("source_key") == source_key:
+                ak = str(v.get("gdrive_anchor_file_id") or v.get("gdrive_file_id") or "")
+                if ak:
+                    existing_by_anchor.setdefault(ak, []).append(v)
+
         existing_sub_by_id = {
             s["id"]: s for s in VIDEO_SUBTITLES if s.get("source_key") == source_key
         }
@@ -854,19 +1081,22 @@ async def _gd_sync_single_account(account: dict):
         seen_ids = set()
         dirty_videos = []
         for f in filtered_videos:
-            iid = _gd_make_item_id(acc_id, str(f["id"]))
-            existing = VIDEO_BY_ID.get(iid)
-            fname_clean = str(f.get("name") or f"{f['id']}.mkv").strip()
+            anchor_fid = str(f["id"])
+            prev_list = existing_by_anchor.get(anchor_fid) or []
+            raw_nm = str(f.get("_gd_raw_name") or f.get("name") or f"{anchor_fid}.mkv").strip()
+            raw_sz = int(f.get("size") or 0)
             if (
-                existing
-                and existing.get("gdrive_folder_path")
-                and int(existing.get("sizeBytes") or 0) == int(f.get("size") or 0)
-                and str(existing.get("fileName") or "").strip() == fname_clean
+                prev_list
+                and all(x.get("gdrive_folder_path") for x in prev_list)
+                and int(prev_list[0].get("gdrive_raw_size") or prev_list[0].get("sizeBytes") or 0) == raw_sz
+                and str(prev_list[0].get("gdrive_raw_name") or prev_list[0].get("fileName") or "").strip() == raw_nm
+                and not any(str(x.get("fileName") or "").lower().endswith(".iso") and not x.get("iso_checked") for x in prev_list)
             ):
-                seen_ids.add(existing["id"])
-                new_items.append(existing)
+                for ex in prev_list:
+                    seen_ids.add(ex["id"])
+                    new_items.append(ex)
                 GDRIVE_STATE["progress"]["scanned"] += 1
-                GDRIVE_STATE["progress"]["indexed"] += 1
+                GDRIVE_STATE["progress"]["indexed"] += len(prev_list)
             else:
                 dirty_videos.append(f)
 
@@ -906,7 +1136,7 @@ async def _gd_sync_single_account(account: dict):
 
         async def _process_video(f: dict):
             path_parts = _gd_resolve_folder_path(f.get("parents") or [], folder_map, drive_names, f.get("driveId") or "")
-            return await _gd_build_catalog_item(account, f, path_parts)
+            return await _gd_build_catalog_items(account, f, path_parts)
 
         batch_upsert = []
         for start_i in range(0, total_dirty_v, 10):
@@ -922,11 +1152,12 @@ async def _gd_sync_single_account(account: dict):
                 GDRIVE_STATE["progress"]["scanned"] += 1
                 if isinstance(res, Exception) or not res:
                     continue
-                seen_ids.add(res["id"])
-                new_items.append(res)
-                added_v_count += 1
-                GDRIVE_STATE["progress"]["indexed"] += 1
-                batch_upsert.append(_v_strip_internal(res))
+                for it in res:
+                    seen_ids.add(it["id"])
+                    new_items.append(it)
+                    added_v_count += 1
+                    GDRIVE_STATE["progress"]["indexed"] += 1
+                    batch_upsert.append(_v_strip_internal(it))
 
             if len(batch_upsert) >= 50:
                 await db.bulk_upsert_video_items(batch_upsert)
@@ -1108,6 +1339,31 @@ async def gdrive_build_stream_entries(
         logger.warning(f"[GDrive] Token refresh failed for stream {item.get('id')}: {exc}")
         return []
 
+    has_virtual = bool(
+        item.get("gdrive_parts")
+        or item.get("zip_data_offset")
+        or item.get("iso_slices")
+        or int(item.get("zip_method") or 0) == 8
+        or int(item.get("zip_outer_method") or 0) == 8
+    )
+    acc_lbl = acc.get("label") or "GDrive"
+    loc_path = str(item.get("gdrive_folder_path") or "").strip()
+    loc_line = f"📂 {loc_path}\n" if loc_path else ""
+    if has_virtual and fallback_url:
+        v_desc = f"📀 Google Drive Unwrapped ({acc_lbl})\n{loc_line}{desc}"
+        return [{
+            "name": f"📀 {s_name}",
+            "title": v_desc,
+            "description": v_desc,
+            "url": fallback_url,
+            "behaviorHints": {
+                "bingeGroup": f"gdrive-unwrap-{base_id}-{res}",
+                "filename": fname,
+                "videoSize": sz_bytes,
+                "notWebReady": True,
+            },
+        }]
+
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
     use_proxy = acc.get("proxied_playback")
     if use_proxy is None:
@@ -1204,6 +1460,148 @@ async def gdrive_handle_video_redirect(item: dict, request):
         access_token = await _gd_get_access_token(acc)
     except Exception as exc:
         return web.Response(status=502, text=f"GDrive auth error: {exc}", headers=_v_cors_headers())
+
+    zip_offset = int(item.get("zip_data_offset") or 0)
+    zip_method = int(item.get("zip_method") or 0)
+    zip_comp_size = int(item.get("zip_comp_size") or 0)
+    zip_outer_method = int(item.get("zip_outer_method") or 0)
+    zip_outer_offset = int(item.get("zip_outer_offset") or 0)
+    zip_outer_comp_size = int(item.get("zip_outer_comp_size") or 0)
+    zip_inner_skip = int(item.get("zip_inner_skip") or 0)
+    iso_slices = item.get("iso_slices")
+    gd_parts = item.get("gdrive_parts")
+    is_deflate = (zip_method == 8) or (zip_outer_method == 8)
+    has_virtual = bool(gd_parts or zip_offset or iso_slices or is_deflate)
+
+    if has_virtual and sz > 0:
+        is_large_deflate = is_deflate and sz > 8 * 1024 * 1024
+        range_hdr = request.headers.get("Range", "")
+        start, end, is_range = 0, sz - 1, False
+        if range_hdr:
+            m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+            if m:
+                first, last = m.group(1), m.group(2)
+                if first == "" and last != "":
+                    start, end, is_range = max(0, sz - int(last)), sz - 1, True
+                elif first != "":
+                    start = int(first)
+                    end = int(last) if last != "" else sz - 1
+                    is_range = True
+        if is_range and (start >= sz or start > end):
+            return web.Response(status=416, headers=_v_cors_headers({"Content-Range": f"bytes */{sz}"}))
+        if is_large_deflate and is_range and start > 16 * 1024 * 1024:
+            return web.Response(status=416, headers=_v_cors_headers({"Accept-Ranges": "none", "Content-Range": f"bytes */{sz}"}))
+
+        start = max(0, min(start, sz - 1))
+        end = max(start, min(end, sz - 1))
+        bytes_needed = end - start + 1
+        out_hdrs = {
+            "Content-Type": mime,
+            "Accept-Ranges": "none" if is_large_deflate else "bytes",
+            "Content-Length": str(bytes_needed),
+            "Cache-Control": "no-store",
+        }
+        if is_range:
+            out_hdrs["Content-Range"] = f"bytes {start}-{end}/{sz}"
+        if request.method == "HEAD":
+            return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
+
+        raw_total = int(item.get("gdrive_raw_size") or (zip_offset + sz))
+        parts_map = gd_parts or [{"file_id": item["gdrive_file_id"], "start": 0, "end": raw_total, "size": raw_total}]
+
+        async def _gd_stream_parts(p_off: int, p_len: int):
+            sess_g = await _video_http()
+            t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
+            p_end = p_off + p_len
+            for p in parts_map:
+                ps, pe = int(p["start"]), int(p["end"])
+                if pe <= p_off or ps >= p_end:
+                    continue
+                sub_s = max(p_off, ps) - ps
+                sub_e = min(p_end, pe) - ps - 1
+                u = GDRIVE_STREAM_URL.format(file_id=p["file_id"])
+                for att in range(2):
+                    tok = await _gd_get_access_token(acc, force_refresh=(att > 0))
+                    async with sess_g.get(u, headers={"Authorization": f"Bearer {tok}", "Range": f"bytes={sub_s}-{sub_e}"}, timeout=t_out) as up:
+                        if up.status == 401 and att == 0:
+                            continue
+                        if up.status >= 400:
+                            raise RuntimeError(f"GDrive HTTP {up.status}")
+                        async for ch in up.content.iter_chunked(256 * 1024):
+                            yield ch
+                        break
+
+        resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
+        try:
+            await resp.prepare(request)
+            if iso_slices:
+                cur_v = 0
+                need_s, need_e = start, start + bytes_needed
+                for s_off, s_len in iso_slices:
+                    s_off, s_len = int(s_off), int(s_len)
+                    v_end = cur_v + s_len
+                    if v_end > need_s and cur_v < need_e:
+                        sub_o = max(need_s, cur_v) - cur_v
+                        sub_l = min(need_e, v_end) - max(need_s, cur_v)
+                        async for ch in _gd_stream_parts(s_off + sub_o, sub_l):
+                            await resp.write(ch)
+                    cur_v = v_end
+                    if cur_v >= need_e:
+                        break
+            elif is_deflate:
+                import zlib
+                to_skip, rem = start, bytes_needed
+                if zip_outer_method == 8 and zip_outer_comp_size > 0:
+                    o_dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                    i_dec = zlib.decompressobj(-zlib.MAX_WBITS) if zip_method == 8 else None
+                    h_skip = zip_inner_skip
+                    async for c_ch in _gd_stream_parts(zip_outer_offset, zip_outer_comp_size):
+                        if rem <= 0:
+                            break
+                        s1 = await asyncio.to_thread(o_dec.decompress, c_ch, 512 * 1024)
+                        while s1 and rem > 0:
+                            if h_skip > 0:
+                                if len(s1) <= h_skip:
+                                    h_skip -= len(s1); s1 = b""
+                                else:
+                                    s1 = s1[h_skip:]; h_skip = 0
+                            if s1:
+                                outs = [s1] if i_dec is None else []
+                                if i_dec is not None:
+                                    s2 = await asyncio.to_thread(i_dec.decompress, s1, 512 * 1024)
+                                    while s2 and rem > 0:
+                                        outs.append(s2)
+                                        s2 = await asyncio.to_thread(i_dec.decompress, i_dec.unconsumed_tail, 512 * 1024) if i_dec.unconsumed_tail else b""
+                                for ob in outs:
+                                    if to_skip > 0:
+                                        if len(ob) <= to_skip:
+                                            to_skip -= len(ob); continue
+                                        ob = ob[to_skip:]; to_skip = 0
+                                    if ob and rem > 0:
+                                        w = ob[:rem]; await resp.write(w); rem -= len(w)
+                            s1 = await asyncio.to_thread(o_dec.decompress, o_dec.unconsumed_tail, 512 * 1024) if (o_dec.unconsumed_tail and rem > 0) else b""
+                else:
+                    dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                    async for c_ch in _gd_stream_parts(zip_offset, zip_comp_size):
+                        if rem <= 0:
+                            break
+                        ob = await asyncio.to_thread(dec.decompress, c_ch, 512 * 1024)
+                        while ob and rem > 0:
+                            if to_skip > 0:
+                                if len(ob) <= to_skip:
+                                    to_skip -= len(ob); ob = b""
+                                else:
+                                    ob = ob[to_skip:]; to_skip = 0
+                            if ob:
+                                w = ob[:rem]; await resp.write(w); rem -= len(w)
+                            ob = await asyncio.to_thread(dec.decompress, dec.unconsumed_tail, 512 * 1024) if (dec.unconsumed_tail and rem > 0) else b""
+            else:
+                async for ch in _gd_stream_parts(zip_offset + start, bytes_needed):
+                    await resp.write(ch)
+            await resp.write_eof()
+        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, aiohttp.ClientError):
+            pass
+        return resp
 
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
