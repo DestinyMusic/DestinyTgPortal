@@ -2854,8 +2854,50 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0):
                             await _unwrap_stored_nested_zip(lh["data_offset"], lh["size"])
                         else:
                             await _unwrap_deflated_nested_zip(lh["data_offset"], phys_sz, lh["size"])
-    return entries
 
+    # Collapse zipped DVD VIDEO_TS (VTS_XX_1..N.VOB) or Blu-ray BDMV folders into 1 main-feature entry
+    if depth == 0 and len(entries) > 1:
+        vts_re = re.compile(r"^(?:.*/)?VTS_(\d{2})_([1-9]\d*)\.VOB$", re.I)
+        dvd_vob_re = re.compile(r"^(?:.*/)?(?:VIDEO_TS\.VOB|VTS_\d{2}_\d+\.VOB)$", re.I)
+        vts_groups = {}
+        for e in entries:
+            if int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0:
+                m = vts_re.match(str(e.get("name") or e.get("base") or ""))
+                if m:
+                    vts_groups.setdefault(m.group(1), []).append((int(m.group(2)), e))
+        if vts_groups:
+            best_ts, best_list = max(vts_groups.items(), key=lambda kv: sum(int(x[1]["size"]) for x in kv[1]))
+            best_list.sort(key=lambda x: (x[0], int(x[1]["data_offset"])))
+            vobs = [x[1] for x in best_list]
+            total_vob_sz = sum(int(v["size"]) for v in vobs)
+            if len(vobs) >= 2 and total_vob_sz >= 10 * 1024 * 1024:
+                contiguous = all(
+                    int(vobs[i]["data_offset"]) + int(vobs[i]["size"]) == int(vobs[i + 1]["data_offset"])
+                    for i in range(len(vobs) - 1)
+                )
+                combined = {
+                    "name": f"VTS_{best_ts}.vob",
+                    "base": f"VTS_{best_ts}.vob",
+                    "ext": "vob",
+                    "data_offset": int(vobs[0]["data_offset"]),
+                    "size": total_vob_sz,
+                    "method": 0,
+                    "comp_size": total_vob_sz,
+                    "iso_slices": None if contiguous else [[int(v["data_offset"]), int(v["size"])] for v in vobs],
+                    "use_archive_name": True,
+                }
+                entries = [e for e in entries if not dvd_vob_re.match(str(e.get("name") or e.get("base") or ""))]
+                entries.insert(0, combined)
+        else:
+            bd_m2ts = [e for e in entries if "BDMV/STREAM/" in f"/{str(e.get('name') or '').upper()}" and e.get("ext") == "m2ts"]
+            if len(bd_m2ts) >= 2:
+                main_m2ts = max(bd_m2ts, key=lambda x: int(x.get("size") or 0))
+                if int(main_m2ts.get("size") or 0) >= 50 * 1024 * 1024:
+                    main_copy = dict(main_m2ts)
+                    main_copy["use_archive_name"] = True
+                    entries = [e for e in entries if e not in bd_m2ts]
+                    entries.insert(0, main_copy)
+    return entries
 
 async def _v_extract_iso_main_feature(iso_read, iso_size: int):
     """
@@ -3385,7 +3427,11 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
         base_file, ext = _v_decode_percent(e["base"]), e["ext"]
         entry_offset = int(e["data_offset"])
         entry_size = int(e["size"])
-        iso_slices = None
+        iso_slices = e.get("iso_slices")
+        if e.get("use_archive_name"):
+            clean_arc = _V_STRIP_EXT_RE.sub("", zip_name).strip()
+            if clean_arc:
+                base_file = f"{clean_arc}.{ext}"
 
         if ext == "iso" and int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0 and entry_size > 0x8006:
             async def _zip_iso_read(off, length, _base=entry_offset, _lim=entry_size):
@@ -3408,6 +3454,8 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             and int(prev.get("split_parts_count") or 1) >= len(parts_map)
             and prev.get("matched")
             and not (str(prev.get("fileName") or "").lower().endswith(".iso") and ext != "iso")
+            and not (iso_slices and not prev.get("iso_slices"))
+            and int(prev.get("sizeBytes") or 0) >= entry_size
         ):
             continue
 
@@ -4105,6 +4153,21 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                             src["skipped_non_video"] = int(src.get("skipped_non_video") or 0) + 1
                         else:
                             VIDEO_INDEXED_ZIP_MSGS.add((int(chat_id), int(msg.id)))
+                            keep_ids = {zi["id"] for zi in z_items}
+                            anchor_ids = {int(zi["msg_id"]) for zi in z_items}
+                            stale_z = [
+                                v["id"] for v in VIDEO_INDEX
+                                if v.get("is_zip_entry")
+                                and int(v.get("chat_id") or 0) == int(chat_id)
+                                and int(v.get("msg_id") or 0) in anchor_ids
+                                and v["id"] not in keep_ids
+                            ]
+                            if stale_z:
+                                stale_set = set(stale_z)
+                                VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] not in stale_set]
+                                for sid in stale_z:
+                                    VIDEO_BY_ID.pop(sid, None)
+                                await db.delete_video_items(stale_z)
                             for zi in z_items:
                                 if zi.get("zip_parts"):
                                     await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
