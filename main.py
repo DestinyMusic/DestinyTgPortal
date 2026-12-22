@@ -15,30 +15,33 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 # ----------------------------------------------------------
 
-# --- 1.5. WZGRAM 3.x PRE-IMPORT STREAMING TUNING ---
-# Must be set BEFORE importing pyrogram so wzgram initializes its shared
-# per-DC media pool, adaptive GetFile pacer, and bounded 1 MiB read-ahead.
-def _detect_boot_ram_gb() -> float:
-    host_b = psutil.virtual_memory().total
-    for cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        try:
-            raw = open(cg, "r", encoding="utf-8").read().strip()
-            if raw.isdigit() and 0 < int(raw) < host_b:
-                return int(raw) / (1024 ** 3)
-        except Exception:
-            pass
-    return host_b / (1024 ** 3)
+# --- 1.5. THUNDER-STYLE WZGRAM ENV LOADER (PRE-IMPORT) ---
+def _load_optional_env_file(path: str = "config.env") -> None:
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip().strip('"').strip("'")
+                if key:
+                    os.environ.setdefault(key, val)
+    except OSError:
+        pass
 
-_boot_ram_gb = _detect_boot_ram_gb()
-_default_read_ahead = "32" if _boot_ram_gb <= 1.2 else ("64" if _boot_ram_gb <= 2.5 else "128")
-os.environ.setdefault("WZGRAM_MAX_READ_AHEAD", _default_read_ahead)
+_load_optional_env_file(os.getenv("CONFIG_FILE", "config.env"))
+os.environ.setdefault("WZGRAM_MAX_READ_AHEAD", "auto")
 os.environ.setdefault("WZGRAM_DL_POOL_BOT", "5")
 os.environ.setdefault("WZGRAM_DL_WORKERS_BOT", "3")
 os.environ.setdefault("WZGRAM_DL_RATE_BOT", "16")
 os.environ.setdefault("WZGRAM_DL_BURST_BOT", "8")
 os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "30")
 os.environ.setdefault("WZGRAM_MEDIA_SESSION_IDLE_TIMEOUT", "600")
-# ---------------------------------------------------
+# ----------------------------------------------------------
 
 # --- 2. BULLETPROOF KURIGRAM CRASH FIX ---
 import pyrogram.enums
