@@ -28,18 +28,24 @@ def _load_optional_env_file(path: str = "config.env") -> None:
                 key, val = line.split("=", 1)
                 key = key.strip()
                 val = val.strip().strip('"').strip("'")
-                if key:
+                if key and val:
                     os.environ.setdefault(key, val)
     except OSError:
         pass
 
 _load_optional_env_file(os.getenv("CONFIG_FILE", "config.env"))
-os.environ.setdefault("WZGRAM_MAX_READ_AHEAD", "auto")
+
+_raw_ra = os.environ.get("WZGRAM_MAX_READ_AHEAD", "").strip()
+if not _raw_ra.isdigit() or int(_raw_ra) <= 0:
+    os.environ["WZGRAM_MAX_READ_AHEAD"] = "64"
+
 os.environ.setdefault("WZGRAM_DL_POOL_BOT", "5")
 os.environ.setdefault("WZGRAM_DL_WORKERS_BOT", "3")
 os.environ.setdefault("WZGRAM_DL_RATE_BOT", "16")
 os.environ.setdefault("WZGRAM_DL_BURST_BOT", "8")
-os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "30")
+os.environ.setdefault("WZGRAM_MAX_INFLIGHT_MEDIA", "4")
+os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "64")
+os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "45")
 os.environ.setdefault("WZGRAM_MEDIA_SESSION_IDLE_TIMEOUT", "600")
 # ----------------------------------------------------------
 
@@ -483,7 +489,6 @@ async def _reset_tg_client_session(client):
             main_sess is None
             or not sess_running
             or not getattr(client, "is_connected", False)
-            or cleared == 0
         )
         if main_dead:
             if main_sess is not None:
