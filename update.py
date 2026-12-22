@@ -7,13 +7,16 @@ import logging
 import urllib.request
 from pathlib import Path
 from subprocess import run as srun, TimeoutExpired
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 
 logger = logging.getLogger("Updater")
 BUILD_HASH_FILE = Path(".last_build_hashes.json")
 
-if os.path.exists("config.env"):
-    load_dotenv("config.env")
+for _env_file in (".env", "config.env"):
+    if os.path.exists(_env_file):
+        for _k, _v in dotenv_values(_env_file).items():
+            if _v is not None and _v.strip() and not os.environ.get(_k, "").strip():
+                os.environ[_k] = _v
 
 
 def _fetch_upstream_from_db():
@@ -25,7 +28,11 @@ def _fetch_upstream_from_db():
         if not uris:
             return None, None, None, None
 
-        db_name = os.environ.get("DB_NAME", "DestinyTgRestrict").strip() or "DestinyTgRestrict"
+        db_name = (
+            os.environ.get("DB_NAME")
+            or os.environ.get("DATABASE_NAME")
+            or "DestinyTgPortal"
+        ).strip() or "DestinyTgPortal"
         client = MongoClient(
             uris[0],
             serverSelectionTimeoutMS=20000,
@@ -174,17 +181,33 @@ def get_deploy_webhook():
     return db_webhook or os.environ.get("DEPLOY_WEBHOOK_URL", "").strip() or None
 
 
+def _inject_token(repo, token):
+    if repo and token and repo.startswith("https://github.com/") and "@" not in repo:
+        return repo.replace("https://github.com/", f"https://{token}@github.com/", 1)
+    return repo
+
+
+def _detect_default_branch(auth_repo: str, git_env: dict) -> str:
+    try:
+        proc = srun(
+            ["git", "ls-remote", "--symref", auth_repo, "HEAD"],
+            capture_output=True, text=True, env=git_env, timeout=20,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.startswith("ref: refs/heads/") and "\tHEAD" in line:
+                    return line.split("\t", 1)[0].removeprefix("ref: refs/heads/").strip()
+    except Exception:
+        pass
+    return "main"
+
+
 def get_upstream_config():
     db_repo, db_branch, db_token, _ = _fetch_upstream_from_db()
     repo = db_repo or os.environ.get("UPSTREAM_REPO", "").strip() or None
     branch = db_branch or os.environ.get("UPSTREAM_BRANCH", "").strip() or "main"
     token = db_token or os.environ.get("UPSTREAM_TOKEN", "").strip() or None
-
-    auth_repo = repo
-    if repo and token and repo.startswith("https://github.com/") and "@" not in repo:
-        auth_repo = repo.replace("https://github.com/", f"https://{token}@github.com/", 1)
-
-    return repo, auth_repo, branch
+    return repo, _inject_token(repo, token), branch
 
 def get_current_commit(short=True):
     if not Path(".git").exists():
@@ -206,15 +229,24 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
     """
     if with_build is None:
         with_build = os.environ.get("AUTO_PIP_UPDATE", "").lower() in {"1", "true", "yes"}
-    repo, auth_repo, branch = get_upstream_config()
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    db_repo, db_branch, db_token, _ = _fetch_upstream_from_db()
+    token = db_token or os.environ.get("UPSTREAM_TOKEN", "").strip() or None
+
     if repo_override:
         repo = repo_override.strip()
-        auth_repo = repo
-    if branch_override:
-        branch = branch_override.strip()
+        auth_repo = _inject_token(repo, token)
+        branch = (branch_override or "").strip() or None
+    else:
+        repo = db_repo or os.environ.get("UPSTREAM_REPO", "").strip() or None
+        auth_repo = _inject_token(repo, token)
+        branch = (branch_override or "").strip() or db_branch or os.environ.get("UPSTREAM_BRANCH", "").strip() or None
 
     if not auth_repo:
         return False, False, "UPSTREAM_REPO is not configured in Admin Panel or config.env.", "", "", ""
+
+    if not branch:
+        branch = _detect_default_branch(auth_repo, git_env)
 
     old_short, old_msg = get_current_commit(short=True)
     old_full, _ = get_current_commit(short=False)
@@ -222,7 +254,6 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
         old_full = Path(".last_commit_sha").read_text(encoding="utf-8").strip() or "unknown"
         if old_full != "unknown":
             old_short = old_full[:7]
-    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
 
     # 1. Fast remote HEAD check (<1 second, ~1 KB) before touching local files
     try:
@@ -289,9 +320,10 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
         srun(["git", "remote", "add", "origin", auth_repo], capture_output=True, text=True, env=git_env)
 
     fetch_timeout = int(os.environ.get("GIT_FETCH_TIMEOUT", "300"))
+    refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
     fetch_cmd = [
         "git", "-c", "core.fsync=none", "-c", "http.version=HTTP/1.1",
-        "fetch", "--depth=1", "--no-tags", "origin", branch, "-q",
+        "fetch", "--depth=1", "--no-tags", "origin", refspec, "-q",
     ]
 
     try:
@@ -311,13 +343,13 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
     changelog = ""
     if old_short != "unknown":
         log_proc = srun(
-            ["git", "log", f"{old_short}..origin/{branch}", "--oneline", "-n", "10"],
+            ["git", "log", f"{old_short}..FETCH_HEAD", "--oneline", "-n", "10"],
             capture_output=True, text=True, env=git_env
         )
         if log_proc.returncode == 0:
             changelog = log_proc.stdout.strip()
 
-    reset_proc = srun(["git", "reset", "--hard", f"origin/{branch}", "-q"], capture_output=True, text=True, env=git_env)
+    reset_proc = srun(["git", "checkout", "-f", "-B", branch, "FETCH_HEAD", "-q"], capture_output=True, text=True, env=git_env)
 
     for fname, content in backup_files.items():
         if fname == "update.py" and os.path.exists("update.py"):
@@ -342,6 +374,6 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
         summary += " | " + " • ".join(build_notes)
     return True, False, summary, old_short, new_short, changelog
 
-if __name__ == "__main__" or os.environ.get("AUTO_UPDATE", "").lower() in {"1", "true", "yes"}:
+if __name__ == "__main__":
     ok, up_to_date, msg, _, _, _ = run_git_update()
     print(f"[Updater] {msg}")
