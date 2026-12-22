@@ -548,7 +548,11 @@ async def _hi_unwrap_entry(entry: dict) -> list:
 
         for idx, e in enumerate(z_entries):
             ebase, eext = _v_decode_percent(e["base"]), e["ext"]
-            eoff, esz, eslices = int(e["data_offset"]), int(e["size"]), None
+            eoff, esz, eslices = int(e["data_offset"]), int(e["size"]), e.get("iso_slices")
+            if e.get("use_archive_name"):
+                clean_arc = _V_STRIP_EXT_RE.sub("", fname).strip()
+                if clean_arc:
+                    ebase = f"{clean_arc}.{eext}"
             if eext == "iso" and int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0 and esz > 0x8006:
                 async def _z_iso(off, length, _b=eoff, _l=esz):
                     if off < 0 or off >= _l or length <= 0:
