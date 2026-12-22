@@ -4,11 +4,14 @@ import psutil
 import time
 import asyncio
 import json
-import uvloop
 import update  # Runs auto-update on boot if AUTO_UPDATE=true
 
 # --- 1. EVENT LOOP INITIALIZATION (FOR PYROFORK/WZGRAM) ---
-uvloop.install()
+try:
+    import uvloop
+    uvloop.install()
+except ImportError:
+    pass
 try:
     asyncio.get_event_loop()
 except RuntimeError:
