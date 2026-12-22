@@ -4,19 +4,23 @@ import re
 import asyncio
 import time
 
-async def get_client_msg(client, chat_id, msg_id):
+async def get_client_msg(client, chat_id, msg_id, force_refresh: bool = False):
     """Cache Telegram messages and coalesce simultaneous metadata requests."""
     if not hasattr(client, "get_messages"):
         raise ConnectionError(f"Invalid Telegram client object: {type(client).__name__}")
     key = (id(client), chat_id, int(msg_id))
-    cached = CLIENT_MSG_CACHE.get(key)
-    if cached is not None:
-        return cached
-    lock = CLIENT_MSG_LOCKS[key]
-    async with lock:
+    if force_refresh:
+        CLIENT_MSG_CACHE.pop(key, None)
+    else:
         cached = CLIENT_MSG_CACHE.get(key)
         if cached is not None:
             return cached
+    lock = CLIENT_MSG_LOCKS[key]
+    async with lock:
+        if not force_refresh:
+            cached = CLIENT_MSG_CACHE.get(key)
+            if cached is not None:
+                return cached
         msg = await client.get_messages(chat_id, msg_id)
         if getattr(msg, "empty", True) or not (msg.document or msg.video or msg.audio):
             raise ValueError(f"Empty Message for client {getattr(client, 'name', 'Unknown')}")
@@ -29,10 +33,19 @@ async def get_client_msg(client, chat_id, msg_id):
         return msg
 
 from collections import deque as _tg_deque
+from contextlib import aclosing as _tg_aclosing
 from pyrogram import raw as _tg_raw
 from pyrogram.file_id import FileId as _TgFileId, FileType as _TgFileType
 from pyrogram.session import Auth as _TgAuth, Session as _TgSession
-from pyrogram.errors import AuthBytesInvalid as _TgAuthBytesInvalid, FloodWait as _TgFloodWait
+from pyrogram.errors import (
+    AuthBytesInvalid as _TgAuthBytesInvalid,
+    FloodWait as _TgFloodWait,
+    FileReferenceExpired as _TgFileRefExpired,
+    FileReferenceEmpty as _TgFileRefEmpty,
+    FileReferenceInvalid as _TgFileRefInvalid,
+    InternalServerError as _TgInternalServerError,
+    ServiceUnavailable as _TgServiceUnavailable,
+)
 try:
     from pyrogram.errors import FloodPremiumWait as _TgFloodPremiumWait
 except ImportError:
@@ -41,6 +54,11 @@ try:
     from pyrogram.crypto.aes import ctr256_decrypt as _tg_ctr256_decrypt
 except Exception:
     _tg_ctr256_decrypt = None
+
+_TG_FILE_REF_ERRORS = (_TgFileRefExpired, _TgFileRefEmpty, _TgFileRefInvalid)
+_TG_TRANSIENT_ERRORS = (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError, _TgInternalServerError, _TgServiceUnavailable)
+_TG_WZ_CHUNK = 1024 * 1024  # Exact 1 MiB chunk size yielded by wzgram client.stream_media()
+_TG_WZ_ACTIVE = {}          # id(client) -> active wzgram stream_media() transfers
 
 _TG_MEDIA_SESSION_LOCKS = {}
 _TG_CDN_SESSIONS = {}
@@ -163,30 +181,17 @@ async def _tg_topup_media_pool(client, dc_id: int, target_n: int):
                 pool.append(sess)
             except Exception:
                 break
-        if pool:
-            sessions = getattr(client, "media_sessions", None)
-            if isinstance(sessions, dict):
-                sessions[dc_id] = pool[0]
+        # Keep probe pool isolated from wzgram's internal client.media_sessions pool
 
 
 async def _tg_get_media_session(client, dc_id: int):
-    """Pooled DC media sessions (3+ sockets per bot per DC), picking the least-busy socket."""
+    """Pooled DC probe sessions isolated from wzgram's native stream_media() pool."""
     if not getattr(client, "is_connected", False):
         await asyncio.wait_for(client.connect(), timeout=15.0)
-
-    sessions = getattr(client, "media_sessions", None)
-    if sessions is None:
-        sessions = {}
-        client.media_sessions = sessions
 
     pkey = (id(client), dc_id)
     target_n = _tg_sockets_per_dc()
     pool = _TG_MEDIA_SESSION_POOLS.setdefault(pkey, [])
-
-    # Adopt the prewarmed socket from server.py so it never leaks
-    prewarmed = sessions.get(dc_id)
-    if _tg_session_alive(prewarmed) and prewarmed not in pool:
-        pool.append(prewarmed)
 
     alive = [s for s in pool if _tg_session_alive(s)]
     if alive:
@@ -194,7 +199,6 @@ async def _tg_get_media_session(client, dc_id: int):
             asyncio.create_task(_tg_topup_media_pool(client, dc_id, target_n))
         return min(alive, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
 
-    # Cold start: open socket #1 immediately, then top up sibling sockets in background
     lock = _TG_MEDIA_SESSION_LOCKS.setdefault(pkey, asyncio.Lock())
     async with lock:
         alive = []
@@ -209,41 +213,37 @@ async def _tg_get_media_session(client, dc_id: int):
         if not pool:
             sess = await _tg_open_one_media_session(client, dc_id)
             pool.append(sess)
-            sessions[dc_id] = sess
 
     if len(pool) < target_n:
         asyncio.create_task(_tg_topup_media_pool(client, dc_id, target_n))
     return min(pool, key=lambda s: _TG_SESS_INFLIGHT.get(id(s), 0))
 
+
 async def tg_keepalive_client_media(client, warm_home: bool = False):
-    """Pings idle DC media sockets on Music Bots so NAT/DC5 never silently drops them."""
+    """Pings idle raw probe sockets without interfering with wzgram's internal media pool."""
     if not getattr(client, "is_connected", False):
         return
-    if _TG_BOT_INFLIGHT.get(id(client), 0) > 0:
+    if _TG_BOT_INFLIGHT.get(id(client), 0) > 0 or _TG_WZ_ACTIVE.get(id(client), 0) > 0:
         return
     if warm_home:
         try:
             home_dc = int(await client.storage.dc_id())
             _TG_CLIENT_DC_MAP[id(client)] = home_dc
-            await _tg_get_media_session(client, home_dc)
         except Exception:
             pass
         return
     ping_cls = getattr(_tg_raw.functions, "Ping", None)
     if ping_cls is None:
         return
-    sessions = getattr(client, "media_sessions", None)
-    if not isinstance(sessions, dict):
-        return
     ping_id = int(time.monotonic() * 1000) & 0x7FFFFFFF
-    for dc_id, primary_sess in list(sessions.items()):
-        pkey = (id(client), dc_id)
-        pool = _TG_MEDIA_SESSION_POOLS.get(pkey)
-        targets = list(pool) if pool else [primary_sess]
-        for sess in targets:
+    cid = id(client)
+    for (owner_cid, _dc_id), pool in list(_TG_MEDIA_SESSION_POOLS.items()):
+        if owner_cid != cid:
+            continue
+        for sess in list(pool):
             if not _tg_session_alive(sess):
                 _tg_cleanup_sess(id(sess))
-                if pool and sess in pool:
+                if sess in pool:
                     pool.remove(sess)
                 asyncio.create_task(_tg_safe_stop_session(sess))
                 continue
@@ -254,13 +254,9 @@ async def tg_keepalive_client_media(client, warm_home: bool = False):
                 await asyncio.wait_for(send_fn(ping_cls(ping_id=ping_id)), timeout=8.0)
             except Exception:
                 _tg_cleanup_sess(id(sess))
-                if pool and sess in pool:
+                if sess in pool:
                     pool.remove(sess)
                 asyncio.create_task(_tg_safe_stop_session(sess))
-        if pool:
-            sessions[dc_id] = pool[0]
-        elif not _tg_session_alive(sessions.get(dc_id)):
-            sessions.pop(dc_id, None)
 
 async def _tg_get_file_location(client, chat_id, msg_id, force_refresh: bool = False):
     """Cached (dc_id, InputFileLocation) per (client, chat_id, msg_id)."""
@@ -396,12 +392,6 @@ async def _tg_raw_get_file(
         pool = _TG_MEDIA_SESSION_POOLS.get(pkey)
         if pool and target_sess in pool:
             pool.remove(target_sess)
-        sessions = getattr(client, "media_sessions", None)
-        if isinstance(sessions, dict) and sessions.get(target_dc) is target_sess:
-            if pool:
-                sessions[target_dc] = pool[0]
-            else:
-                sessions.pop(target_dc, None)
         asyncio.create_task(_tg_safe_stop_session(target_sess))
 
     for attempt in range(3):
@@ -516,6 +506,202 @@ async def fetch_single_chunk(client, chat_id, msg_id, offset, limit):
         raise ValueError("EOF Reached or Empty Chunk")
     return bytes(out[:limit])
 
+async def _wzgram_stream_generator(
+    working_pool,
+    chat_id,
+    msg_parts,
+    start_byte,
+    total_length,
+    user_id=0,
+):
+    """
+    Native wzgram 3.x client.stream_media() streamer (Thunder architecture):
+    - Uses wzgram's shared per-DC media pool (5 sockets x 3 workers = 15 x 1 MiB chunks/bot)
+      and adaptive GetFile token bucket (16 -> 150 req/s) + WarpCrypto Rust AES-IGE.
+    - Supports exact byte-range slicing across multi-part splits, STORED/DEFLATE ZIPs, and ISO VOB slices.
+    - Handles mid-stream FileReference refresh and seamless bot failover at the exact byte offset.
+    """
+    range_start = int(start_byte)
+    range_end = range_start + int(total_length)
+    part_slices = []
+    for part in msg_parts:
+        p_start = int(part["start"])
+        p_end = int(part["end"])
+        if p_end <= range_start or p_start >= range_end:
+            continue
+        ps = max(range_start, p_start) - p_start
+        pe = min(range_end, p_end) - p_start
+        if pe > ps:
+            part_slices.append((int(part["msg_id"]), ps, pe - ps))
+    if not part_slices:
+        return
+
+    n_bots = len(working_pool)
+    access_err_tokens = ("CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID", "USER_NOT_PARTICIPANT")
+    idle_timeout = max(20.0, float(os.environ.get("STREAM_IDLE_TIMEOUT", "60") or 60))
+
+    def _pick_wz_bot(tried_set, target_msg_id):
+        now = time.monotonic()
+        _TG_BOT_RR[0] = (_TG_BOT_RR[0] + 1) & 0xFFFF
+        rr = _TG_BOT_RR[0]
+        target_dc = None
+        for c in working_pool:
+            cached_loc = _TG_FILE_LOC_CACHE.get((id(c), chat_id, int(target_msg_id)))
+            if cached_loc is not None:
+                target_dc = cached_loc[0]
+                break
+        candidates = [i for i in range(n_bots) if i not in tried_set] or list(range(n_bots))
+
+        def _score(i):
+            cid = id(working_pool[i])
+            cooling = 1 if _TG_BOT_COOLDOWN.get(cid, 0.0) > now else 0
+            active = _TG_WZ_ACTIVE.get(cid, 0)
+            bot_dc = _TG_CLIENT_DC_MAP.get(cid)
+            dc_mismatch = 0 if (target_dc is None or bot_dc == target_dc) else 1
+            return (cooling, active, dc_mismatch, (i + rr) % n_bots)
+
+        return min(candidates, key=_score)
+
+    active_cid = None
+
+    def _acquire_bot(bot_idx):
+        nonlocal active_cid
+        if active_cid is not None:
+            rem = _TG_WZ_ACTIVE.get(active_cid, 1) - 1
+            if rem <= 0:
+                _TG_WZ_ACTIVE.pop(active_cid, None)
+            else:
+                _TG_WZ_ACTIVE[active_cid] = rem
+        cid = id(working_pool[bot_idx])
+        _TG_WZ_ACTIVE[cid] = _TG_WZ_ACTIVE.get(cid, 0) + 1
+        active_cid = cid
+        return working_pool[bot_idx], cid
+
+    cur_bot_idx = _pick_wz_bot(set(), part_slices[0][0])
+    client, cid = _acquire_bot(cur_bot_idx)
+    logger.info(
+        f"⚡ [TG WZGRAM] chat={chat_id} bot={getattr(client, 'name', cur_bot_idx)} "
+        f"bots={n_bots} active={_TG_WZ_ACTIVE.get(cid, 1)} bytes={total_length}"
+    )
+
+    try:
+        for part_msg_id, orig_off, orig_need in part_slices:
+            cur_off = orig_off
+            cur_rem = orig_need
+            tried_bots = set()
+            ref_retries = 0
+            transient_retries = 0
+            force_ref = False
+
+            while cur_rem > 0:
+                sent_this_try = 0
+                try:
+                    msg = await asyncio.wait_for(
+                        get_client_msg(client, chat_id, part_msg_id, force_refresh=force_ref),
+                        timeout=20.0,
+                    )
+                    force_ref = False
+                    chunk_offset = cur_off // _TG_WZ_CHUNK
+                    skip_head = cur_off % _TG_WZ_CHUNK
+                    chunk_limit = (skip_head + cur_rem + _TG_WZ_CHUNK - 1) // _TG_WZ_CHUNK
+
+                    async with _tg_aclosing(
+                        client.stream_media(msg, offset=chunk_offset, limit=chunk_limit)
+                    ) as stream:
+                        while cur_rem > 0:
+                            try:
+                                chunk = await asyncio.wait_for(anext(stream), timeout=idle_timeout)
+                            except StopAsyncIteration:
+                                break
+                            if not chunk:
+                                break
+                            if skip_head:
+                                if len(chunk) <= skip_head:
+                                    skip_head -= len(chunk)
+                                    continue
+                                chunk = chunk[skip_head:]
+                                skip_head = 0
+                            if len(chunk) > cur_rem:
+                                chunk = chunk[:cur_rem]
+                            if chunk:
+                                yield chunk
+                                clen = len(chunk)
+                                sent_this_try += clen
+                                cur_off += clen
+                                cur_rem -= clen
+                    # Reached natural EOF of this part (either satisfied or file shorter than expected)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except _TG_FILE_REF_ERRORS as fe:
+                    if sent_this_try >= _TG_WZ_CHUNK:
+                        ref_retries = 0
+                    _TG_FILE_LOC_CACHE.pop((cid, chat_id, part_msg_id), None)
+                    CLIENT_MSG_CACHE.pop((cid, chat_id, part_msg_id), None)
+                    if ref_retries < 2:
+                        ref_retries += 1
+                        force_ref = True
+                        logger.debug(f"[TG WZGRAM] Refreshing expired file_reference for {chat_id}#{part_msg_id}")
+                        continue
+                    raise fe
+                except (_TgFloodWait, _TgFloodPremiumWait) as fw:
+                    if sent_this_try >= _TG_WZ_CHUNK:
+                        tried_bots.clear()
+                        transient_retries = 0
+                    wait_s = float(getattr(fw, "value", 5) or 5)
+                    logger.warning(f"⚠️ [TG WZGRAM] FloodWait {wait_s:.0f}s on bot={getattr(client, 'name', cur_bot_idx)} chat={chat_id}")
+                    _TG_BOT_COOLDOWN[cid] = time.monotonic() + min(wait_s + 1.0, 60.0)
+                    tried_bots.add(cur_bot_idx)
+                    if len(tried_bots) < n_bots:
+                        cur_bot_idx = _pick_wz_bot(tried_bots, part_msg_id)
+                        client, cid = _acquire_bot(cur_bot_idx)
+                        force_ref = False
+                        continue
+                    if wait_s <= 15.0 and transient_retries < 2:
+                        transient_retries += 1
+                        await asyncio.sleep(wait_s + 0.5)
+                        continue
+                    raise
+                except Exception as exc:
+                    if sent_this_try >= _TG_WZ_CHUNK:
+                        tried_bots.clear()
+                        transient_retries = 0
+                    err_u = str(exc).upper()
+                    if "FILE_REFERENCE" in err_u and ref_retries < 2:
+                        ref_retries += 1
+                        force_ref = True
+                        _TG_FILE_LOC_CACHE.pop((cid, chat_id, part_msg_id), None)
+                        CLIENT_MSG_CACHE.pop((cid, chat_id, part_msg_id), None)
+                        continue
+                    logger.warning(
+                        f"⚠️ [TG WZGRAM] Stream err on bot={getattr(client, 'name', cur_bot_idx)} "
+                        f"chat={chat_id}: {type(exc).__name__}: {exc}"
+                    )
+                    if n_bots > 1 and user_id and "_invalidate_tg_access" in globals() and any(t in err_u for t in access_err_tokens):
+                        await _invalidate_tg_access(user_id, chat_id, part_msg_id, client)
+                    is_503 = ("-503" in err_u) or ("503" in err_u and "TIMEOUT" in err_u)
+                    is_transient = isinstance(exc, _TG_TRANSIENT_ERRORS) or is_503
+                    _TG_BOT_COOLDOWN[cid] = time.monotonic() + (4.0 if is_503 else (6.0 if is_transient else 2.0))
+                    tried_bots.add(cur_bot_idx)
+                    if len(tried_bots) < n_bots:
+                        cur_bot_idx = _pick_wz_bot(tried_bots, part_msg_id)
+                        client, cid = _acquire_bot(cur_bot_idx)
+                        force_ref = False
+                        continue
+                    if is_transient and transient_retries < 2:
+                        transient_retries += 1
+                        await asyncio.sleep(0.5 * transient_retries)
+                        continue
+                    raise
+    finally:
+        if active_cid is not None:
+            rem = _TG_WZ_ACTIVE.get(active_cid, 1) - 1
+            if rem <= 0:
+                _TG_WZ_ACTIVE.pop(active_cid, None)
+            else:
+                _TG_WZ_ACTIVE[active_cid] = rem
+
+
 async def parallel_stream_generator(
     fallback_client,
     chat_id,
@@ -526,7 +712,7 @@ async def parallel_stream_generator(
     concurrency=None,
     valid_pool=None,
 ):
-    """Aligned raw upload.GetFile pipelined generator with multi-bot striping & persistent DC sessions."""
+    """Hybrid streamer: wzgram native stream_media() for bulk playback (>512KB), aligned raw RPCs for tiny probes."""
     if total_length <= 0:
         return
 
@@ -572,8 +758,20 @@ async def parallel_stream_generator(
     if not working_pool:
         working_pool = [fallback_client] if (fallback_client and hasattr(fallback_client, "get_messages")) else [app]
 
+    engine_mode = os.environ.get("TG_STREAM_ENGINE", "wzgram").strip().lower()
+    if (
+        engine_mode != "raw"
+        and int(total_length) > 512 * 1024
+        and hasattr(working_pool[0], "stream_media")
+    ):
+        async for chunk in _wzgram_stream_generator(
+            working_pool, chat_id, msg_parts, start_byte, total_length, user_id=user_id
+        ):
+            yield chunk
+        return
+
     n_pool = max(1, len(working_pool))
-    bulk_chunk_sz = max(65536, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or 524288)))
+    bulk_chunk_sz = max(65536, min(1048576, int(os.environ.get("STREAM_CHUNK", "0") or 1048576)))
 
     if total_length < 512 * 1024:
         logger.debug(f"⚡ [TG RAW] probe chat={chat_id} bots={n_pool} bytes={total_length}")
