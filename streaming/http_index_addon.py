@@ -35,6 +35,8 @@ _HI_ROOT_LOCKS = {}
 _HI_SUBDIR_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
 # key = (req_type, base_id) -> {"fetched_at": float, "title": str, "year": int|None, "alts": list[str]}
 _HI_ID_CACHE = _VideoLRU(250 if _V_LOW_RAM else 600)
+_HI_UNWRAP_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
+_HI_PROXY_REGISTRY = _VideoLRU(80 if _V_LOW_RAM else 200)
 
 _HI_SUBDIR_TTL_SEC = 1800
 _HI_ID_TTL_SEC = 86400
@@ -74,9 +76,10 @@ def _hi_is_video_name(name: str) -> bool:
         return False
     if any(bad in low for bad in ("sample.", ".sample", "trailer.", "-trailer", "featurette")):
         return False
+    if _v_parse_split_info(low, "") or low.endswith(".zip"):
+        return True
     ext = low.rsplit(".", 1)[-1]
     return ext in VIDEO_FILE_EXTS
-
 
 def _hi_clean_paths(raw) -> list:
     if isinstance(raw, str):
@@ -267,6 +270,11 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
                 nt, yr = _hi_split_name_year(name)
                 if nt:
                     by_title.setdefault(nt, []).append((yr or 0, name, full_url))
+                p_dir = _video_parse_release_info(name)
+                nt2 = _hi_norm_title(p_dir.get("clean_title") or "")
+                yr2 = int(p_dir.get("year") or yr or 0)
+                if nt2 and nt2 != nt:
+                    by_title.setdefault(nt2, []).append((yr2, name, full_url))
             elif _hi_is_video_name(name):
                 p = _video_parse_release_info(name)
                 nt = _hi_norm_title(p.get("clean_title") or name)
@@ -452,6 +460,153 @@ def _hi_episode_matches(fname: str, season_filter: int, ep_filter: int) -> bool:
     return False
 
 
+def _hi_http_headers(url: str, extra: dict = None) -> dict:
+    o = urlparse(url)
+    h = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Referer": f"{o.scheme}://{o.netloc}/",
+    }
+    if extra:
+        h.update(extra)
+    return h
+
+
+async def _hi_read_parts_range(parts_map: list, off: int, length: int) -> bytes:
+    if length <= 0 or off < 0 or not parts_map:
+        return b""
+    total_sz = int(parts_map[-1]["end"])
+    if off >= total_sz:
+        return b""
+    need_end = min(total_sz, off + length)
+    sess = await _video_http()
+    out = bytearray()
+    for p in parts_map:
+        ps, pe = int(p["start"]), int(p["end"])
+        if pe <= off or ps >= need_end:
+            continue
+        sub_s = max(off, ps) - ps
+        sub_e = min(need_end, pe) - ps - 1
+        try:
+            async with sess.get(
+                p["url"],
+                headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}),
+                timeout=aiohttp.ClientTimeout(total=12, connect=6),
+            ) as resp:
+                if resp.status in (200, 206):
+                    out.extend(await resp.read())
+                else:
+                    break
+        except Exception:
+            break
+    return bytes(out[:length])
+
+
+async def _hi_unwrap_entry(entry: dict) -> list:
+    """Unwraps .iso, .zip, .iso.zip, .zip.zip, and split parts on demand; passes normal videos straight through."""
+    fname = entry["filename"]
+    low = fname.lower()
+    parts_map = entry.get("parts")
+    is_split = bool(parts_map and len(parts_map) > 1)
+    is_iso = low.endswith(".iso")
+    is_zip = low.endswith(".zip")
+    if not (is_split or is_iso or is_zip):
+        return [entry]
+
+    cache_key = entry["url"] + (f"::{len(parts_map)}" if is_split else "")
+    cached = _HI_UNWRAP_CACHE.get(cache_key)
+    if cached and (time.time() - cached["ts"]) < 21600:
+        return cached["items"]
+
+    raw_size = int(entry.get("size_bytes") or 0)
+    if raw_size <= 0 and not is_split:
+        try:
+            sess = await _video_http()
+            async with sess.head(entry["url"], headers=_hi_http_headers(entry["url"]), timeout=aiohttp.ClientTimeout(total=6)) as hr:
+                raw_size = int(hr.headers.get("Content-Length") or 0)
+        except Exception:
+            raw_size = 0
+    if raw_size <= 0:
+        return [entry] if not is_zip else []
+
+    read_parts = parts_map or [{"url": entry["url"], "start": 0, "end": raw_size, "size": raw_size}]
+
+    async def _h_read(off, length):
+        return await _hi_read_parts_range(read_parts, off, length)
+
+    out = []
+    if is_zip:
+        magic = await _h_read(0, 4)
+        if not magic.startswith(b"PK"):
+            iso_sig = await _h_read(0x8000, 6) if raw_size > 0x8006 else b""
+            if iso_sig[1:6] in (b"CD001", b"BEA01") or low.endswith(".iso.zip"):
+                raw_iso = fname[:-4] if low.endswith(".zip") else f"{fname}.iso"
+                z_entries = [{"base": raw_iso, "ext": "iso", "data_offset": 0, "size": raw_size, "method": 0}]
+            else:
+                z_entries = []
+        else:
+            z_entries = await _v_resolve_zip64_entries(_h_read, raw_size)
+
+        for idx, e in enumerate(z_entries):
+            ebase, eext = _v_decode_percent(e["base"]), e["ext"]
+            eoff, esz, eslices = int(e["data_offset"]), int(e["size"]), None
+            if eext == "iso" and int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0 and esz > 0x8006:
+                async def _z_iso(off, length, _b=eoff, _l=esz):
+                    if off < 0 or off >= _l or length <= 0:
+                        return b""
+                    return await _h_read(_b + off, min(length, _l - off))
+                ir = await _v_extract_iso_main_feature(_z_iso, esz)
+                if ir:
+                    if ir.get("slices"):
+                        eslices = [[eoff + int(s[0]), int(s[1])] for s in ir["slices"]]
+                    eoff += int(ir["offset"])
+                    esz = int(ir["size"])
+                    eext = ir["ext"]
+                    ebase = re.sub(r"(?i)\.iso$", f".{eext}", ebase)
+            tok = hashlib.md5(f"{cache_key}:{idx}".encode()).hexdigest()[:16]
+            spec = {
+                "parts": read_parts,
+                "size": esz,
+                "mime": VIDEO_EXT_TO_MIME.get(eext, "video/x-matroska"),
+                "offset": eoff,
+                "slices": eslices,
+                "method": int(e.get("method") or 0),
+                "comp_size": int(e.get("comp_size") or 0),
+                "outer_method": int(e.get("outer_method") or 0),
+                "outer_offset": int(e.get("outer_offset") or 0),
+                "outer_comp_size": int(e.get("outer_comp_size") or 0),
+                "inner_skip": int(e.get("inner_skip") or 0),
+            }
+            _HI_PROXY_REGISTRY.set(tok, spec)
+            out.append({**entry, "filename": ebase, "size_bytes": esz, "unwrap_token": tok, "unwrap_spec": spec})
+    else:
+        e_name, e_ext, e_sz, e_off, e_slices = fname, low.rsplit(".", 1)[-1], raw_size, 0, None
+        if is_iso and raw_size > 0x8006:
+            ir = await _v_extract_iso_main_feature(_h_read, raw_size)
+            if ir:
+                e_off = int(ir["offset"])
+                e_slices = ir.get("slices")
+                e_sz = int(ir["size"])
+                e_ext = ir["ext"]
+                e_name = re.sub(r"(?i)\.iso$", f".{e_ext}", e_name)
+        if e_off or e_slices or is_split:
+            tok = hashlib.md5(f"{cache_key}:raw".encode()).hexdigest()[:16]
+            spec = {
+                "parts": read_parts,
+                "size": e_sz,
+                "mime": VIDEO_EXT_TO_MIME.get(e_ext, "video/x-matroska"),
+                "offset": e_off,
+                "slices": e_slices,
+                "method": 0,
+            }
+            _HI_PROXY_REGISTRY.set(tok, spec)
+            out.append({**entry, "filename": e_name, "size_bytes": e_sz, "unwrap_token": tok, "unwrap_spec": spec})
+        else:
+            out.append(entry)
+
+    _HI_UNWRAP_CACHE.set(cache_key, {"ts": time.time(), "items": out})
+    return out
+
+
 async def _hi_collect_source_files(
     source: dict,
     req_type: str,
@@ -548,10 +703,47 @@ async def _hi_collect_source_files(
                     })
 
     await asyncio.gather(*(_scan_path(p) for p in paths), return_exceptions=True)
-    return found
+    if not found:
+        return []
 
+    # Group split files (.001/.002/...) inside the same folder
+    singles, split_groups = [], {}
+    for it in found:
+        sp = _v_parse_split_info(it["filename"], "")
+        if not sp:
+            singles.append(it)
+            continue
+        nkey, pnum, stripped, _iz = sp
+        split_groups.setdefault((it["folder_path"], nkey), []).append((pnum, stripped, it))
 
-def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name: str, preset: str) -> dict:
+    for (_fp, _nk), grp in split_groups.items():
+        by_num = {}
+        for pnum, stripped, it in grp:
+            by_num.setdefault(pnum, (stripped, it))
+        nums = sorted(by_num.keys())
+        if len(nums) < 2 or nums != list(range(1, len(nums) + 1)):
+            continue
+        stripped, first_it = by_num[1]
+        parts_map, cum = [], 0
+        for n in nums:
+            pit = by_num[n][1]
+            psz = int(pit.get("size_bytes") or 0)
+            if psz <= 0:
+                parts_map = []
+                break
+            parts_map.append({"url": pit["url"], "start": cum, "end": cum + psz, "size": psz})
+            cum += psz
+        if len(parts_map) >= 2:
+            singles.append({**first_it, "filename": stripped, "size_bytes": cum, "parts": parts_map})
+
+    unwrapped = await asyncio.gather(*(_hi_unwrap_entry(it) for it in singles), return_exceptions=True)
+    final = []
+    for res in unwrapped:
+        if isinstance(res, list):
+            final.extend(res)
+    return final
+    
+def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name: str, preset: str, base_url: str = "") -> dict:
     fname = entry["filename"]
     sz_bytes = int(entry.get("size_bytes") or 0)
     sz_str = _v_pretty_size(sz_bytes)
@@ -626,6 +818,30 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
     if use_proxy is None:
         use_proxy = bool(cfg.get("proxied_playback", False))
 
+    unwrap_tok = entry.get("unwrap_token")
+    if unwrap_tok and base_url:
+        if entry.get("unwrap_spec"):
+            _HI_PROXY_REGISTRY.set(unwrap_tok, entry["unwrap_spec"])
+        safe_fn = quote(fname, safe="-_.~(),'!+;=@")
+        final_url = f"{base_url.rstrip('/')}/http-unwrap/{unwrap_tok}/{safe_fn}"
+        is_cf = False
+        loc_line = f"📂 /{folder_path}\n" if folder_path else ""
+        card_desc = f"📀 {src_name} Unwrapped\n{loc_line}{desc}"
+        return {
+            "_rank": _video_quality_rank(parsed),
+            "_size": sz_bytes,
+            "name": f"📀 {s_name}",
+            "title": card_desc,
+            "description": card_desc,
+            "url": final_url,
+            "behaviorHints": {
+                "bingeGroup": f"httpidx-unwrap-{base_id}-{res}",
+                "filename": fname,
+                "videoSize": sz_bytes,
+                "notWebReady": True,
+            },
+        }
+
     final_url = entry["url"]
     is_cf = False
     if use_proxy:
@@ -688,6 +904,7 @@ async def http_index_lookup_streams(
     ep_filter=None,
     addon_name: str = "Destiny TG",
     preset: str = "gdrive",
+    base_url: str = "",
 ) -> list:
     cfg = HTTP_INDEX_STATE.get("config") or {}
     if not cfg.get("enabled", False):
@@ -725,7 +942,7 @@ async def http_index_lookup_streams(
     if not entries:
         return []
 
-    cards = [_hi_format_stream_card(e, req_type, base_id, addon_name, preset) for e in entries]
+    cards = [_hi_format_stream_card(e, req_type, base_id, addon_name, preset, base_url=base_url) for e in entries]
     cards.sort(key=lambda c: (-c["_rank"], -c["_size"]))
     max_n = int(cfg.get("max_streams_per_query") or 15)
     return [{k: v for k, v in c.items() if not k.startswith("_")} for c in cards[:max_n]]
@@ -983,7 +1200,150 @@ async def _api_http_index_test(request):
     return web.json_response({"status": "success", "count": len(out), "streams": out})
 
 
+async def _hi_unwrap_stream_handler(request):
+    if not _video_check_secret(request):
+        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
+    tok = str(request.match_info.get("token") or "")
+    spec = _HI_PROXY_REGISTRY.get(tok)
+    if not spec:
+        return web.Response(status=404, text="Unwrapped stream expired; reopen movie in Stremio", headers=_v_cors_headers())
+
+    sz = int(spec["size"])
+    mime = spec.get("mime") or "video/x-matroska"
+    z_off = int(spec.get("offset") or 0)
+    z_m = int(spec.get("method") or 0)
+    z_cs = int(spec.get("comp_size") or 0)
+    zo_m = int(spec.get("outer_method") or 0)
+    zo_off = int(spec.get("outer_offset") or 0)
+    zo_cs = int(spec.get("outer_comp_size") or 0)
+    z_skip = int(spec.get("inner_skip") or 0)
+    slices = spec.get("slices")
+    parts_map = spec["parts"]
+    is_deflate = (z_m == 8) or (zo_m == 8)
+    is_large_deflate = is_deflate and sz > 8 * 1024 * 1024
+
+    range_hdr = request.headers.get("Range", "")
+    start, end, is_range = 0, sz - 1, False
+    if range_hdr:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+        if m:
+            first, last = m.group(1), m.group(2)
+            if first == "" and last != "":
+                start, end, is_range = max(0, sz - int(last)), sz - 1, True
+            elif first != "":
+                start = int(first)
+                end = int(last) if last != "" else sz - 1
+                is_range = True
+    if is_range and (start >= sz or start > end):
+        return web.Response(status=416, headers=_v_cors_headers({"Content-Range": f"bytes */{sz}"}))
+    if is_large_deflate and is_range and start > 16 * 1024 * 1024:
+        return web.Response(status=416, headers=_v_cors_headers({"Accept-Ranges": "none", "Content-Range": f"bytes */{sz}"}))
+
+    start = max(0, min(start, sz - 1))
+    end = max(start, min(end, sz - 1))
+    bytes_needed = end - start + 1
+    out_hdrs = {
+        "Content-Type": mime,
+        "Accept-Ranges": "none" if is_large_deflate else "bytes",
+        "Content-Length": str(bytes_needed),
+        "Cache-Control": "no-store",
+    }
+    if is_range:
+        out_hdrs["Content-Range"] = f"bytes {start}-{end}/{sz}"
+    if request.method == "HEAD":
+        return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
+
+    async def _stream_parts(p_off: int, p_len: int):
+        sess = await _video_http()
+        t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
+        p_end = p_off + p_len
+        for p in parts_map:
+            ps, pe = int(p["start"]), int(p["end"])
+            if pe <= p_off or ps >= p_end:
+                continue
+            sub_s = max(p_off, ps) - ps
+            sub_e = min(p_end, pe) - ps - 1
+            async with sess.get(p["url"], headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}), timeout=t_out) as up:
+                if up.status >= 400:
+                    raise RuntimeError(f"HTTP {up.status}")
+                async for ch in up.content.iter_chunked(256 * 1024):
+                    yield ch
+
+    resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
+    try:
+        await resp.prepare(request)
+        if slices:
+            cur_v = 0
+            need_s, need_e = start, start + bytes_needed
+            for s_off, s_len in slices:
+                s_off, s_len = int(s_off), int(s_len)
+                v_end = cur_v + s_len
+                if v_end > need_s and cur_v < need_e:
+                    sub_o = max(need_s, cur_v) - cur_v
+                    sub_l = min(need_e, v_end) - max(need_s, cur_v)
+                    async for ch in _stream_parts(s_off + sub_o, sub_l):
+                        await resp.write(ch)
+                cur_v = v_end
+                if cur_v >= need_e:
+                    break
+        elif is_deflate:
+            import zlib
+            to_skip, rem = start, bytes_needed
+            if zo_m == 8 and zo_cs > 0:
+                o_dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                i_dec = zlib.decompressobj(-zlib.MAX_WBITS) if z_m == 8 else None
+                h_skip = z_skip
+                async for c_ch in _stream_parts(zo_off, zo_cs):
+                    if rem <= 0:
+                        break
+                    s1 = await asyncio.to_thread(o_dec.decompress, c_ch, 512 * 1024)
+                    while s1 and rem > 0:
+                        if h_skip > 0:
+                            if len(s1) <= h_skip:
+                                h_skip -= len(s1); s1 = b""
+                            else:
+                                s1 = s1[h_skip:]; h_skip = 0
+                        if s1:
+                            outs = [s1] if i_dec is None else []
+                            if i_dec is not None:
+                                s2 = await asyncio.to_thread(i_dec.decompress, s1, 512 * 1024)
+                                while s2 and rem > 0:
+                                    outs.append(s2)
+                                    s2 = await asyncio.to_thread(i_dec.decompress, i_dec.unconsumed_tail, 512 * 1024) if i_dec.unconsumed_tail else b""
+                            for ob in outs:
+                                if to_skip > 0:
+                                    if len(ob) <= to_skip:
+                                        to_skip -= len(ob); continue
+                                    ob = ob[to_skip:]; to_skip = 0
+                                if ob and rem > 0:
+                                    w = ob[:rem]; await resp.write(w); rem -= len(w)
+                        s1 = await asyncio.to_thread(o_dec.decompress, o_dec.unconsumed_tail, 512 * 1024) if (o_dec.unconsumed_tail and rem > 0) else b""
+            else:
+                dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                async for c_ch in _stream_parts(z_off, z_cs):
+                    if rem <= 0:
+                        break
+                    ob = await asyncio.to_thread(dec.decompress, c_ch, 512 * 1024)
+                    while ob and rem > 0:
+                        if to_skip > 0:
+                            if len(ob) <= to_skip:
+                                to_skip -= len(ob); ob = b""
+                            else:
+                                ob = ob[to_skip:]; to_skip = 0
+                        if ob:
+                            w = ob[:rem]; await resp.write(w); rem -= len(w)
+                        ob = await asyncio.to_thread(dec.decompress, dec.unconsumed_tail, 512 * 1024) if (dec.unconsumed_tail and rem > 0) else b""
+        else:
+            async for ch in _stream_parts(z_off + start, bytes_needed):
+                await resp.write(ch)
+        await resp.write_eof()
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, aiohttp.ClientError):
+        pass
+    return resp
+
+
 def register_http_index_routes(app_web):
+    app_web.router.add_route("*", "/stremio/{secret}/http-unwrap/{token}/{fname:.*}", _hi_unwrap_stream_handler)
     app_web.router.add_get("/api/http-index/status", _api_http_index_status)
     app_web.router.add_post("/api/http-index/config", _api_http_index_save_config)
     app_web.router.add_post("/api/http-index/sources/add", _api_http_index_add_source)
