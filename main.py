@@ -205,6 +205,11 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger("BotLogger")
+logger.info(
+    "⚡ [WZGRAM] Active env: %s | read_ahead=%s",
+    {k: v for k, v in sorted(os.environ.items()) if k.startswith("WZGRAM_")},
+    Client.MAX_READ_AHEAD_CHUNKS,
+)
 
 # 🟢 FIX: Completely silence ALL Pyrogram internal connection, auth, and session spam!
 # Only actual CRITICAL errors will break through.
