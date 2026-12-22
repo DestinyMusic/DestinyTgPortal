@@ -41,7 +41,7 @@ VIDEO_TAIL_SLICE_BYTES = 512 * 1024        # 512 KB tail cache (MP4 moov / MKV C
 
 VIDEO_FILE_EXTS = {
     "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts",
-    "flv", "wmv", "3gp", "3g2", "mpg", "mpeg", "ogv", "vob", "divx",
+    "flv", "wmv", "3gp", "3g2", "mpg", "mpeg", "ogv", "vob", "divx", "iso",
 }
 VIDEO_AUDIO_ONLY_EXTS = {
     "flac", "alac", "wav", "aiff", "aif", "dsf", "dff", "wv", "ape",
@@ -53,6 +53,7 @@ VIDEO_EXT_TO_MIME = {
     "ts": "video/mp2t", "m2ts": "video/mp2t", "mts": "video/mp2t",
     "flv": "video/x-flv", "wmv": "video/x-ms-wmv", "mpg": "video/mpeg",
     "mpeg": "video/mpeg", "3gp": "video/3gpp", "ogv": "video/ogg",
+    "vob": "video/mpeg", "iso": "application/octet-stream",
 }
 
 _V_LOW_RAM = ("_total_ram_gb" in globals() and _total_ram_gb <= 0.8)
@@ -118,7 +119,7 @@ VIDEO_SUB_BYTES_CACHE = _VideoLRU(12 if _V_LOW_RAM else 30)
 VIDEO_META_CACHE = _VideoLRU(200 if _V_LOW_RAM else 500)
 
 VIDEO_SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub")
-_V_SPLIT_EXTS_RX = r"mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mts|mpg|mpeg|zip"
+_V_SPLIT_EXTS_RX = r"mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mts|mpg|mpeg|vob|iso|zip"
 _V_TRAILING_SPLIT_RE = re.compile(rf"(?i)\.({_V_SPLIT_EXTS_RX})\.(\d{{2,3}})(?=$|\D)")
 # Only stitch pre-extension part001 for ZIPs; standalone part001.mkv / part002.mkv stay separate Part 1 / Part 2
 _V_PART_BEFORE_EXT_RE = re.compile(r"(?i)[._\-\s]part(\d{2,3})\.(zip)$")
@@ -600,7 +601,7 @@ _V_NETWORK_TAGS = [
 
 
 _V_STRIP_EXT_RE = re.compile(
-    r"\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|zip|rar|7z)$",
+    r"\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|iso|zip|rar|7z)$",
     re.I,
 )
 # Unambiguous non-English-word TLDs safe for inline/space stripping (never eats "Jurassic.World", "Fight.Club", "Player.One", "Lost.in")
@@ -2469,7 +2470,7 @@ def _v_is_subtitle_message(msg) -> bool:
 
 
 _V_NON_VIDEO_EXTS = frozenset({
-    "pdf", "epub", "apk", "exe", "dmg", "msi", "deb", "rpm", "iso", "img",
+    "pdf", "epub", "apk", "exe", "dmg", "msi", "deb", "rpm", "img",
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "svg", "txt", "nfo", "srt",
     "ass", "ssa", "vtt", "sub", "idx", "json", "xml", "html", "csv", "doc",
     "docx", "xls", "xlsx", "ppt", "pptx", "tar", "gz", "bz2", "xz",
@@ -2697,11 +2698,73 @@ def _v_parse_local_zip_hdr(buf):
     extra = buf[30 + nlen:30 + nlen + elen]
     if uncomp == 0xFFFFFFFF or comp == 0xFFFFFFFF:
         uncomp, comp, _ = _v_zip64_extra(extra, uncomp, comp)
-    return {"method": method, "name": name, "data_offset": 30 + nlen + elen, "size": uncomp, "has_descriptor": bool(flag & 0x08)}
+    return {
+        "method": method,
+        "name": name,
+        "data_offset": 30 + nlen + elen,
+        "size": uncomp,
+        "comp_size": comp,
+        "has_descriptor": bool(flag & 0x08),
+    }
 
 
-async def _v_resolve_zip64_entries(zip_read, zip_size: int):
+async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0):
+    import zlib
     entries = []
+
+    async def _unwrap_stored_nested_zip(d_off: int, inner_size: int):
+        if depth >= 2 or inner_size < 64 or d_off + inner_size > zip_size:
+            return
+        async def _inner_read(off, length, _base=d_off, _lim=inner_size):
+            if off < 0 or off >= _lim or length <= 0:
+                return b""
+            return await zip_read(_base + off, min(length, _lim - off))
+        if not (await _inner_read(0, 4)).startswith(b"PK"):
+            return
+        for ne in await _v_resolve_zip64_entries(_inner_read, inner_size, depth=depth + 1):
+            rec = dict(ne)
+            if rec.get("outer_method") == 8:
+                rec["outer_offset"] = d_off + int(rec.get("outer_offset") or 0)
+            else:
+                rec["data_offset"] = d_off + int(rec.get("data_offset") or 0)
+            entries.append(rec)
+
+    async def _unwrap_deflated_nested_zip(d_off: int, outer_comp: int, outer_uncomp: int):
+        if depth >= 1 or outer_comp < 32 or d_off + outer_comp > zip_size:
+            return
+        try:
+            peek_raw = await zip_read(d_off, min(65536, outer_comp))
+            if not peek_raw:
+                return
+            inf = zlib.decompressobj(-zlib.MAX_WBITS).decompress(peek_raw, 65536)
+            ilh = _v_parse_local_zip_hdr(inf)
+            if not ilh or ilh["method"] not in (0, 8):
+                return
+            base_f = ilh["name"].split("/")[-1].split("\\")[-1]
+            if not base_f or base_f.startswith("._"):
+                return
+            ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
+            if ext not in VIDEO_FILE_EXTS:
+                return
+            est_size = ilh["size"] if ilh["size"] > 0 else max(0, outer_uncomp - ilh["data_offset"])
+            if est_size <= 0:
+                return
+            entries.append({
+                "name": ilh["name"],
+                "base": base_f,
+                "ext": ext,
+                "data_offset": d_off,
+                "size": est_size,
+                "method": ilh["method"],
+                "comp_size": ilh["comp_size"] if ilh["method"] == 8 else est_size,
+                "outer_method": 8,
+                "outer_offset": d_off,
+                "outer_comp_size": outer_comp,
+                "inner_skip": ilh["data_offset"],
+            })
+        except Exception:
+            return
+
     tail_len = min(262144, zip_size)
     tail_base = zip_size - tail_len
     tail = await zip_read(tail_base, tail_len)
@@ -2732,27 +2795,59 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int):
                 if uncomp == 0xFFFFFFFF or comp == 0xFFFFFFFF or loc_off == 0xFFFFFFFF:
                     uncomp, comp, loc_off = _v_zip64_extra(extra, uncomp, comp, need_offset=True, offset=loc_off)
                 pos += 46 + nlen + elen + clen
-                if method == 0 and uncomp > 0 and not name.endswith("/") and "__MACOSX/" not in name:
+                phys_sz = uncomp if method == 0 else comp
+                if method in (0, 8) and uncomp > 0 and phys_sz > 0 and not name.endswith("/") and "__MACOSX/" not in name:
                     base_f = name.split("/")[-1].split("\\")[-1]
+                    if base_f.startswith("._"):
+                        continue
                     ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
-                    if ext in VIDEO_FILE_EXTS and not base_f.startswith("._"):
+                    if ext in VIDEO_FILE_EXTS or (ext == "zip" and depth < 2):
                         lh_buf = await zip_read(loc_off, min(4096, zip_size - loc_off))
                         lh = _v_parse_local_zip_hdr(lh_buf)
                         if lh:
                             d_off = loc_off + lh["data_offset"]
-                            if d_off + uncomp <= zip_size:
-                                entries.append({"name": name, "base": base_f, "ext": ext, "data_offset": d_off, "size": uncomp})
+                            if d_off + phys_sz <= zip_size:
+                                if ext == "zip":
+                                    if method == 0:
+                                        await _unwrap_stored_nested_zip(d_off, uncomp)
+                                    else:
+                                        await _unwrap_deflated_nested_zip(d_off, comp, uncomp)
+                                else:
+                                    entries.append({
+                                        "name": name,
+                                        "base": base_f,
+                                        "ext": ext,
+                                        "data_offset": d_off,
+                                        "size": uncomp,
+                                        "method": method,
+                                        "comp_size": phys_sz,
+                                    })
 
     if not entries:
         head = await zip_read(0, min(65536, zip_size))
         lh = _v_parse_local_zip_hdr(head)
-        if lh and lh["method"] == 0 and lh["size"] > 0 and not lh["has_descriptor"] and lh["data_offset"] + lh["size"] <= zip_size:
-            base_f = lh["name"].split("/")[-1].split("\\")[-1]
-            ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
-            if ext in VIDEO_FILE_EXTS:
-                entries.append({"name": lh["name"], "base": base_f, "ext": ext, "data_offset": lh["data_offset"], "size": lh["size"]})
+        if lh and lh["method"] in (0, 8) and lh["size"] > 0 and not lh["has_descriptor"]:
+            phys_sz = lh["size"] if lh["method"] == 0 else lh["comp_size"]
+            if phys_sz > 0 and lh["data_offset"] + phys_sz <= zip_size:
+                base_f = lh["name"].split("/")[-1].split("\\")[-1]
+                if not base_f.startswith("._"):
+                    ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
+                    if ext in VIDEO_FILE_EXTS:
+                        entries.append({
+                            "name": lh["name"],
+                            "base": base_f,
+                            "ext": ext,
+                            "data_offset": lh["data_offset"],
+                            "size": lh["size"],
+                            "method": lh["method"],
+                            "comp_size": phys_sz,
+                        })
+                    elif ext == "zip" and depth < 2:
+                        if lh["method"] == 0:
+                            await _unwrap_stored_nested_zip(lh["data_offset"], lh["size"])
+                        else:
+                            await _unwrap_deflated_nested_zip(lh["data_offset"], phys_sz, lh["size"])
     return entries
-
 
 async def _v_parse_subtitle_message(msg, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto"):
     if not _v_is_subtitle_message(msg):
@@ -3013,16 +3108,21 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
 
     magic = await zip_read(0, 4)
     if not magic.startswith(b"PK"):
-        logger.warning(f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s)): bad magic={magic!r}")
-        return []
-
-    entries = await _v_resolve_zip64_entries(zip_read, total_zip_size)
+        iso_sig = await zip_read(0x8000, 6) if total_zip_size > 0x8006 else b""
+        if iso_sig[1:6] in (b"CD001", b"BEA01") or zip_name.lower().endswith(".iso.zip"):
+            raw_iso = zip_name[:-4] if zip_name.lower().endswith(".zip") else f"{zip_name}.iso"
+            entries = [{"name": raw_iso, "base": raw_iso, "ext": "iso", "data_offset": 0, "size": total_zip_size}]
+        else:
+            logger.warning(f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s)): bad magic={magic!r}")
+            return []
+    else:
+        entries = await _v_resolve_zip64_entries(zip_read, total_zip_size)
     if not entries:
         head_dbg = await zip_read(0, 64)
         lh_dbg = _v_parse_local_zip_hdr(head_dbg)
         logger.warning(
             f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s), total={_v_pretty_size(total_zip_size)}): "
-            f"no streamable STORED video entry (local_hdr={lh_dbg})"
+            f"no streamable STORED/DEFLATE video entry (local_hdr={lh_dbg})"
         )
         return []
 
@@ -3060,6 +3160,12 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "split_parts_count": len(parts_map) if is_split else None,
             "zip_idx": int(idx),
             "zip_data_offset": int(e["data_offset"]),
+            "zip_method": int(e.get("method") or 0) or None,
+            "zip_comp_size": int(e.get("comp_size") or 0) if int(e.get("method") or 0) == 8 else None,
+            "zip_outer_method": int(e.get("outer_method") or 0) or None,
+            "zip_outer_offset": int(e.get("outer_offset") or 0) if int(e.get("outer_method") or 0) == 8 else None,
+            "zip_outer_comp_size": int(e.get("outer_comp_size") or 0) if int(e.get("outer_method") or 0) == 8 else None,
+            "zip_inner_skip": int(e.get("inner_skip") or 0) if int(e.get("outer_method") or 0) == 8 else None,
             "zip_parts": parts_map if is_split else None,
             "media_type": parsed["media_type"],
             "is_anime_movie": True if parsed["is_anime_movie"] else None,
@@ -3109,6 +3215,8 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
     peer = await client.resolve_peer(chat_id)
     floor_id = int(start_after_id or 0)
     use_topic_replies = topic_id is not None and int(topic_id) != 1
+    if topic_id is not None and int(topic_id) > 1:
+        floor_id = max(floor_id, int(topic_id) - 1)
 
     async def _ensure_connected():
         if not getattr(client, "is_connected", False):
@@ -3189,7 +3297,144 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
     if top_id <= floor_id:
         return
 
-    # 2. Stream forward in bounded 1,000-ID windows using pure top-down pagination
+    async def _yield_ordered(win_dict: dict):
+        if not win_dict:
+            return
+        ordered = [win_dict[k] for k in sorted(win_dict.keys())]
+        for chunk_start in range(0, len(ordered), 100):
+            if VIDEO_STATE["stop_requested"]:
+                return
+            chunk = ordered[chunk_start:chunk_start + 100]
+            plan, fetch_ids = [], []
+            for rm in chunk:
+                if VIDEO_STATE["stop_requested"]:
+                    return
+                if not use_topic_replies and "_raw_msg_matches_topic" in globals() and not _raw_msg_matches_topic(rm, topic_id):
+                    continue
+                rm_id = int(rm.id)
+                if not _v_raw_msg_is_candidate(rm):
+                    plan.append(("non_video", rm_id))
+                    continue
+                iid = _v_make_item_id(chat_id, rm_id)
+                sub_id = f"sub_{str(int(chat_id)).replace('-', 'n')}_{rm_id}"
+                existing = VIDEO_BY_ID.get(iid)
+                rm_cap = getattr(rm, "message", None) or ""
+                unstitched_split = bool(
+                    rescan_unmatched
+                    and existing
+                    and not existing.get("is_split_video")
+                    and _v_parse_split_info(existing.get("fileName") or "", rm_cap)
+                )
+                stale_parse = False
+                if rescan_unmatched and existing and existing.get("fileName"):
+                    rep = _video_parse_release_info(existing.get("fileName") or "", caption=rm_cap)
+                    old_clean = (existing.get("clean_title") or "").strip().lower()
+                    new_clean = (rep.get("clean_title") or "").strip().lower()
+                    stale_parse = (
+                        (old_clean != new_clean and _v_title_similarity(old_clean, new_clean) < 0.75)
+                        or (existing.get("media_type") != rep.get("media_type"))
+                        or (existing.get("season") != rep.get("season"))
+                        or (existing.get("episode") != rep.get("episode"))
+                    )
+                if (
+                    (existing and not unstitched_split and not stale_parse and (not rescan_unmatched or existing.get("matched")))
+                    or sub_id in VIDEO_SUB_BY_ID
+                    or (int(chat_id), rm_id) in VIDEO_INDEXED_ZIP_MSGS
+                    or (int(chat_id), rm_id) in VIDEO_INDEXED_SPLIT_MSGS
+                ):
+                    plan.append(("existing", rm_id))
+                    continue
+                plan.append(("fetch", rm_id))
+                fetch_ids.append(rm_id)
+
+            fetched_by_id = {}
+            if fetch_ids:
+                for m in await _fetch_batch(fetch_ids):
+                    fetched_by_id[int(m.id)] = m
+
+            for kind, rm_id in plan:
+                if VIDEO_STATE["stop_requested"]:
+                    return
+                if kind in ("non_video", "existing"):
+                    yield (kind, rm_id)
+                else:
+                    m = fetched_by_id.get(rm_id)
+                    if not m:
+                        yield ("non_video", rm_id)
+                    elif use_topic_replies or ("_msg_matches_topic" not in globals()) or _msg_matches_topic(m, topic_id):
+                        yield ("message", m)
+                    else:
+                        yield ("non_video", rm_id)
+
+            await _video_interruptible_sleep(0.25)
+
+    # 2a. Gap-free top-down topic scan (zero wasted RPCs across sparse forum topic IDs)
+    if use_topic_replies:
+        pending_blocks = []
+        win_raw = {}
+        back_offset = 0
+        while True:
+            if VIDEO_STATE["stop_requested"]:
+                return
+            raw_msgs = await _invoke_page(offset_id=back_offset, limit=100)
+            if not raw_msgs:
+                break
+            reached_floor = False
+            oldest = None
+            for rm in raw_msgs:
+                mid = int(getattr(rm, "id", 0) or 0)
+                if mid <= 0:
+                    continue
+                if oldest is None or mid < oldest:
+                    oldest = mid
+                if mid <= floor_id:
+                    reached_floor = True
+                else:
+                    win_raw[mid] = rm
+            if reached_floor or oldest is None or oldest <= 1 or oldest == back_offset:
+                break
+            back_offset = oldest
+            if len(win_raw) >= 1000:
+                pending_blocks.append((min(win_raw.keys()), max(win_raw.keys())))
+                win_raw.clear()
+            await _video_interruptible_sleep(0.2)
+
+        async for item in _yield_ordered(win_raw):
+            yield item
+        win_raw.clear()
+
+        for b_min, b_max in reversed(pending_blocks):
+            if VIDEO_STATE["stop_requested"]:
+                return
+            rep_raw = {}
+            rep_off = b_max + 1
+            while True:
+                if VIDEO_STATE["stop_requested"]:
+                    return
+                raw_msgs = await _invoke_page(offset_id=rep_off, limit=100)
+                if not raw_msgs:
+                    break
+                reached_min = False
+                oldest = None
+                for rm in raw_msgs:
+                    mid = int(getattr(rm, "id", 0) or 0)
+                    if mid <= 0:
+                        continue
+                    if oldest is None or mid < oldest:
+                        oldest = mid
+                    if mid < b_min:
+                        reached_min = True
+                    elif mid <= b_max:
+                        rep_raw[mid] = rm
+                if reached_min or oldest is None or oldest <= 1 or oldest == rep_off:
+                    break
+                rep_off = oldest
+                await _video_interruptible_sleep(0.2)
+            async for item in _yield_ordered(rep_raw):
+                yield item
+        return
+
+    # 2b. Normal channels / General topic: bounded 1,000-ID windows
     window_size = 1000
     cur_floor = floor_id
     while cur_floor < top_id:
@@ -3223,74 +3468,8 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
             back_offset = oldest
             await _video_interruptible_sleep(0.2)
 
-        if win_raw:
-            ordered = [win_raw[k] for k in sorted(win_raw.keys())]
-            for chunk_start in range(0, len(ordered), 100):
-                if VIDEO_STATE["stop_requested"]:
-                    return
-                chunk = ordered[chunk_start:chunk_start + 100]
-                plan, fetch_ids = [], []
-                for rm in chunk:
-                    if VIDEO_STATE["stop_requested"]:
-                        return
-                    if not use_topic_replies and "_raw_msg_matches_topic" in globals() and not _raw_msg_matches_topic(rm, topic_id):
-                        continue
-                    rm_id = int(rm.id)
-                    if not _v_raw_msg_is_candidate(rm):
-                        plan.append(("non_video", rm_id))
-                        continue
-                    iid = _v_make_item_id(chat_id, rm_id)
-                    sub_id = f"sub_{str(int(chat_id)).replace('-', 'n')}_{rm_id}"
-                    existing = VIDEO_BY_ID.get(iid)
-                    rm_cap = getattr(rm, "message", None) or ""
-                    unstitched_split = bool(
-                        rescan_unmatched
-                        and existing
-                        and not existing.get("is_split_video")
-                        and _v_parse_split_info(existing.get("fileName") or "", rm_cap)
-                    )
-                    stale_parse = False
-                    if rescan_unmatched and existing and existing.get("fileName"):
-                        rep = _video_parse_release_info(existing.get("fileName") or "", caption=rm_cap)
-                        old_clean = (existing.get("clean_title") or "").strip().lower()
-                        new_clean = (rep.get("clean_title") or "").strip().lower()
-                        stale_parse = (
-                            (old_clean != new_clean and _v_title_similarity(old_clean, new_clean) < 0.75)
-                            or (existing.get("media_type") != rep.get("media_type"))
-                            or (existing.get("season") != rep.get("season"))
-                            or (existing.get("episode") != rep.get("episode"))
-                        )
-                    if (
-                        (existing and not unstitched_split and not stale_parse and (not rescan_unmatched or existing.get("matched")))
-                        or sub_id in VIDEO_SUB_BY_ID
-                        or (int(chat_id), rm_id) in VIDEO_INDEXED_ZIP_MSGS
-                        or (int(chat_id), rm_id) in VIDEO_INDEXED_SPLIT_MSGS
-                    ):
-                        plan.append(("existing", rm_id))
-                        continue
-                    plan.append(("fetch", rm_id))
-                    fetch_ids.append(rm_id)
-
-                fetched_by_id = {}
-                if fetch_ids:
-                    for m in await _fetch_batch(fetch_ids):
-                        fetched_by_id[int(m.id)] = m
-
-                for kind, rm_id in plan:
-                    if VIDEO_STATE["stop_requested"]:
-                        return
-                    if kind in ("non_video", "existing"):
-                        yield (kind, rm_id)
-                    else:
-                        m = fetched_by_id.get(rm_id)
-                        if not m:
-                            yield ("non_video", rm_id)
-                        elif use_topic_replies or ("_msg_matches_topic" not in globals()) or _msg_matches_topic(m, topic_id):
-                            yield ("message", m)
-                        else:
-                            yield ("non_video", rm_id)
-
-                await _video_interruptible_sleep(0.25)
+        async for item in _yield_ordered(win_raw):
+            yield item
 
         cur_floor = win_end
 
@@ -4653,11 +4832,14 @@ async def _v_meta_handler(request):
 def _v_direct_worker_url(item: dict, count_dispatch: bool = False, ttl: int = 172800):
     if not item or int(item.get("sizeBytes") or 0) <= 0:
         return None
+    if int(item.get("zip_outer_method") or 0) == 8:
+        return None
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
     if wp is None:
         return None
     try:
         iid = str(item["id"])
+        comp_m = int(item.get("zip_method") or 0)
         return wp.build_tg_stream_url(
             chat_id=int(item["chat_id"]),
             message_id=int(item["msg_id"]),
@@ -4669,11 +4851,11 @@ def _v_direct_worker_url(item: dict, count_dispatch: bool = False, ttl: int = 17
             count_dispatch=count_dispatch,
             parts=item.get("zip_parts"),
             inner_offset=int(item.get("zip_data_offset") or 0),
-            compression_method=0,
+            compression_method=comp_m,
+            comp_size=int(item.get("zip_comp_size") or 0) if comp_m == 8 else 0,
         )
     except Exception:
         return None
-
 
 async def _v_stream_handler(request):
     if not _video_check_secret(request):
@@ -4985,6 +5167,14 @@ async def _v_stream_video(item_id: str, request):
             primary = pool[0] if pool else (await _v_get_history_client() or app)
 
     zip_offset = int(item.get("zip_data_offset") or 0)
+    zip_method = int(item.get("zip_method") or 0)
+    zip_comp_size = int(item.get("zip_comp_size") or 0)
+    zip_outer_method = int(item.get("zip_outer_method") or 0)
+    zip_outer_offset = int(item.get("zip_outer_offset") or 0)
+    zip_outer_comp_size = int(item.get("zip_outer_comp_size") or 0)
+    zip_inner_skip = int(item.get("zip_inner_skip") or 0)
+    is_deflate = (zip_method == 8) or (zip_outer_method == 8)
+
     total_size = int(item.get("sizeBytes") or 0)
     if total_size <= 0 and not item.get("is_zip_entry"):
         try:
@@ -4998,6 +5188,7 @@ async def _v_stream_video(item_id: str, request):
     if total_size <= 0:
         return web.Response(status=500, text="Empty video file", headers=_v_cors_headers())
 
+    is_large_deflate = is_deflate and total_size > 8 * 1024 * 1024
     range_header = request.headers.get("Range", "")
     start, end, is_range = 0, total_size - 1, False
     if range_header:
@@ -5013,6 +5204,11 @@ async def _v_stream_video(item_id: str, request):
 
     if is_range and (start >= total_size or start > end):
         return web.Response(status=416, headers=_v_cors_headers({"Content-Range": f"bytes */{total_size}"}))
+    if is_large_deflate and is_range and start > 16 * 1024 * 1024:
+        return web.Response(
+            status=416,
+            headers=_v_cors_headers({"Accept-Ranges": "none", "Content-Range": f"bytes */{total_size}"}),
+        )
 
     start = max(0, min(start, total_size - 1))
     end = max(start, min(end, total_size - 1))
@@ -5024,7 +5220,7 @@ async def _v_stream_video(item_id: str, request):
 
     resp_headers = _v_cors_headers({
         "Content-Type": item.get("mimeType") or "video/x-matroska",
-        "Accept-Ranges": "bytes",
+        "Accept-Ranges": "none" if is_large_deflate else "bytes",
         "Content-Length": str(bytes_needed),
         "ETag": etag,
         "Cache-Control": "public, max-age=86400",
@@ -5099,13 +5295,148 @@ async def _v_stream_video(item_id: str, request):
         except Exception:
             pass
         return response
-    parts_map = item.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": zip_offset + total_size, "size": zip_offset + total_size}]
-    gen = parallel_stream_generator(primary, chat_id, parts_map, zip_offset + rem_start, rem_len, valid_pool=pool)
+    phys_end = (
+        (zip_outer_offset + zip_outer_comp_size) if (zip_outer_method == 8 and zip_outer_comp_size > 0)
+        else (zip_offset + zip_comp_size) if (zip_method == 8 and zip_comp_size > 0)
+        else (zip_offset + total_size)
+    )
+    parts_map = item.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": phys_end, "size": phys_end}]
+
+    if is_deflate:
+        import zlib
+
+        async def _v_deflate_gen():
+            to_skip = max(0, int(rem_start))
+            rem = int(rem_len)
+            if zip_outer_method == 8 and zip_outer_comp_size > 0:
+                outer_dec = zlib.decompressobj(-zlib.MAX_WBITS)
+                inner_dec = zlib.decompressobj(-zlib.MAX_WBITS) if zip_method == 8 else None
+                hdr_skip = max(0, int(zip_inner_skip))
+                raw_gen = parallel_stream_generator(
+                    primary, chat_id, parts_map, zip_outer_offset, zip_outer_comp_size, valid_pool=pool
+                )
+
+                async def _emit(data: bytes):
+                    nonlocal to_skip, rem
+                    if not data or rem <= 0:
+                        return
+                    if to_skip > 0:
+                        if len(data) <= to_skip:
+                            to_skip -= len(data)
+                            return
+                        data = data[to_skip:]
+                        to_skip = 0
+                    if data:
+                        out_b = data[:rem]
+                        rem -= len(out_b)
+                        yield out_b
+
+                try:
+                    async for c_chunk in raw_gen:
+                        if rem <= 0:
+                            break
+                        stage1 = await asyncio.to_thread(outer_dec.decompress, c_chunk, 512 * 1024)
+                        while stage1 and rem > 0:
+                            if hdr_skip > 0:
+                                if len(stage1) <= hdr_skip:
+                                    hdr_skip -= len(stage1)
+                                    stage1 = b""
+                                else:
+                                    stage1 = stage1[hdr_skip:]
+                                    hdr_skip = 0
+                            if stage1:
+                                if inner_dec is None:
+                                    async for out_b in _emit(stage1):
+                                        yield out_b
+                                else:
+                                    stage2 = await asyncio.to_thread(inner_dec.decompress, stage1, 512 * 1024)
+                                    while stage2 and rem > 0:
+                                        async for out_b in _emit(stage2):
+                                            yield out_b
+                                        if inner_dec.unconsumed_tail and rem > 0:
+                                            stage2 = await asyncio.to_thread(inner_dec.decompress, inner_dec.unconsumed_tail, 512 * 1024)
+                                        else:
+                                            break
+                            if outer_dec.unconsumed_tail and rem > 0:
+                                stage1 = await asyncio.to_thread(outer_dec.decompress, outer_dec.unconsumed_tail, 512 * 1024)
+                            else:
+                                break
+                        if outer_dec.eof and not outer_dec.unconsumed_tail:
+                            break
+                    if rem > 0:
+                        tail1 = await asyncio.to_thread(outer_dec.flush)
+                        if tail1 and hdr_skip > 0:
+                            tail1 = tail1[hdr_skip:]
+                        if inner_dec is None:
+                            async for out_b in _emit(tail1):
+                                yield out_b
+                        else:
+                            if tail1:
+                                tail2 = await asyncio.to_thread(inner_dec.decompress, tail1)
+                                async for out_b in _emit(tail2):
+                                    yield out_b
+                            if rem > 0:
+                                async for out_b in _emit(await asyncio.to_thread(inner_dec.flush)):
+                                    yield out_b
+                finally:
+                    if hasattr(raw_gen, "aclose"):
+                        try:
+                            await asyncio.wait_for(raw_gen.aclose(), timeout=1.0)
+                        except Exception:
+                            pass
+            else:
+                decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+                raw_gen = parallel_stream_generator(
+                    primary, chat_id, parts_map, zip_offset, zip_comp_size, valid_pool=pool
+                )
+                try:
+                    async for c_chunk in raw_gen:
+                        if rem <= 0:
+                            break
+                        out = await asyncio.to_thread(decomp.decompress, c_chunk, 512 * 1024)
+                        while out:
+                            if to_skip > 0:
+                                if len(out) <= to_skip:
+                                    to_skip -= len(out)
+                                    out = b""
+                                else:
+                                    out = out[to_skip:]
+                                    to_skip = 0
+                            if out:
+                                if len(out) > rem:
+                                    out = out[:rem]
+                                yield out
+                                rem -= len(out)
+                                if rem <= 0:
+                                    break
+                            if decomp.unconsumed_tail and rem > 0:
+                                out = await asyncio.to_thread(decomp.decompress, decomp.unconsumed_tail, 512 * 1024)
+                            else:
+                                break
+                        if decomp.eof and not decomp.unconsumed_tail:
+                            break
+                    if rem > 0:
+                        tail = await asyncio.to_thread(decomp.flush)
+                        if tail:
+                            if to_skip > 0:
+                                tail = tail[to_skip:]
+                            if tail:
+                                yield tail[:rem]
+                finally:
+                    if hasattr(raw_gen, "aclose"):
+                        try:
+                            await asyncio.wait_for(raw_gen.aclose(), timeout=1.0)
+                        except Exception:
+                            pass
+
+        gen = _v_deflate_gen()
+    else:
+        gen = parallel_stream_generator(primary, chat_id, parts_map, zip_offset + rem_start, rem_len, valid_pool=pool)
 
     cache_acc = bytearray(preamble) if (start == 0 and preamble) else bytearray()
     should_cache_front = (start == 0 and len(cache_acc) < VIDEO_FAST_START_BYTES)
     first_chunk_at_zero = (start == 0 and bytes_sent == 0)
-    is_tail_probe = (bytes_sent == 0 and start >= max(0, total_size - VIDEO_TAIL_SLICE_BYTES) and bytes_needed <= VIDEO_TAIL_SLICE_BYTES)
+    is_tail_probe = (not is_deflate and bytes_sent == 0 and start >= max(0, total_size - VIDEO_TAIL_SLICE_BYTES) and bytes_needed <= VIDEO_TAIL_SLICE_BYTES)
     tail_acc = bytearray() if is_tail_probe else None
     sid = _track_stream(request, item.get("fileName") or item.get("title") or iid, owner_id) if "_track_stream" in globals() else None
 
