@@ -5351,6 +5351,7 @@ async def _v_stream_handler(request):
                     ep_filter=ep_filter,
                     addon_name=addon_name,
                     preset=preset,
+                    base_url=base,
                 ),
                 timeout=12.0,
             )
