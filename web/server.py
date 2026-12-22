@@ -118,8 +118,10 @@ async def ensure_user_client(user_id):
         api_hash=api_hash,
         in_memory=True,
         workers=8,
+        sleep_threshold=60,
         ipv6=False,
         **get_tg_client_meta(),
+        **get_transmission_kwargs(workers=8, is_bot=False),
     )
     
     if "user_watcher_handler" in globals() and "is_watched_chat" in globals():
@@ -1072,7 +1074,7 @@ async def _api_cancel_watcher(request):
 from collections import deque
 
 _LOG_ERR_RE = re.compile(r"( - ERROR - | - WARNING - |Traceback|Exception|Error:)", re.I)
-_LOG_MEDIA_RE = re.compile(r"(\[VideoAddon\]|\[MusicAddon\]|\[GDrive\]|\[HttpIndex\]|\[TG RAW\]|\[TG HYPER-STREAM\]|\[HyperDL\]|/stremio/|/music/)", re.I)
+_LOG_MEDIA_RE = re.compile(r"(\[VideoAddon\]|\[MusicAddon\]|\[GDrive\]|\[HttpIndex\]|\[TG WZGRAM\]|\[TG RAW\]|\[TG HYPER-STREAM\]|\[HyperDL\]|/stremio/|/music/)", re.I)
 
 def _read_logs_sync(level="all", limit=200):
     """Streams bot.log with low RAM and filters server-side so tracebacks don't wipe out media logs."""
@@ -2475,6 +2477,8 @@ _THEATER_PROBE_CACHE = {}  # (chat_id, msg_id) -> (dc_id, monotonic_ts)
 def _is_media_session_alive(sess) -> bool:
     if sess is None:
         return False
+    if isinstance(sess, (list, tuple, set)):
+        return any(_is_media_session_alive(s) for s in sess)
     if not getattr(sess, "auth_key", None):
         return False
     is_started = getattr(sess, "is_started", None)
@@ -2491,11 +2495,14 @@ def _is_media_session_alive(sess) -> bool:
 async def _safe_stop_session(sess):
     if sess is None:
         return
+    if isinstance(sess, (list, tuple, set)):
+        for s in list(sess):
+            await _safe_stop_session(s)
+        return
     try:
         await asyncio.wait_for(sess.stop(), timeout=3.0)
     except Exception:
         pass
-
 
 def mark_hot_dc(pool: str, dc_id: int, uid: int = 0):
     """Marks a DC as actively used (e.g. Media Theater / CF resolve) and warms it on that pool if cold."""
@@ -2744,6 +2751,9 @@ async def _ping_client_media_sessions(client, active_dcs=None):
     active_set = set(active_dcs) if active_dcs is not None else None
 
     async def _handle_one(dc_id: int, sess):
+        # Leave wzgram-managed session pools alone (wzgram manages their idle timeout internally)
+        if isinstance(sess, (list, tuple, set)):
+            return
         # Evict expired hot DCs that are no longer needed
         if active_set is not None and dc_id not in active_set:
             if media_sessions.get(dc_id) is sess:
@@ -2810,11 +2820,14 @@ async def _music_bot_keepalive_loop(uid: int):
             continue
 
         inflight_map = globals().get("_TG_BOT_INFLIGHT")
+        wz_active_map = globals().get("_TG_WZ_ACTIVE")
         pool_entries = [(c, "stream") for c in stream_bots] + [(c, "music") for c in music_bots]
         for c, pool in pool_entries:
             try:
                 cid = id(c)
                 if isinstance(inflight_map, dict) and inflight_map.get(cid, 0) > 0:
+                    continue
+                if isinstance(wz_active_map, dict) and wz_active_map.get(cid, 0) > 0:
                     continue
 
                 if not getattr(c, "is_connected", False):
@@ -3051,7 +3064,7 @@ async def _init_worker_bots_locked(user_id=None):
 
     def _forget_bot_state(client_obj):
         cid = id(client_obj)
-        for gname in ("_TG_CLIENT_DC_MAP", "_TG_BOT_INFLIGHT", "_TG_BOT_COOLDOWN", "_DC_HEAL_LAST_TRY"):
+        for gname in ("_TG_CLIENT_DC_MAP", "_TG_BOT_INFLIGHT", "_TG_WZ_ACTIVE", "_TG_BOT_COOLDOWN", "_DC_HEAL_LAST_TRY"):
             gdict = globals().get(gname)
             if isinstance(gdict, dict):
                 gdict.pop(cid, None)
@@ -3106,7 +3119,7 @@ async def _init_worker_bots_locked(user_id=None):
         if not low_ram and "_total_ram_gb" in globals() and _total_ram_gb < 1.0:
             low_ram = True
 
-        async def _start_one_bot(kind: str, idx: int, token: str, workers_n: int):
+        async def _start_one_bot(kind: str, idx: int, token: str, workers_n: int, sleep_thr: int = 100):
             tok = str(token or "").strip()
             if not tok:
                 return idx, None
@@ -3120,7 +3133,7 @@ async def _init_worker_bots_locked(user_id=None):
                     in_memory=True,
                     workers=workers_n,
                     no_updates=True,
-                    sleep_threshold=100,
+                    sleep_threshold=sleep_thr,
                     ipv6=False,
                     **extra,
                 )
@@ -3164,30 +3177,32 @@ async def _init_worker_bots_locked(user_id=None):
             return idx, None
 
         # 1. Initialize Stream Bots concurrently (Stremio + Media Theater)
-        s_workers = 16
+        s_workers = 8
+        s_sleep = 5 if len(stream_tokens) > 1 else 20
         if stream_tokens:
             s_res = await asyncio.gather(
-                *(_start_one_bot("stream", idx, tok, s_workers) for idx, tok in enumerate(stream_tokens, start=1))
+                *(_start_one_bot("stream", idx, tok, s_workers, sleep_thr=s_sleep) for idx, tok in enumerate(stream_tokens, start=1))
             )
             for _, bc in sorted(s_res, key=lambda x: x[0]):
                 if bc is not None:
                     USER_STREAM_BOTS[uid].append(bc)
 
-        # 2. Initialize Dedicated Music Bots concurrently (full workers for 2GB Hi-Res/DSD/Atmos)
-        m_workers = 16
+        # 2. Initialize Dedicated Music Bots concurrently (full wzgram pool for 2GB Hi-Res/DSD/Atmos)
+        m_workers = 8
+        m_sleep = 5 if len(music_tokens) > 1 else 20
         if music_tokens:
             m_res = await asyncio.gather(
-                *(_start_one_bot("music", idx, tok, m_workers) for idx, tok in enumerate(music_tokens, start=1))
+                *(_start_one_bot("music", idx, tok, m_workers, sleep_thr=m_sleep) for idx, tok in enumerate(music_tokens, start=1))
             )
             for _, bc in sorted(m_res, key=lambda x: x[0]):
                 if bc is not None:
                     USER_MUSIC_BOTS[uid].append(bc)
 
         # 3. Initialize Task Bots concurrently
-        t_workers = 16
+        t_workers = 8
         if task_tokens:
             t_res = await asyncio.gather(
-                *(_start_one_bot("task", idx, tok, t_workers) for idx, tok in enumerate(task_tokens, start=1))
+                *(_start_one_bot("task", idx, tok, t_workers, sleep_thr=100) for idx, tok in enumerate(task_tokens, start=1))
             )
             for _, bc in sorted(t_res, key=lambda x: x[0]):
                 if bc is not None:
@@ -5498,16 +5513,24 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         if dc_id == main_dc:
             return base64.b64encode(await client.storage.auth_key()).decode("ascii")
 
+        def _extract_ak(s_val):
+            items = s_val if isinstance(s_val, (list, tuple, set)) else ([s_val] if s_val is not None else [])
+            for item in items:
+                ak_b = getattr(item, "auth_key", None)
+                if ak_b and _is_media_session_alive(item):
+                    return ak_b
+            return None
+
         media_sessions = getattr(client, "media_sessions", None)
         if isinstance(media_sessions, dict):
-            sess = media_sessions.get(dc_id)
-            if _is_media_session_alive(sess) and getattr(sess, "auth_key", None):
-                return base64.b64encode(sess.auth_key).decode("ascii")
+            ak = _extract_ak(media_sessions.get(dc_id))
+            if ak:
+                return base64.b64encode(ak).decode("ascii")
 
         async with _CF_DC_KEY_LOCKS[(id(client), dc_id)]:
             media_sessions = getattr(client, "media_sessions", None)
-            sess = media_sessions.get(dc_id) if isinstance(media_sessions, dict) else None
-            if not (_is_media_session_alive(sess) and getattr(sess, "auth_key", None)):
+            ak = _extract_ak(media_sessions.get(dc_id)) if isinstance(media_sessions, dict) else None
+            if not ak:
                 await prewarm_client_dcs(
                     client,
                     dcs=(dc_id,),
@@ -5516,9 +5539,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                     quiet=True,
                 )
                 media_sessions = getattr(client, "media_sessions", None)
-                sess = media_sessions.get(dc_id) if isinstance(media_sessions, dict) else None
+                ak = _extract_ak(media_sessions.get(dc_id)) if isinstance(media_sessions, dict) else None
 
-            ak = getattr(sess, "auth_key", None)
             if not ak:
                 raise RuntimeError(f"CF DC {dc_id} auth key unavailable")
             return base64.b64encode(ak).decode("ascii")
