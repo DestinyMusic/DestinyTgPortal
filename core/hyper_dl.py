@@ -5,6 +5,7 @@ import asyncio
 import inspect
 import os
 import time
+from contextlib import aclosing
 from itertools import cycle
 from pathlib import Path
 
@@ -205,7 +206,7 @@ class DestinyHyperDL:
         self._cdn_info = {}
 
         env_chunk = int(os.environ.get("HYPER_CHUNK", "0") or 0)
-        self.chunk_size = max(self._MIN_CHUNK, min(_HYPER_MB, env_chunk or (512 * _HYPER_KB)))
+        self.chunk_size = max(self._MIN_CHUNK, min(_HYPER_MB, env_chunk or _HYPER_MB))
         high_workers = max(8, (os.cpu_count() or 2) * 2)
         env_threads = int(os.environ.get("HYPER_THREADS", "0") or 0)
         self.num_parts = env_threads or max(1, min(high_workers, len(self.clients)))
@@ -263,13 +264,6 @@ class DestinyHyperDL:
                 pool = pools_map.get((id(client), dc_id))
                 if pool and sess in pool:
                     pool.remove(sess)
-            sessions = getattr(client, "media_sessions", None)
-            if isinstance(sessions, dict) and sessions.get(dc_id) is sess:
-                pool = pools_map.get((id(client), dc_id)) if isinstance(pools_map, dict) else None
-                if pool:
-                    sessions[dc_id] = pool[0]
-                else:
-                    sessions.pop(dc_id, None)
             asyncio.create_task(_tg_safe_stop_session(sess))
 
         if isinstance(inflight_map, dict):
@@ -551,7 +545,7 @@ class DestinyHyperDL:
             )
 
             # Pre-allocate full file size once (zero merge overhead)
-            fd = await asyncio.to_thread(os.open, final_path, os.O_WRONLY | os.O_CREAT, 0o644)
+            fd = await asyncio.to_thread(os.open, final_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
             try:
                 await asyncio.to_thread(os.ftruncate, fd, self.file_size)
             finally:
@@ -626,6 +620,232 @@ class DestinyHyperDL:
 
             if all_failed:
                 raise RuntimeError(f"HyperDL incomplete: {len(all_failed)} offsets failed after retries")
+
+            await self._emit_progress(force=True)
+            return final_path
+        finally:
+            async with _hyper_load_lock():
+                for k in picked:
+                    cid = id(self.clients[k])
+                    cur = _HYPER_WORK_LOADS.get(cid, 1) - 1
+                    if cur <= 0:
+                        _HYPER_WORK_LOADS.pop(cid, None)
+                    else:
+                        _HYPER_WORK_LOADS[cid] = cur
+
+
+class WzgramHyperDL:
+    """
+    Native wzgram 3.x parallel downloader:
+      - Splits large files into 1 MiB-aligned byte ranges across all available Task Bots
+        (or runs full native wzgram stream_media() on a single User/Bot client).
+      - Each client runs wzgram's internal 5-socket x 3-worker pool + adaptive pacer + WarpCrypto.
+      - Pre-allocates with os.ftruncate and writes via os.pwrite (zero merge step), with
+        exact-byte mid-transfer bot failover and FileReference auto-refresh.
+    """
+    def __init__(self, clients_map: dict, chat_id: int, msg_id: int, file_size: int,
+                 progress=None, progress_args=(), cancel_check=None):
+        self.clients = dict(clients_map)
+        self.chat_id = int(chat_id)
+        self.msg_id = int(msg_id)
+        self.file_size = int(file_size)
+        self._progress_cb = progress
+        self._progress_args = tuple(progress_args or ())
+        self._cancel_check = cancel_check
+        self._cancel = asyncio.Event()
+        self._processed = 0
+        self._last_prog_ts = 0.0
+        self._msg_cache = {}
+        self._bad_clients = set()
+
+    def _is_cancelled(self) -> bool:
+        if self._cancel.is_set():
+            return True
+        if self._cancel_check and self._cancel_check():
+            self._cancel.set()
+            return True
+        return False
+
+    async def _emit_progress(self, force: bool = False):
+        if not self._progress_cb:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_prog_ts) < 0.35:
+            return
+        self._last_prog_ts = now
+        cur = min(self._processed, self.file_size)
+        if inspect.iscoroutinefunction(self._progress_cb):
+            await self._progress_cb(cur, self.file_size, *self._progress_args)
+        else:
+            self._progress_cb(cur, self.file_size, *self._progress_args)
+
+    async def _get_msg(self, idx: int, force: bool = False):
+        if not force and idx in self._msg_cache:
+            return self._msg_cache[idx]
+        client = self.clients[idx]
+        msg = await asyncio.wait_for(client.get_messages(self.chat_id, self.msg_id), timeout=20.0)
+        if not msg or getattr(msg, "empty", False) or not _hyper_media_of(msg):
+            raise ValueError(f"msg {self.msg_id} not accessible by client idx={idx}")
+        self._msg_cache[idx] = msg
+        return msg
+
+    async def _download_part(self, start_chunk: int, end_chunk: int, final_path: str, initial_idx: int, pool_keys: list):
+        part_start_byte = start_chunk * _HYPER_MB
+        part_end_byte = min(self.file_size, end_chunk * _HYPER_MB)
+        part_expected = max(0, part_end_byte - part_start_byte)
+        if part_expected <= 0:
+            return
+
+        idle_timeout = max(25.0, float(os.environ.get("STREAM_IDLE_TIMEOUT", "60") or 60))
+        fd = await asyncio.to_thread(os.open, final_path, os.O_WRONLY)
+        try:
+            written = 0
+            cur_idx = initial_idx
+            tried = set()
+            ref_retries = 0
+            transient_retries = 0
+            force_ref = False
+
+            while written < part_expected:
+                if self._is_cancelled():
+                    raise StopTransmission()
+                sent_this_try = 0
+                cur_byte = part_start_byte + written
+                rem_bytes = part_expected - written
+                c_offset = cur_byte // _HYPER_MB
+                skip_head = cur_byte % _HYPER_MB
+                c_limit = (skip_head + rem_bytes + _HYPER_MB - 1) // _HYPER_MB
+
+                client = self.clients[cur_idx]
+                cname = getattr(client, "name", f"c{cur_idx}")
+                try:
+                    msg = await self._get_msg(cur_idx, force=force_ref)
+                    force_ref = False
+                    async with aclosing(client.stream_media(msg, offset=c_offset, limit=c_limit)) as stream:
+                        while written < part_expected:
+                            if self._is_cancelled():
+                                raise StopTransmission()
+                            try:
+                                chunk = await asyncio.wait_for(anext(stream), timeout=idle_timeout)
+                            except StopAsyncIteration:
+                                break
+                            if not chunk:
+                                break
+                            if skip_head:
+                                if len(chunk) <= skip_head:
+                                    skip_head -= len(chunk)
+                                    continue
+                                chunk = chunk[skip_head:]
+                                skip_head = 0
+                            need_now = part_expected - written
+                            if len(chunk) > need_now:
+                                chunk = chunk[:need_now]
+                            if chunk:
+                                await _hyper_pwrite(fd, chunk, part_start_byte + written)
+                                clen = len(chunk)
+                                written += clen
+                                sent_this_try += clen
+                                self._processed += clen
+                                await self._emit_progress()
+                    if written < part_expected:
+                        raise IOError(f"Short wzgram stream on {cname}: {written}/{part_expected} bytes")
+                except (asyncio.CancelledError, StopTransmission):
+                    raise
+                except (FileReferenceExpired, FileReferenceInvalid) as fe:
+                    if sent_this_try >= _HYPER_MB:
+                        ref_retries = 0
+                    self._msg_cache.pop(cur_idx, None)
+                    if ref_retries < 2:
+                        ref_retries += 1
+                        force_ref = True
+                        continue
+                    raise fe
+                except (FloodWait, FloodPremiumWait) as fw:
+                    if sent_this_try >= _HYPER_MB:
+                        tried.clear()
+                        transient_retries = 0
+                    val = float(getattr(fw, "value", 5) or 5)
+                    logger.warning(f"⏳ [HyperDL/WZGRAM] FloodWait {val:.0f}s client={cname}")
+                    tried.add(cur_idx)
+                    alts = [k for k in pool_keys if k not in tried and k not in self._bad_clients]
+                    if alts:
+                        cur_idx = alts[0]
+                        force_ref = False
+                        continue
+                    if val <= 20.0 and transient_retries < 2:
+                        transient_retries += 1
+                        await asyncio.sleep(val + 1.0)
+                        continue
+                    raise
+                except Exception as exc:
+                    if "CANCELLED_BY_USER" in str(exc):
+                        raise
+                    if sent_this_try >= _HYPER_MB:
+                        tried.clear()
+                        transient_retries = 0
+                    err_u = str(exc).upper()
+                    if "FILE_REFERENCE" in err_u and ref_retries < 2:
+                        ref_retries += 1
+                        force_ref = True
+                        self._msg_cache.pop(cur_idx, None)
+                        continue
+                    logger.warning(f"⚠️ [HyperDL/WZGRAM] Part err on {cname}: {type(exc).__name__}: {exc}")
+                    tried.add(cur_idx)
+                    self._bad_clients.add(cur_idx)
+                    alts = [k for k in pool_keys if k not in tried and k not in self._bad_clients] or [k for k in pool_keys if k not in tried]
+                    if alts:
+                        cur_idx = alts[0]
+                        force_ref = False
+                        continue
+                    if transient_retries < 2:
+                        transient_retries += 1
+                        await asyncio.sleep(1.0 * transient_retries)
+                        continue
+                    raise
+        finally:
+            await asyncio.to_thread(os.close, fd)
+
+    async def run(self, final_path: str) -> str:
+        final_path = os.path.abspath(final_path)
+        os.makedirs(os.path.dirname(final_path) or ".", exist_ok=True)
+
+        async with _hyper_load_lock():
+            keys = sorted(self.clients.keys(), key=lambda k: _HYPER_WORK_LOADS.get(id(self.clients[k]), 0))
+            max_bots = max(1, int(os.environ.get("HYPER_THREADS", "0") or 4))
+            picked = keys[: min(max_bots, len(keys))]
+            for k in picked:
+                cid = id(self.clients[k])
+                _HYPER_WORK_LOADS[cid] = _HYPER_WORK_LOADS.get(cid, 0) + 1
+
+        try:
+            total_chunks = max(1, (self.file_size + _HYPER_MB - 1) // _HYPER_MB)
+            n_parts = 1 if (len(picked) <= 1 or total_chunks < 4) else min(len(picked), total_chunks // 2)
+            base_c, extra_c = divmod(total_chunks, n_parts)
+            chunk_ranges = []
+            cur_c = 0
+            for i in range(n_parts):
+                cnt = base_c + (1 if i < extra_c else 0)
+                chunk_ranges.append((cur_c, cur_c + cnt))
+                cur_c += cnt
+
+            fd = await asyncio.to_thread(os.open, final_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            try:
+                await asyncio.to_thread(os.ftruncate, fd, self.file_size)
+            finally:
+                await asyncio.to_thread(os.close, fd)
+
+            tasks = [
+                asyncio.create_task(self._download_part(sc, ec, final_path, picked[i % len(picked)], picked))
+                for i, (sc, ec) in enumerate(chunk_ranges)
+            ]
+            try:
+                await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
 
             await self._emit_progress(force=True)
             return final_path
@@ -775,11 +995,17 @@ async def hyper_download_media(
         if all(c is not client for c in active_clients.values()):
             active_clients[-1] = client
 
+    use_wz = (
+        os.environ.get("HYPER_ENGINE", "wzgram").strip().lower() != "raw"
+        and all(hasattr(c, "stream_media") for c in active_clients.values())
+    )
+    eng_tag = "HyperDL/WZGRAM" if use_wz else "HyperDL"
     mode_lbl = f"MULTI-BOT ({len(active_clients)} clients)" if len(active_clients) > 1 else "PIPELINED-SINGLE"
-    logger.info(f"⚡ [HyperDL] {mode_lbl} | chat={dl_chat_id} msg=#{dl_msg_id} size={file_size / _HYPER_MB:.1f}MB")
+    logger.info(f"⚡ [{eng_tag}] {mode_lbl} | chat={dl_chat_id} msg=#{dl_msg_id} size={file_size / _HYPER_MB:.1f}MB")
 
     try:
-        dl = DestinyHyperDL(
+        dl_cls = WzgramHyperDL if use_wz else DestinyHyperDL
+        dl = dl_cls(
             active_clients, dl_chat_id, dl_msg_id, file_size,
             progress=progress, progress_args=progress_args, cancel_check=cancel_check,
         )
