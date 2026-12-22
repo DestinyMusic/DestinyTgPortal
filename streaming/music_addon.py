@@ -2737,6 +2737,8 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
     peer = await client.resolve_peer(chat_id)
     last_id = int(start_after_id or 0)
     use_topic_replies = topic_id is not None and int(topic_id) != 1
+    if topic_id is not None and int(topic_id) > 1:
+        last_id = max(last_id, int(topic_id) - 1)
 
     async def _ensure_connected():
         if not getattr(client, "is_connected", False):
@@ -2772,6 +2774,179 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
                 await _music_interruptible_sleep(min(30, 2 ** (attempt + 1)))
         return []
 
+    async def _yield_music_batch(ordered_raw):
+        for chunk_start in range(0, len(ordered_raw), 100):
+            if MUSIC_STATE["stop_requested"]:
+                return
+            chunk = ordered_raw[chunk_start:chunk_start + 100]
+            plan = []
+            fetch_ids = []
+            for rm in chunk:
+                if MUSIC_STATE["stop_requested"]:
+                    return
+                if not use_topic_replies and not _raw_msg_matches_topic(rm, topic_id):
+                    continue
+                rm_id = int(rm.id)
+                if not _raw_msg_is_audio_candidate(rm):
+                    plan.append(("non_audio", rm_id))
+                    continue
+                tid = _make_track_id(chat_id, rm_id)
+                existing_t = MUSIC_TRACK_BY_ID.get(tid)
+                if (
+                    (existing_t and (not rescan_untagged or _music_is_track_tagged(existing_t)))
+                    or (int(chat_id), rm_id) in MUSIC_INDEXED_ZIP_MSGS
+                    or (int(chat_id), rm_id) in MUSIC_INDEXED_SPLIT_MSGS
+                ):
+                    plan.append(("existing", rm_id))
+                    continue
+                plan.append(("fetch", rm_id))
+                fetch_ids.append(rm_id)
+
+            fetched_by_id = {}
+            if fetch_ids:
+                for m in await _fetch_batch_messages(fetch_ids):
+                    fetched_by_id[int(m.id)] = m
+
+            for kind, rm_id in plan:
+                if MUSIC_STATE["stop_requested"]:
+                    return
+                if kind in ("non_audio", "existing"):
+                    yield (kind, rm_id)
+                else:
+                    m = fetched_by_id.get(rm_id)
+                    if not m:
+                        yield ("non_audio", rm_id)
+                    elif use_topic_replies or _msg_matches_topic(m, topic_id):
+                        yield ("message", m)
+                    else:
+                        yield ("non_audio", rm_id)
+
+    async def _invoke_topic_page(offset_id: int, limit: int = 100):
+        nonlocal use_topic_replies, peer
+        for attempt in range(5):
+            if MUSIC_STATE["stop_requested"]:
+                return []
+            await _music_wait_user_flood_lock(owner_id)
+            try:
+                await _ensure_connected()
+                await _tg_pace_client(client, base_gap=0.75, stop_check=lambda: MUSIC_STATE["stop_requested"])
+                if MUSIC_STATE["stop_requested"]:
+                    return []
+                res = await client.invoke(
+                    raw.functions.messages.GetReplies(
+                        peer=peer,
+                        msg_id=int(topic_id),
+                        offset_id=int(offset_id),
+                        offset_date=0,
+                        add_offset=0,
+                        limit=int(limit),
+                        max_id=0,
+                        min_id=0,
+                        hash=0,
+                    )
+                )
+                _tg_mark_client_ok(client, base_gap=0.75)
+                return list(getattr(res, "messages", None) or [])
+            except (AuthKeyUnregistered, UserDeactivated):
+                raise
+            except Exception as exc:
+                fw_s = _tg_extract_flood_seconds(exc)
+                if fw_s > 0:
+                    await _music_sleep_floodwait(fw_s, owner_id=owner_id, client=client)
+                    continue
+                err_u = str(exc).upper()
+                if any(k in err_u for k in ("MSG_ID_INVALID", "TOPIC", "PEER_ID_INVALID")):
+                    logger.warning(f"[MusicAddon] GetReplies fallback to GetHistory for {chat_id}/{topic_id}: {exc}")
+                    use_topic_replies = False
+                    return None
+                if attempt == 4:
+                    raise
+                logger.warning(f"[MusicAddon] Topic RPC retry {attempt + 1}/5 for {chat_id}/{topic_id}: {exc}")
+                await _music_interruptible_sleep(min(30, 2 ** (attempt + 1)))
+                try:
+                    peer = await client.resolve_peer(chat_id)
+                except Exception:
+                    pass
+        return []
+
+    # Fast top-down GetReplies scan for specific forum topics (avoids negative add_offset quirks)
+    if use_topic_replies:
+        top_msgs = await _invoke_topic_page(offset_id=0, limit=1)
+        if top_msgs is not None:
+            top_id = max((int(getattr(m, "id", 0) or 0) for m in top_msgs), default=0)
+            logger.info(f"🔎 [MusicAddon] Probe {chat_id} (topic={topic_id}): checkpoint=#{last_id}, latest=#{top_id}")
+            if top_id <= last_id:
+                return
+            pending_blocks = []
+            win_raw = {}
+            back_offset = 0
+            while True:
+                if MUSIC_STATE["stop_requested"]:
+                    return
+                raw_msgs = await _invoke_topic_page(offset_id=back_offset, limit=100)
+                if raw_msgs is None:
+                    break
+                if not raw_msgs:
+                    break
+                reached_floor = False
+                oldest = None
+                for rm in raw_msgs:
+                    mid = int(getattr(rm, "id", 0) or 0)
+                    if mid <= 0:
+                        continue
+                    if oldest is None or mid < oldest:
+                        oldest = mid
+                    if mid <= last_id:
+                        reached_floor = True
+                    else:
+                        win_raw[mid] = rm
+                if reached_floor or oldest is None or oldest <= 1 or oldest == back_offset:
+                    break
+                back_offset = oldest
+                if len(win_raw) >= 1000:
+                    pending_blocks.append((min(win_raw.keys()), max(win_raw.keys())))
+                    win_raw.clear()
+                await _music_interruptible_sleep(0.2)
+
+            if use_topic_replies:
+                if win_raw:
+                    ordered = [win_raw[k] for k in sorted(win_raw.keys())]
+                    async for item in _yield_music_batch(ordered):
+                        yield item
+                    win_raw.clear()
+                for b_min, b_max in reversed(pending_blocks):
+                    if MUSIC_STATE["stop_requested"]:
+                        return
+                    rep_raw = {}
+                    rep_off = b_max + 1
+                    while True:
+                        if MUSIC_STATE["stop_requested"]:
+                            return
+                        raw_msgs = await _invoke_topic_page(offset_id=rep_off, limit=100)
+                        if not raw_msgs:
+                            break
+                        reached_min = False
+                        oldest = None
+                        for rm in raw_msgs:
+                            mid = int(getattr(rm, "id", 0) or 0)
+                            if mid <= 0:
+                                continue
+                            if oldest is None or mid < oldest:
+                                oldest = mid
+                            if mid < b_min:
+                                reached_min = True
+                            elif mid <= b_max:
+                                rep_raw[mid] = rm
+                        if reached_min or oldest is None or oldest <= 1 or oldest == rep_off:
+                            break
+                        rep_off = oldest
+                        await _music_interruptible_sleep(0.2)
+                    if rep_raw:
+                        ordered = [rep_raw[k] for k in sorted(rep_raw.keys())]
+                        async for item in _yield_music_batch(ordered):
+                            yield item
+                return
+
     transient_errors = 0
     while True:
         if MUSIC_STATE["stop_requested"]:
@@ -2784,33 +2959,18 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
             await _tg_pace_client(client, base_gap=0.75, stop_check=lambda: MUSIC_STATE["stop_requested"])
             if MUSIC_STATE["stop_requested"]:
                 return
-            if use_topic_replies:
-                res = await client.invoke(
-                    raw.functions.messages.GetReplies(
-                        peer=peer,
-                        msg_id=int(topic_id),
-                        offset_id=cur_offset,
-                        offset_date=0,
-                        add_offset=-99,
-                        limit=100,
-                        max_id=0,
-                        min_id=0,
-                        hash=0,
-                    )
+            res = await client.invoke(
+                raw.functions.messages.GetHistory(
+                    peer=peer,
+                    offset_id=cur_offset,
+                    offset_date=0,
+                    add_offset=-99,
+                    limit=100,
+                    max_id=0,
+                    min_id=0,
+                    hash=0,
                 )
-            else:
-                res = await client.invoke(
-                    raw.functions.messages.GetHistory(
-                        peer=peer,
-                        offset_id=cur_offset,
-                        offset_date=0,
-                        add_offset=-99,
-                        limit=100,
-                        max_id=0,
-                        min_id=0,
-                        hash=0,
-                    )
-                )
+            )
             _tg_mark_client_ok(client, base_gap=0.75)
             transient_errors = 0
         except (AuthKeyUnregistered, UserDeactivated):
@@ -2819,11 +2979,6 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
             fw_s = _tg_extract_flood_seconds(exc)
             if fw_s > 0:
                 await _music_sleep_floodwait(fw_s, owner_id=owner_id, client=client)
-                continue
-            err_u = str(exc).upper()
-            if use_topic_replies and any(k in err_u for k in ("MSG_ID_INVALID", "TOPIC", "PEER_ID_INVALID")):
-                logger.warning(f"[MusicAddon] GetReplies fallback to GetHistory for {chat_id}/{topic_id}: {exc}")
-                use_topic_replies = False
                 continue
             transient_errors += 1
             if transient_errors >= 5:
@@ -2844,47 +2999,8 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
         if not new_raw:
             return
 
-        plan = []
-        fetch_ids = []
-        for rm in new_raw:
-            if MUSIC_STATE["stop_requested"]:
-                return
-            if not use_topic_replies and not _raw_msg_matches_topic(rm, topic_id):
-                continue
-            rm_id = int(rm.id)
-            if not _raw_msg_is_audio_candidate(rm):
-                plan.append(("non_audio", rm_id))
-                continue
-            tid = _make_track_id(chat_id, rm_id)
-            existing_t = MUSIC_TRACK_BY_ID.get(tid)
-            if (
-                (existing_t and (not rescan_untagged or _music_is_track_tagged(existing_t)))
-                or (int(chat_id), rm_id) in MUSIC_INDEXED_ZIP_MSGS
-                or (int(chat_id), rm_id) in MUSIC_INDEXED_SPLIT_MSGS
-            ):
-                plan.append(("existing", rm_id))
-                continue
-            plan.append(("fetch", rm_id))
-            fetch_ids.append(rm_id)
-
-        fetched_by_id = {}
-        if fetch_ids:
-            for m in await _fetch_batch_messages(fetch_ids):
-                fetched_by_id[int(m.id)] = m
-
-        for kind, rm_id in plan:
-            if MUSIC_STATE["stop_requested"]:
-                return
-            if kind in ("non_audio", "existing"):
-                yield (kind, rm_id)
-            else:
-                m = fetched_by_id.get(rm_id)
-                if not m:
-                    yield ("non_audio", rm_id)
-                elif use_topic_replies or _msg_matches_topic(m, topic_id):
-                    yield ("message", m)
-                else:
-                    yield ("non_audio", rm_id)
+        async for item in _yield_music_batch(new_raw):
+            yield item
 
         last_id = int(new_raw[-1].id)
         await _music_interruptible_sleep(0.45)
