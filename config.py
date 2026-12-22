@@ -9,7 +9,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dotenv import dotenv_values
 import psutil
 
-logger = logging.getLogger("Config")
+if "logger" not in globals():
+    logger = logging.getLogger("Config")
 
 
 def _load_env_files():
