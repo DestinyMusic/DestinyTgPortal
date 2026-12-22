@@ -33,11 +33,31 @@ def _load_optional_env_file(path: str = "config.env") -> None:
     except OSError:
         pass
 
-_load_optional_env_file(os.getenv("CONFIG_FILE", "config.env"))
+for _ef in (".env", os.getenv("CONFIG_FILE", "config.env")):
+    _load_optional_env_file(_ef)
+
+def _auto_read_ahead() -> str:
+    ram_b = psutil.virtual_memory().total
+    for cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            v = open(cg, "r", encoding="utf-8").read().strip()
+            if v.isdigit() and 0 < int(v) < ram_b:
+                ram_b = int(v)
+                break
+        except Exception:
+            pass
+    gb = ram_b / (1024 ** 3)
+    if gb <= 0.6:
+        return "32"
+    if gb <= 1.2:
+        return "64"
+    if gb <= 2.5:
+        return "128"
+    return "256"
 
 _raw_ra = os.environ.get("WZGRAM_MAX_READ_AHEAD", "").strip()
 if not _raw_ra.isdigit() or int(_raw_ra) <= 0:
-    os.environ["WZGRAM_MAX_READ_AHEAD"] = "64"
+    os.environ["WZGRAM_MAX_READ_AHEAD"] = _auto_read_ahead()
 
 os.environ.setdefault("WZGRAM_DL_POOL_BOT", "5")
 os.environ.setdefault("WZGRAM_DL_WORKERS_BOT", "3")
