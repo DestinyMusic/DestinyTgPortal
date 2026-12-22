@@ -6,6 +6,8 @@ from pymongo import ReadPreference
 
 class Database:
     def __init__(self, uri, database_name):
+        uri = (uri or "").strip()
+        database_name = (database_name or "DestinyTgPortal").strip() or "DestinyTgPortal"
         client_kwargs = {
             "serverSelectionTimeoutMS": 30000,
             "connectTimeoutMS": 25000,
