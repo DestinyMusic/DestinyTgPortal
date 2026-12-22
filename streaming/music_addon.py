@@ -19,6 +19,7 @@ import sys
 import time
 import zlib
 from collections import OrderedDict
+from contextlib import aclosing
 from datetime import datetime
 from urllib.parse import quote, unquote
 
@@ -1110,16 +1111,17 @@ async def _music_sniff_once(client, chat_id, msg_id, offset, limit):
 
     async def _pull():
         nonlocal cur_skip
-        async for chunk in client.stream_media(msg, offset=chunk_index, limit=chunk_limit):
-            if cur_skip > 0:
-                if len(chunk) <= cur_skip:
-                    cur_skip -= len(chunk)
-                    continue
-                chunk = chunk[cur_skip:]
-                cur_skip = 0
-            data.extend(chunk)
-            if len(data) >= limit:
-                break
+        async with aclosing(client.stream_media(msg, offset=chunk_index, limit=chunk_limit)) as stream:
+            async for chunk in stream:
+                if cur_skip > 0:
+                    if len(chunk) <= cur_skip:
+                        cur_skip -= len(chunk)
+                        continue
+                    chunk = chunk[cur_skip:]
+                    cur_skip = 0
+                data.extend(chunk)
+                if len(data) >= limit:
+                    break
 
     await asyncio.wait_for(_pull(), timeout=45.0)
     return bytes(data[:limit])
