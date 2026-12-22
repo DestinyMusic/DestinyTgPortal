@@ -15,6 +15,31 @@ except RuntimeError:
     asyncio.set_event_loop(asyncio.new_event_loop())
 # ----------------------------------------------------------
 
+# --- 1.5. WZGRAM 3.x PRE-IMPORT STREAMING TUNING ---
+# Must be set BEFORE importing pyrogram so wzgram initializes its shared
+# per-DC media pool, adaptive GetFile pacer, and bounded 1 MiB read-ahead.
+def _detect_boot_ram_gb() -> float:
+    host_b = psutil.virtual_memory().total
+    for cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            raw = open(cg, "r", encoding="utf-8").read().strip()
+            if raw.isdigit() and 0 < int(raw) < host_b:
+                return int(raw) / (1024 ** 3)
+        except Exception:
+            pass
+    return host_b / (1024 ** 3)
+
+_boot_ram_gb = _detect_boot_ram_gb()
+_default_read_ahead = "32" if _boot_ram_gb <= 1.2 else ("64" if _boot_ram_gb <= 2.5 else "128")
+os.environ.setdefault("WZGRAM_MAX_READ_AHEAD", _default_read_ahead)
+os.environ.setdefault("WZGRAM_DL_POOL_BOT", "5")
+os.environ.setdefault("WZGRAM_DL_WORKERS_BOT", "3")
+os.environ.setdefault("WZGRAM_DL_RATE_BOT", "16")
+os.environ.setdefault("WZGRAM_DL_BURST_BOT", "8")
+os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "30")
+os.environ.setdefault("WZGRAM_MEDIA_SESSION_IDLE_TIMEOUT", "600")
+# ---------------------------------------------------
+
 # --- 2. BULLETPROOF KURIGRAM CRASH FIX ---
 import pyrogram.enums
 if not hasattr(pyrogram.enums, "ButtonStyle"):
@@ -213,7 +238,8 @@ import os
 def get_transmission_kwargs(workers: int = 8, is_bot: bool = False) -> dict:
     """
     Dynamically detects fork support for concurrent transmissions.
-    Strictly forces User Sessions to 1 to prevent MTProto Bufferbloat disconnects.
+    Bots use a high transmission slot limit (matching Thunder) because wzgram's
+    WZGRAM_MAX_READ_AHEAD bounds RAM; user sessions stay at 1 to avoid flood/bufferbloat.
     """
     sig = inspect.signature(Client.__init__)
     if "max_concurrent_transmissions" not in sig.parameters:
@@ -227,9 +253,9 @@ def get_transmission_kwargs(workers: int = 8, is_bot: bool = False) -> dict:
     if env_val.isdigit() and int(env_val) > 0:
         val = int(env_val)
     elif _total_ram_gb <= 1.0:
-        val = 4
+        val = 64
     else:
-        val = min(15, max(2, _cpu_cores * 2))
+        val = 256
 
     return {"max_concurrent_transmissions": val}
 
@@ -943,7 +969,7 @@ async def main():
     except Exception:
         pass
 
-    for pool in (USER_TASK_BOTS, USER_STREAM_BOTS):
+    for pool in (USER_TASK_BOTS, USER_STREAM_BOTS, globals().get("USER_MUSIC_BOTS") or {}):
         for bots in pool.values():
             for b in bots:
                 try:
