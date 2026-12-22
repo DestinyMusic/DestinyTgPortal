@@ -59,14 +59,35 @@ _raw_ra = os.environ.get("WZGRAM_MAX_READ_AHEAD", "").strip()
 if not _raw_ra.isdigit() or int(_raw_ra) <= 0:
     os.environ["WZGRAM_MAX_READ_AHEAD"] = _auto_read_ahead()
 
+# Socket stability & crypto threads (prevents mid-packet desyncs)
+os.environ.setdefault("WZGRAM_TCP_TIMEOUT", "30")
+os.environ.setdefault("WZGRAM_TCP_CONNECT_TIMEOUT", "20")
+os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "45")
+os.environ.setdefault("WZGRAM_MEDIA_SESSION_IDLE_TIMEOUT", "600")
+os.environ.setdefault("WZGRAM_MAX_INFLIGHT_MEDIA", "4")
+os.environ.setdefault("WZGRAM_CRYPTO_WORKERS", "2")
+
+# Bot download pool (Stremio / Music / multi-bot HyperDL)
 os.environ.setdefault("WZGRAM_DL_POOL_BOT", "5")
 os.environ.setdefault("WZGRAM_DL_WORKERS_BOT", "3")
 os.environ.setdefault("WZGRAM_DL_RATE_BOT", "16")
 os.environ.setdefault("WZGRAM_DL_BURST_BOT", "8")
-os.environ.setdefault("WZGRAM_MAX_INFLIGHT_MEDIA", "4")
+
+# User session download pool (Restricted chats / PIPELINED-SINGLE)
+os.environ.setdefault("WZGRAM_DL_POOL_USER", "4")
+os.environ.setdefault("WZGRAM_DL_WORKERS_USER", "3")
+os.environ.setdefault("WZGRAM_DL_RATE_USER", "16")
+os.environ.setdefault("WZGRAM_DL_BURST_USER", "8")
+
+# Premium user download pool (auto-used when Telegram account has Premium)
+os.environ.setdefault("WZGRAM_DL_POOL_PREMIUM", "6")
+os.environ.setdefault("WZGRAM_DL_WORKERS_PREMIUM", "3")
+os.environ.setdefault("WZGRAM_DL_RATE_PREMIUM", "32")
+os.environ.setdefault("WZGRAM_DL_BURST_PREMIUM", "16")
+
+# Bot upload pool & pacing (Task Bot batch uploads)
+os.environ.setdefault("WZGRAM_UPLOAD_POOL_BOT", "6")
 os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "64")
-os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "45")
-os.environ.setdefault("WZGRAM_MEDIA_SESSION_IDLE_TIMEOUT", "600")
 # ----------------------------------------------------------
 
 # --- 2. BULLETPROOF KURIGRAM CRASH FIX ---
@@ -639,13 +660,17 @@ import datetime
 INSTANCE_ID = uuid.uuid4().hex[:8]
 
 async def cleanup_startup():
-    folder = Path(f"./downloads_{INSTANCE_ID}")
-    try:
-        if folder.exists():
-            shutil.rmtree(folder)
-            logger.info(f"🧹 Startup: Cleared temporary downloads folder for {INSTANCE_ID}.")
-    finally:
-        folder.mkdir(parents=True, exist_ok=True)
+    removed = 0
+    for old_dir in Path(".").glob("downloads_*"):
+        if old_dir.is_dir():
+            try:
+                shutil.rmtree(old_dir)
+                removed += 1
+            except Exception:
+                pass
+    if removed:
+        logger.info(f"🧹 Startup: Cleared {removed} old temporary downloads folder(s).")
+    Path(f"./downloads_{INSTANCE_ID}").mkdir(parents=True, exist_ok=True)
 
 # 👇 NEW: AUTO-WIPE DEAD SESSION HELPER
 async def auto_wipe_dead_session(client, user_id):
