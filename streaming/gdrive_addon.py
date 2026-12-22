@@ -627,7 +627,11 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             e_base, e_ext = _v_decode_percent(e["base"]), e["ext"]
             e_off = int(e["data_offset"])
             e_sz = int(e["size"])
-            e_slices = None
+            e_slices = e.get("iso_slices")
+            if e.get("use_archive_name"):
+                clean_arc = _V_STRIP_EXT_RE.sub("", fname).strip()
+                if clean_arc:
+                    e_base = f"{clean_arc}.{e_ext}"
             if e_ext == "iso" and int(e.get("method") or 0) == 0 and int(e.get("outer_method") or 0) == 0 and e_sz > 0x8006:
                 async def _z_iso_read(off, length, _b=e_off, _l=e_sz):
                     if off < 0 or off >= _l or length <= 0:
