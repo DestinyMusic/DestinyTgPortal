@@ -181,11 +181,17 @@ def get_deploy_webhook():
     return db_webhook or os.environ.get("DEPLOY_WEBHOOK_URL", "").strip() or None
 
 
-def _inject_token(repo, token):
-    if repo and token and repo.startswith("https://github.com/") and "@" not in repo:
-        return repo.replace("https://github.com/", f"https://{token}@github.com/", 1)
-    return repo
+def _scrub_secret(text: str, token: str = None) -> str:
+    out = str(text or "")
+    if token and len(token) >= 6:
+        out = out.replace(token, "***")
+    return out
 
+
+def _inject_token(repo, token):
+    if repo and token and repo.startswith("https://") and "@" not in repo.split("//", 1)[1]:
+        return repo.replace("https://", f"https://{token}@", 1)
+    return repo
 
 def _detect_default_branch(auth_repo: str, git_env: dict) -> str:
     try:
@@ -265,7 +271,7 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
         return False, False, "GitHub check timed out (20s). Check network connection.", old_short, old_short, ""
 
     if ls_proc.returncode != 0:
-        err = ls_proc.stderr.strip()
+        err = _scrub_secret(ls_proc.stderr.strip(), token)
         if "Authentication failed" in err or "could not read Username" in err or "Repository not found" in err:
             err = "Authentication failed or repo not found — check Repo URL & GitHub Token (PAT)."
         return False, False, f"Git check failed: {err}", old_short, old_short, ""
@@ -316,14 +322,15 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
     )
 
     srun(["git", "config", "core.fsync", "none"], capture_output=True, text=True, env=git_env)
-    if srun(["git", "remote", "set-url", "origin", auth_repo], capture_output=True, text=True, env=git_env).returncode != 0:
-        srun(["git", "remote", "add", "origin", auth_repo], capture_output=True, text=True, env=git_env)
+    # Keep tokenless repo URL in .git/config so PAT is never persisted on disk
+    if srun(["git", "remote", "set-url", "origin", repo], capture_output=True, text=True, env=git_env).returncode != 0:
+        srun(["git", "remote", "add", "origin", repo], capture_output=True, text=True, env=git_env)
 
     fetch_timeout = int(os.environ.get("GIT_FETCH_TIMEOUT", "300"))
     refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
     fetch_cmd = [
         "git", "-c", "core.fsync=none", "-c", "http.version=HTTP/1.1",
-        "fetch", "--depth=1", "--no-tags", "origin", refspec, "-q",
+        "fetch", "--depth=15", "--no-tags", auth_repo, refspec, "-q",
     ]
 
     try:
@@ -338,7 +345,7 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
         for fname, content in backup_files.items():
             with open(fname, "wb") as f:
                 f.write(content)
-        return False, False, f"Git fetch failed: {proc.stderr.strip()}", old_short, old_short, ""
+        return False, False, f"Git fetch failed: {_scrub_secret(proc.stderr.strip(), token)}", old_short, old_short, ""
 
     changelog = ""
     if old_short != "unknown":
@@ -346,8 +353,12 @@ def run_git_update(repo_override=None, branch_override=None, with_build=None):
             ["git", "log", f"{old_short}..FETCH_HEAD", "--oneline", "-n", "10"],
             capture_output=True, text=True, env=git_env
         )
-        if log_proc.returncode == 0:
+        if log_proc.returncode == 0 and log_proc.stdout.strip():
             changelog = log_proc.stdout.strip()
+    if not changelog:
+        log_fb = srun(["git", "log", "-1", "--oneline", "FETCH_HEAD"], capture_output=True, text=True, env=git_env)
+        if log_fb.returncode == 0:
+            changelog = log_fb.stdout.strip()
 
     reset_proc = srun(["git", "checkout", "-f", "-B", branch, "FETCH_HEAD", "-q"], capture_output=True, text=True, env=git_env)
 
