@@ -1,4 +1,4 @@
-wzgram==3.1.7
+wzgram==3.1.8
 motor
 aiohttp
 psutil
