@@ -2654,6 +2654,9 @@ def _extract_item_ref(item):
 
 async def _refresh_catalog_dcs(pool: str, clients: list, uid: int) -> bool:
     """Auto-detects which Telegram DCs a library (VideoAddon / MusicAddon) actually uses. Returns True if updated."""
+    state_name = "VIDEO_STATE" if pool == "stream" else "MUSIC_STATE"
+    if not (globals().get(state_name) or {}).get("ready"):
+        return False
     catalog_name = "VIDEO_BY_ID" if pool == "stream" else "MUSIC_TRACK_BY_ID"
     catalog = globals().get(catalog_name)
     if not isinstance(catalog, dict) or not catalog:
