@@ -6072,11 +6072,14 @@
             }
         }
 
+        let _serverBootId = '';
+
         async function loadUpdateStatus() {
             try {
-                const res = await fetch(`/api/admin/update/status?user_id=${currentUser}`);
+                const res = await fetch(`/api/admin/update/status?user_id=${currentUser}`, { cache: 'no-store' });
                 const data = await res.json();
                 if (data.status === 'success') {
+                    if (data.boot_id) _serverBootId = String(data.boot_id);
                     const badge = document.getElementById('upd-current-commit');
                     if (badge) badge.innerText = `Commit: ${data.commit}${data.commit_msg ? ' • ' + data.commit_msg.slice(0, 35) : ''}`;
                     if (data.upstream_repo) document.getElementById('upd-repo-url').value = data.upstream_repo;
@@ -6085,6 +6088,12 @@
                     if (whBadge) {
                         whBadge.innerText = data.deploy_webhook_set ? '✅ Saved' : '';
                         whBadge.style.color = '#10b981';
+                    }
+                    const btnBuild = document.getElementById('btn-web-update-build');
+                    const pb = data.pending_build || {};
+                    if (btnBuild) {
+                        const pend = [pb.requirements ? 'req' : '', pb.dockerfile ? 'docker' : ''].filter(Boolean);
+                        btnBuild.innerText = pend.length ? `📦 Update (Build Pending: ${pend.join('+')})` : '📦 Update (With Build)';
                     }
                     if (data.upstream_repo) fetchUpstreamBranches(false);
                 }
@@ -6116,20 +6125,30 @@
         }
 
         function _waitAndReloadServer(bannerEl, msgText) {
+            const oldBoot = _serverBootId;
+            let sawDown = false;
             if (bannerEl) {
                 bannerEl.style.display = 'block';
-                bannerEl.innerText = msgText + '\n⏳ Waiting for server to come back online...';
+                bannerEl.innerText = msgText + '\n⏳ Waiting for new server boot...';
             }
             const poll = setInterval(async () => {
                 try {
                     const ping = await fetch('/health', { cache: 'no-store' });
                     if (ping.ok) {
-                        clearInterval(poll);
-                        if (bannerEl) bannerEl.innerText = '✅ Server is back online! Reloading dashboard...';
-                        setTimeout(() => location.reload(), 800);
+                        const newBoot = ping.headers.get('X-Boot-Id') || '';
+                        const restarted = (oldBoot && newBoot && newBoot !== oldBoot) || (!oldBoot && sawDown);
+                        if (restarted) {
+                            clearInterval(poll);
+                            if (bannerEl) bannerEl.innerText = '✅ New server boot is live! Reloading dashboard...';
+                            setTimeout(() => location.reload(), 800);
+                        }
+                    } else {
+                        sawDown = true;
                     }
-                } catch (_) {}
-            }, 2000);
+                } catch (_) {
+                    sawDown = true;
+                }
+            }, 2500);
         }
 
         async function triggerWebUpdate(withBuild = false) {
