@@ -5007,8 +5007,15 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         middlewares=[_api_diagnostics_middleware, _web_auth_middleware, _stream_activity_middleware],
     )
     
+    _boot_id = str(int(BOT_START_TIME))
+
     async def _health_check_handler(request):
-        return web.Response(text="OK", content_type="text/plain", status=200)
+        return web.Response(
+            text="OK",
+            content_type="text/plain",
+            status=200,
+            headers={"X-Boot-Id": _boot_id, "Cache-Control": "no-store"},
+        )
 
     # Core & Dashboard
     app_web.router.add_get("/", _dashboard_ui_handler)
@@ -5132,20 +5139,34 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         await db.remove_user_access(target)
         return web.json_response({"status": "success", "message": f"User {target} removed!"})
 
+    _update_lock = asyncio.Lock()
+
     async def _api_admin_update_status(request):
         uid = request["authenticated_user_id"]
         if not await db.is_user_admin(uid):
             return web.json_response({"status": "error", "message": "Unauthorized"}, status=403)
-        from update import get_current_commit, get_upstream_config, get_deploy_webhook
-        sha, msg = get_current_commit()
-        repo, _, branch = get_upstream_config()
+        from update import get_current_commit, get_pending_build_changes, _fetch_upstream_from_db
+
+        def _read_status_sync():
+            sha, msg = get_current_commit()
+            db_repo, db_branch, _, db_webhook = _fetch_upstream_from_db()
+            repo = db_repo or os.environ.get("UPSTREAM_REPO", "").strip() or ""
+            branch = db_branch or os.environ.get("UPSTREAM_BRANCH", "").strip() or "main"
+            webhook_set = bool(db_webhook or os.environ.get("DEPLOY_WEBHOOK_URL", "").strip())
+            pending = get_pending_build_changes()
+            return sha, msg, repo, branch, webhook_set, pending
+
+        sha, msg, repo, branch, webhook_set, pending = await asyncio.to_thread(_read_status_sync)
         return web.json_response({
             "status": "success",
             "commit": sha,
             "commit_msg": msg,
-            "upstream_repo": repo or "",
-            "upstream_branch": branch or "main",
-            "deploy_webhook_set": bool(get_deploy_webhook()),
+            "upstream_repo": repo,
+            "upstream_branch": branch,
+            "deploy_webhook_set": webhook_set,
+            "pending_build": pending,
+            "updating": _update_lock.locked(),
+            "boot_id": _boot_id,
         })
 
     async def _api_admin_update_branches(request):
@@ -5285,13 +5306,16 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         uid = request["authenticated_user_id"]
         if not await db.is_user_admin(uid):
             return web.json_response({"status": "error", "message": "Unauthorized"}, status=403)
+        if _update_lock.locked():
+            return web.json_response({"status": "error", "message": "An update is already running. Please wait."}, status=409)
         data = request.get("json_payload") or (await request.json() if request.body_exists else {})
         auto_restart = bool(data.get("restart", True))
         with_build = bool(data.get("with_build", False))
         from update import run_git_update
-        ok, up_to_date, summary, old_sha, new_sha, changelog = await asyncio.to_thread(
-            run_git_update, None, None, with_build
-        )
+        async with _update_lock:
+            ok, up_to_date, summary, old_sha, new_sha, changelog = await asyncio.to_thread(
+                run_git_update, None, None, with_build
+            )
         if not ok:
             return web.json_response({"status": "error", "message": summary}, status=400)
         if up_to_date:
