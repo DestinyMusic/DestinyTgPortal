@@ -2538,8 +2538,8 @@ async def _music_warm_peer_from_dialogs(client, target_chat_id: int):
             if not dialogs:
                 break
 
-            chats_by_id = {c.id: c for c in getattr(res, "chats", [])}
-            users_by_id = {u.id: u for u in getattr(res, "users", [])}
+            chats_by_id = {c.id: c for c in (getattr(res, "chats", None) or [])}
+            users_by_id = {u.id: u for u in (getattr(res, "users", None) or [])}
 
             for c in chats_by_id.values():
                 is_ch = getattr(c, "broadcast", False) or getattr(c, "megagroup", False) or hasattr(c, "access_hash")
@@ -2561,13 +2561,14 @@ async def _music_warm_peer_from_dialogs(client, target_chat_id: int):
 
             last_d = dialogs[-1]
             offset_id = getattr(last_d, "top_message", 0)
+            res_msgs = getattr(res, "messages", None) or []
             offset_date = 0
-            for m in getattr(res, "messages", []):
+            for m in res_msgs:
                 if getattr(m, "id", 0) == offset_id:
                     offset_date = getattr(m, "date", 0)
                     break
-            if offset_date == 0 and getattr(res, "messages", None):
-                offset_date = getattr(res.messages[-1], "date", 0)
+            if offset_date == 0 and res_msgs:
+                offset_date = getattr(res_msgs[-1], "date", 0)
 
             lp = last_d.peer
             if hasattr(lp, "channel_id"):
