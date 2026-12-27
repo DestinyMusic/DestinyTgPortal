@@ -55,10 +55,20 @@ try:
 except Exception:
     _tg_ctr256_decrypt = None
 
+try:
+    from pyrogram.errors import IncompleteDownload as _TgIncompleteDownload
+except ImportError:
+    _TgIncompleteDownload = None
+
 _TG_FILE_REF_ERRORS = (_TgFileRefExpired, _TgFileRefEmpty, _TgFileRefInvalid)
-_TG_TRANSIENT_ERRORS = (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError, _TgInternalServerError, _TgServiceUnavailable)
+_TG_TRANSIENT_ERRORS = (
+    asyncio.TimeoutError, TimeoutError, ConnectionError, OSError,
+    _TgInternalServerError, _TgServiceUnavailable,
+    *((_TgIncompleteDownload,) if _TgIncompleteDownload else ()),
+)
 _TG_WZ_CHUNK = 1024 * 1024  # Exact 1 MiB chunk size yielded by wzgram client.stream_media()
 _TG_WZ_ACTIVE = {}          # id(client) -> active wzgram stream_media() transfers
+_TG_WZ_POOL_SEMS = {}       # pool_key -> asyncio.Semaphore
 
 _TG_MEDIA_SESSION_LOCKS = {}
 _TG_CDN_SESSIONS = {}
@@ -577,14 +587,17 @@ async def _wzgram_stream_generator(
         active_cid = cid
         return working_pool[bot_idx], cid
 
-    cur_bot_idx = _pick_wz_bot(set(), part_slices[0][0])
-    client, cid = _acquire_bot(cur_bot_idx)
-    logger.info(
-        f"⚡ [TG WZGRAM] chat={chat_id} bot={getattr(client, 'name', cur_bot_idx)} "
-        f"bots={n_bots} active={_TG_WZ_ACTIVE.get(cid, 1)} bytes={total_length}"
-    )
-
+    pool_key = tuple(sorted(id(c) for c in working_pool))
+    per_bot_cap = max(1, int(os.environ.get("TG_MAX_WZ_PER_BOT", "2") or 2))
+    pool_sem = _TG_WZ_POOL_SEMS.setdefault(pool_key, asyncio.Semaphore(max(2, n_bots * per_bot_cap)))
+    await pool_sem.acquire()
     try:
+        cur_bot_idx = _pick_wz_bot(set(), part_slices[0][0])
+        client, cid = _acquire_bot(cur_bot_idx)
+        logger.info(
+            f"⚡ [TG WZGRAM] chat={chat_id} bot={getattr(client, 'name', cur_bot_idx)} "
+            f"bots={n_bots} active={_TG_WZ_ACTIVE.get(cid, 1)} bytes={total_length}"
+        )
         for part_msg_id, orig_off, orig_need in part_slices:
             cur_off = orig_off
             cur_rem = orig_need
@@ -694,6 +707,7 @@ async def _wzgram_stream_generator(
                         continue
                     raise
     finally:
+        pool_sem.release()
         if active_cid is not None:
             rem = _TG_WZ_ACTIVE.get(active_cid, 1) - 1
             if rem <= 0:
