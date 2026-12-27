@@ -1514,8 +1514,8 @@ async def _api_chats_handler(request):
                     if not getattr(response, "dialogs", None):
                         break
 
-                    resolved_users = {u.id: u for u in getattr(response, "users", [])}
-                    resolved_chats = {c.id: c for c in getattr(response, "chats", [])}
+                    resolved_users = {u.id: u for u in (getattr(response, "users", None) or [])}
+                    resolved_chats = {c.id: c for c in (getattr(response, "chats", None) or [])}
 
                     for dialog in response.dialogs:
                         peer = dialog.peer
@@ -1563,13 +1563,14 @@ async def _api_chats_handler(request):
                     last_dialog = response.dialogs[-1]
                     offset_id = getattr(last_dialog, "top_message", 0)
                     
+                    resp_msgs = getattr(response, "messages", None) or []
                     offset_date = 0
-                    for msg in response.messages:
+                    for msg in resp_msgs:
                         if getattr(msg, "id", 0) == offset_id:
                             offset_date = getattr(msg, "date", 0)
                             break
-                    if offset_date == 0 and response.messages:
-                        offset_date = getattr(response.messages[-1], "date", 0)
+                    if offset_date == 0 and resp_msgs:
+                        offset_date = getattr(resp_msgs[-1], "date", 0)
 
                     last_peer = last_dialog.peer
                     raw_last_id = getattr(last_peer, "channel_id", getattr(last_peer, "chat_id", getattr(last_peer, "user_id", 0)))
