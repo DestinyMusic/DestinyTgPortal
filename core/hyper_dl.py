@@ -20,14 +20,24 @@ try:
     from pyrogram.errors import FloodPremiumWait
 except ImportError:
     FloodPremiumWait = FloodWait
+try:
+    from pyrogram.errors import IncompleteDownload
+except ImportError:
+    IncompleteDownload = None
 from pyrogram.file_id import FileId, FileType, ThumbnailSource
 
 _HYPER_KB = 1024
 _HYPER_MB = 1024 * 1024
 _HYPER_WORK_LOADS = {}            # id(client) -> active transfer count
 _HYPER_LOAD_LOCK = None
-_HYPER_CHAT_ACCESS_CACHE = {}     # (id(client), int(chat_id)) -> (bool, monotonic_ts)
+_HYPER_CHAT_ACCESS_CACHE = {}     # (id(client), int(chat_id)) -> (bool, expires_at)
+_HYPER_READ_DENY_CACHE = {}       # (id(client), int(chat_id)) -> expires_at
 _HYPER_ACCESS_TTL = 600.0
+_HYPER_DENY_TOKENS = (
+    "CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID",
+    "USER_NOT_PARTICIPANT", "CHAT_ADMIN_REQUIRED", "CHAT_WRITE_FORBIDDEN",
+    "USER_BANNED_IN_CHANNEL", "MSG_ID_INVALID",
+)
 _HYPER_MEDIA_ATTRS = (
     "document", "video", "audio", "photo", "animation",
     "voice", "video_note", "sticker",
@@ -108,9 +118,10 @@ async def _hyper_bot_can_write(bot, chat_id) -> bool:
     ck = (id(bot), cid_int)
     now = time.monotonic()
     hit = _HYPER_CHAT_ACCESS_CACHE.get(ck)
-    if hit and (now - hit[1]) < _HYPER_ACCESS_TTL:
+    if hit and now < hit[1]:
         return hit[0]
     ok = False
+    ttl = _HYPER_ACCESS_TTL
     try:
         if not getattr(bot, "is_connected", False):
             await bot.connect()
@@ -119,11 +130,43 @@ async def _hyper_bot_can_write(bot, chat_id) -> bool:
         else:
             mb = await bot.get_chat_member(cid_int, "me")
             ok = mb.status in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER)
-    except Exception:
+    except Exception as exc:
         ok = False
-    _HYPER_CHAT_ACCESS_CACHE[ck] = (ok, now)
+        err_u = str(exc).upper()
+        if not any(tok in err_u for tok in _HYPER_DENY_TOKENS):
+            ttl = 15.0  # Don't ban a healthy bot for 10 min on a brief timeout/FloodWait
+    _HYPER_CHAT_ACCESS_CACHE[ck] = (ok, now + ttl)
     return ok
 
+
+async def _safe_download_media(client, message, file_name: str, progress=None, progress_args=()):
+    """Wraps client.download_media() with retries for wzgram 3.1.8 IncompleteDownload & conn drops."""
+    kw = {"progress": progress, "progress_args": progress_args} if progress else {}
+    target = str(file_name)
+    is_explicit_file = not target.endswith(("/", "\\")) and not os.path.isdir(target)
+    for attempt in range(3):
+        try:
+            return await client.download_media(message, file_name=target, **kw)
+        except (asyncio.CancelledError, StopTransmission):
+            raise
+        except Exception as exc:
+            if "CANCELLED_BY_USER" in str(exc):
+                raise
+            is_incomplete = bool(IncompleteDownload and isinstance(exc, IncompleteDownload))
+            is_conn_fn = globals().get("_is_tg_conn_error")
+            is_transient = is_incomplete or (bool(is_conn_fn(exc)) if callable(is_conn_fn) else isinstance(exc, (ConnectionError, TimeoutError, OSError)))
+            if not is_transient or attempt >= 2:
+                raise
+            if is_explicit_file and os.path.exists(target):
+                try:
+                    os.remove(target)
+                except Exception:
+                    pass
+            logger.warning(f"🔁 [HyperDL] download_media retry {attempt + 1}/2 ({type(exc).__name__}: {exc})")
+            reset_fn = globals().get("_reset_tg_client_session")
+            if not is_incomplete and callable(reset_fn):
+                await reset_fn(client)
+            await asyncio.sleep(2.0 * (attempt + 1))
 
 async def pick_hyper_upload_client(user_id: int, dest_chat_id, file_size: int = 0, fallback_client=None, allow_bots: bool = True):
     """WZML-X HyperUL least-loaded bot picker (auto-routes >2GB to User Session)."""
@@ -516,7 +559,10 @@ class DestinyHyperDL:
         os.makedirs(os.path.dirname(final_path) or ".", exist_ok=True)
 
         async with _hyper_load_lock():
-            keys = sorted(self.clients.keys(), key=lambda k: _HYPER_WORK_LOADS.get(id(self.clients[k]), 0))
+            keys = sorted(
+                self.clients.keys(),
+                key=lambda k: (_HYPER_WORK_LOADS.get(id(self.clients[k]), 0), 0 if k > 0 else 1, k),
+            )
             picked = keys[: max(1, min(self.num_parts, len(keys)))]
             for k in picked:
                 cid = id(self.clients[k])
@@ -696,7 +742,7 @@ class WzgramHyperDL:
         if part_expected <= 0:
             return
 
-        idle_timeout = max(25.0, float(os.environ.get("STREAM_IDLE_TIMEOUT", "60") or 60))
+        idle_timeout = max(30.0, float(os.environ.get("HYPER_IDLE_TIMEOUT", "120") or 120))
         fd = await asyncio.to_thread(os.open, final_path, os.O_WRONLY)
         try:
             written = 0
@@ -789,17 +835,25 @@ class WzgramHyperDL:
                         force_ref = True
                         self._msg_cache.pop(cur_idx, None)
                         continue
+                    is_incomplete = bool(IncompleteDownload and isinstance(exc, IncompleteDownload))
+                    is_conn_fn = globals().get("_is_tg_conn_error")
+                    is_conn_err = bool(is_conn_fn(exc)) if callable(is_conn_fn) else isinstance(exc, (ConnectionError, TimeoutError, OSError))
+                    is_transient = is_incomplete or is_conn_err or isinstance(exc, IOError)
                     logger.warning(f"⚠️ [HyperDL/WZGRAM] Part err on {cname}: {type(exc).__name__}: {exc}")
                     tried.add(cur_idx)
-                    self._bad_clients.add(cur_idx)
+                    if not is_transient:
+                        self._bad_clients.add(cur_idx)
                     alts = [k for k in pool_keys if k not in tried and k not in self._bad_clients] or [k for k in pool_keys if k not in tried]
                     if alts:
                         cur_idx = alts[0]
                         force_ref = False
                         continue
-                    if transient_retries < 2:
+                    if is_transient and transient_retries < 3:
                         transient_retries += 1
-                        await asyncio.sleep(1.0 * transient_retries)
+                        reset_fn = globals().get("_reset_tg_client_session")
+                        if is_conn_err and callable(reset_fn):
+                            await reset_fn(client)
+                        await asyncio.sleep(1.5 * transient_retries)
                         continue
                     raise
         finally:
@@ -810,7 +864,10 @@ class WzgramHyperDL:
         os.makedirs(os.path.dirname(final_path) or ".", exist_ok=True)
 
         async with _hyper_load_lock():
-            keys = sorted(self.clients.keys(), key=lambda k: _HYPER_WORK_LOADS.get(id(self.clients[k]), 0))
+            keys = sorted(
+                self.clients.keys(),
+                key=lambda k: (_HYPER_WORK_LOADS.get(id(self.clients[k]), 0), 0 if k > 0 else 1, k),
+            )
             max_bots = max(1, int(os.environ.get("HYPER_THREADS", "0") or 4))
             picked = keys[: min(max_bots, len(keys))]
             for k in picked:
@@ -895,9 +952,8 @@ async def hyper_download_media(
     file_size = int(getattr(media, "file_size", 0) or 0) if media is not None else 0
 
     if not _hyper_enabled() or media is None or file_size < _HYPER_MB or not getattr(message, "chat", None):
-        return await client.download_media(
-            message, file_name=str(file_name),
-            **({"progress": progress, "progress_args": progress_args} if progress else {}),
+        return await _safe_download_media(
+            client, message, file_name=str(file_name), progress=progress, progress_args=progress_args,
         )
 
     # Resolve target file path (handles both directory ending with '/' and explicit file path)
@@ -921,21 +977,28 @@ async def hyper_download_media(
     temp_dump_cleaner = None
     if task_bots:
         direct_bots = []
-        # Skip direct bot probe on DMs (bots can't read private user/bot PMs)
+        # Skip direct bot probe on DMs or channels where bots already got CHANNEL_PRIVATE/PEER_ID_INVALID
         if src_chat_id < 0:
-            try:
-                probe = await task_bots[0].get_messages(src_chat_id, src_msg_id)
-                if probe and not getattr(probe, "empty", False) and _hyper_media_of(probe):
-                    direct_bots.append(task_bots[0])
-                    for b in task_bots[1:]:
-                        try:
-                            m2 = await b.get_messages(src_chat_id, src_msg_id)
-                            if m2 and not getattr(m2, "empty", False) and _hyper_media_of(m2):
-                                direct_bots.append(b)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            now_m = time.monotonic()
+            b0 = task_bots[0]
+            if _HYPER_READ_DENY_CACHE.get((id(b0), src_chat_id), 0.0) <= now_m:
+                try:
+                    probe = await b0.get_messages(src_chat_id, src_msg_id)
+                    if probe and not getattr(probe, "empty", False) and _hyper_media_of(probe):
+                        direct_bots.append(b0)
+                        for b in task_bots[1:]:
+                            if _HYPER_READ_DENY_CACHE.get((id(b), src_chat_id), 0.0) > now_m:
+                                continue
+                            try:
+                                m2 = await b.get_messages(src_chat_id, src_msg_id)
+                                if m2 and not getattr(m2, "empty", False) and _hyper_media_of(m2):
+                                    direct_bots.append(b)
+                            except Exception as exc2:
+                                if any(tok in str(exc2).upper() for tok in _HYPER_DENY_TOKENS):
+                                    _HYPER_READ_DENY_CACHE[(id(b), src_chat_id)] = now_m + _HYPER_ACCESS_TTL
+                except Exception as exc0:
+                    if any(tok in str(exc0).upper() for tok in _HYPER_DENY_TOKENS):
+                        _HYPER_READ_DENY_CACHE[(id(b0), src_chat_id)] = now_m + _HYPER_ACCESS_TTL
 
         if direct_bots:
             for idx, b in enumerate(direct_bots, start=1):
@@ -1031,9 +1094,8 @@ async def hyper_download_media(
                 os.remove(target_path)
         except Exception:
             pass
-        return await client.download_media(
-            message, file_name=str(file_name),
-            **({"progress": progress, "progress_args": progress_args} if progress else {}),
+        return await _safe_download_media(
+            client, message, file_name=str(file_name), progress=progress, progress_args=progress_args,
         )
     finally:
         if temp_dump_msg and temp_dump_chat:
