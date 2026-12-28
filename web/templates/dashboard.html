@@ -6605,7 +6605,7 @@
             const lines = rawLogsCache.split('\n');
             const filtered = lines.filter(line => {
                 if (currentLogLevelFilter === 'err' && !/( - ERROR - | - WARNING - |Traceback|Exception|Error:)/i.test(line)) return false;
-                if (currentLogLevelFilter === 'media' && !/(\[VideoAddon\]|\[MusicAddon\]|\[GDrive\]|\[HttpIndex\]|\[TG RAW\]|\/stremio\/|\/music\/)/i.test(line)) return false;
+                if (currentLogLevelFilter === 'media' && !/(\[VideoAddon\]|\[MusicAddon\]|\[GDrive\]|\[HttpIndex\]|\[TG WZGRAM\]|\[TG RAW\]|\[TG HYPER-STREAM\]|\[HyperDL\]|\/stremio\/|\/music\/)/i.test(line)) return false;
                 if (q && !line.toLowerCase().includes(q)) return false;
                 return true;
             });
