@@ -4989,8 +4989,12 @@ def _v_build_catalogs_list():
                 catalogs.append({"type": "movie", "id": f"{cid}_m", "name": f"{label} Movies", "extra": base_extra})
             if cid in populated_s:
                 catalogs.append({"type": "series", "id": f"{cid}_s", "name": f"{label} Series", "extra": base_extra})
+    hi_cfg = (globals().get("HTTP_INDEX_STATE") or {}).get("config") or {}
+    if hi_cfg.get("enabled") and globals().get("_HI_ROOT_CACHE"):
+        catalogs.append({"type": "movie", "id": "httpidx_movies", "name": f"{addon_name} HTTP Movies", "extra": base_extra})
+        catalogs.append({"type": "series", "id": "httpidx_series", "name": f"{addon_name} HTTP Series", "extra": base_extra})
     return catalogs
-
+   
 async def _v_manifest_handler(request):
     if not _video_check_secret(request):
         return web.json_response({"error": "Unauthorized"}, status=401, headers=_v_cors_headers())
@@ -5020,12 +5024,12 @@ async def _v_manifest_handler(request):
         "logo": logo_url,
         "resources": [
             "catalog",
-            {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["destiny_", "anilist:", "kitsu:", "tmdb:", "tt"]},
-            {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:"]},
+            {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["destiny_", "anilist:", "kitsu:", "tmdb:", "tt", "httpidx_"]},
+            {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:", "httpidx_"]},
             {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:"]},
         ],
         "types": ["movie", "series"],
-        "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:"],
+        "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:", "httpidx_"],
         "catalogs": _v_build_catalogs_list(),
         "behaviorHints": {"configurable": False, "configurationRequired": False},
     }
@@ -5136,6 +5140,11 @@ async def _v_catalog_handler(request):
     except ValueError:
         skip = 0
 
+    if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas" in globals():
+        req_t = "movie" if cat_id == "httpidx_movies" else "series"
+        metas = http_index_catalog_metas(req_t, search_q=search_q, skip=skip, limit=60)
+        return web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
+
     entries = _v_group_catalog_entries(cat_id)
     if search_q:
         toks = [t for t in re.split(r"\s+", search_q) if t]
@@ -5148,12 +5157,15 @@ async def _v_catalog_handler(request):
     metas = [{k: v for k, v in e.items() if not k.startswith("_") and v is not None} for e in page]
     return web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
 
-
 async def _v_meta_handler(request):
     if not _video_check_secret(request):
         return web.json_response({"meta": None}, status=401, headers=_v_cors_headers())
     req_type = request.match_info.get("type", "movie")
     raw_id = unquote(request.match_info.get("id", "")).replace(".json", "")
+    if raw_id.startswith("httpidx_") and "http_index_get_meta" in globals():
+        m_obj = http_index_get_meta(req_type, raw_id)
+        return web.json_response({"meta": {k: v for k, v in m_obj.items() if v is not None}}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
+
     lookup_id = _v_normalize_lookup_id(raw_id)
     items = VIDEO_BY_CANONICAL.get(lookup_id, [])
     if not items:
