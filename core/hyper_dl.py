@@ -36,7 +36,7 @@ _HYPER_ACCESS_TTL = 600.0
 _HYPER_DENY_TOKENS = (
     "CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID",
     "USER_NOT_PARTICIPANT", "CHAT_ADMIN_REQUIRED", "CHAT_WRITE_FORBIDDEN",
-    "USER_BANNED_IN_CHANNEL", "MSG_ID_INVALID",
+    "USER_BANNED_IN_CHANNEL",
 )
 _HYPER_MEDIA_ATTRS = (
     "document", "video", "audio", "photo", "animation",
@@ -124,11 +124,11 @@ async def _hyper_bot_can_write(bot, chat_id) -> bool:
     ttl = _HYPER_ACCESS_TTL
     try:
         if not getattr(bot, "is_connected", False):
-            await bot.connect()
+            await asyncio.wait_for(bot.connect(), timeout=15.0)
         if cid_int > 0 and not str(cid_int).startswith("-100"):
             ok = True
         else:
-            mb = await bot.get_chat_member(cid_int, "me")
+            mb = await asyncio.wait_for(bot.get_chat_member(cid_int, "me"), timeout=15.0)
             ok = mb.status in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER)
     except Exception as exc:
         ok = False
@@ -529,6 +529,9 @@ class DestinyHyperDL:
                         window = min(window + 2, max_win)
                         ok_count = 0
                     await _queue_write(roff, chunk)
+            if write_tasks:
+                await asyncio.gather(*write_tasks)
+                write_tasks.clear()
         finally:
             if inflight:
                 for f in inflight:
@@ -690,7 +693,7 @@ class WzgramHyperDL:
         exact-byte mid-transfer bot failover and FileReference auto-refresh.
     """
     def __init__(self, clients_map: dict, chat_id: int, msg_id: int, file_size: int,
-                 progress=None, progress_args=(), cancel_check=None):
+                 progress=None, progress_args=(), cancel_check=None, prefetched_msgs=None):
         self.clients = dict(clients_map)
         self.chat_id = int(chat_id)
         self.msg_id = int(msg_id)
@@ -701,7 +704,7 @@ class WzgramHyperDL:
         self._cancel = asyncio.Event()
         self._processed = 0
         self._last_prog_ts = 0.0
-        self._msg_cache = {}
+        self._msg_cache = dict(prefetched_msgs or {})
         self._bad_clients = set()
 
     def _is_cancelled(self) -> bool:
@@ -764,6 +767,10 @@ class WzgramHyperDL:
 
                 client = self.clients[cur_idx]
                 cname = getattr(client, "name", f"c{cur_idx}")
+                wz_map = globals().get("_TG_WZ_ACTIVE")
+                wz_cid = id(client) if isinstance(wz_map, dict) else None
+                if wz_cid is not None:
+                    wz_map[wz_cid] = wz_map.get(wz_cid, 0) + 1
                 try:
                     msg = await self._get_msg(cur_idx, force=force_ref)
                     force_ref = False
@@ -856,6 +863,17 @@ class WzgramHyperDL:
                         await asyncio.sleep(1.5 * transient_retries)
                         continue
                     raise
+                finally:
+                    if wz_cid is not None:
+                        rel_fn = globals().get("_release_wz_slot")
+                        if callable(rel_fn):
+                            rel_fn(wz_cid)
+                        else:
+                            rem_w = wz_map.get(wz_cid, 1) - 1
+                            if rem_w <= 0:
+                                wz_map.pop(wz_cid, None)
+                            else:
+                                wz_map[wz_cid] = rem_w
         finally:
             await asyncio.to_thread(os.close, fd)
 
@@ -975,34 +993,32 @@ async def hyper_download_media(
     is_protected = bool(getattr(message, "has_protected_content", False) or getattr(message.chat, "has_protected_content", False))
 
     temp_dump_cleaner = None
+    prefetched_msgs = {}
     if task_bots:
-        direct_bots = []
-        # Skip direct bot probe on DMs or channels where bots already got CHANNEL_PRIVATE/PEER_ID_INVALID
+        direct_hits = []
+        # Skip direct bot probe on DMs; check all non-denied bots concurrently
         if src_chat_id < 0:
             now_m = time.monotonic()
-            b0 = task_bots[0]
-            if _HYPER_READ_DENY_CACHE.get((id(b0), src_chat_id), 0.0) <= now_m:
-                try:
-                    probe = await b0.get_messages(src_chat_id, src_msg_id)
-                    if probe and not getattr(probe, "empty", False) and _hyper_media_of(probe):
-                        direct_bots.append(b0)
-                        for b in task_bots[1:]:
-                            if _HYPER_READ_DENY_CACHE.get((id(b), src_chat_id), 0.0) > now_m:
-                                continue
-                            try:
-                                m2 = await b.get_messages(src_chat_id, src_msg_id)
-                                if m2 and not getattr(m2, "empty", False) and _hyper_media_of(m2):
-                                    direct_bots.append(b)
-                            except Exception as exc2:
-                                if any(tok in str(exc2).upper() for tok in _HYPER_DENY_TOKENS):
-                                    _HYPER_READ_DENY_CACHE[(id(b), src_chat_id)] = now_m + _HYPER_ACCESS_TTL
-                except Exception as exc0:
-                    if any(tok in str(exc0).upper() for tok in _HYPER_DENY_TOKENS):
-                        _HYPER_READ_DENY_CACHE[(id(b0), src_chat_id)] = now_m + _HYPER_ACCESS_TTL
 
-        if direct_bots:
-            for idx, b in enumerate(direct_bots, start=1):
+            async def _probe_src_bot(idx, b):
+                if _HYPER_READ_DENY_CACHE.get((id(b), src_chat_id), 0.0) > now_m:
+                    return None
+                try:
+                    m = await asyncio.wait_for(b.get_messages(src_chat_id, src_msg_id), timeout=15.0)
+                    if m and not getattr(m, "empty", False) and _hyper_media_of(m):
+                        return idx, b, m
+                except Exception as exc:
+                    if any(tok in str(exc).upper() for tok in _HYPER_DENY_TOKENS):
+                        _HYPER_READ_DENY_CACHE[(id(b), src_chat_id)] = now_m + _HYPER_ACCESS_TTL
+                return None
+
+            probe_res = await asyncio.gather(*(_probe_src_bot(i, b) for i, b in enumerate(task_bots, start=1)))
+            direct_hits = [r for r in probe_res if r is not None]
+
+        if direct_hits:
+            for idx, b, m in direct_hits:
                 active_clients[idx] = b
+                prefetched_msgs[idx] = m
         elif not is_protected:
             # Prefer explicit HYPER_DUMP_CHAT if set, otherwise reuse the task's destination chat
             env_dump = (os.environ.get("HYPER_DUMP_CHAT") or "").strip()
@@ -1024,7 +1040,7 @@ async def hyper_download_media(
                         if ready_bots:
                             if "resolve_and_cache_peer" in globals():
                                 try:
-                                    await resolve_and_cache_peer(client, dchat_id)
+                                    await asyncio.wait_for(resolve_and_cache_peer(client, dchat_id), timeout=15.0)
                                 except Exception:
                                     pass
                             copy_kw = {
@@ -1035,28 +1051,41 @@ async def hyper_download_media(
                             }
                             if dthread:
                                 copy_kw["message_thread_id"] = int(dthread)
-                            copied = await client.copy_message(**copy_kw)
+                            copied = await asyncio.wait_for(client.copy_message(**copy_kw), timeout=20.0)
                             if copied and getattr(copied, "id", None):
                                 temp_dump_msg = copied
                                 temp_dump_chat = dchat_id
                                 temp_dump_cleaner = ready_bots[0]
-                                for idx, b in enumerate(ready_bots, start=1):
+
+                                async def _probe_copy_bot(idx, b):
                                     try:
-                                        m2 = await b.get_messages(dchat_id, copied.id)
+                                        m2 = await asyncio.wait_for(b.get_messages(dchat_id, copied.id), timeout=15.0)
                                         if m2 and not getattr(m2, "empty", False) and _hyper_media_of(m2):
-                                            active_clients[idx] = b
+                                            return idx, b, m2
                                     except Exception:
                                         pass
+                                    return None
+
+                                copy_res = await asyncio.gather(*(_probe_copy_bot(i, b) for i, b in enumerate(ready_bots, start=1)))
+                                for item in copy_res:
+                                    if item is not None:
+                                        idx, b, m2 = item
+                                        active_clients[idx] = b
+                                        prefetched_msgs[idx] = m2
                                 if active_clients:
                                     dl_chat_id = dchat_id
                                     dl_msg_id = int(copied.id)
                 except Exception:
                     pass
 
-    # Include the primary fetcher/user session (key -1) when downloading from source or if no bots joined
-    if dl_chat_id == src_chat_id or not active_clients:
+    # Include primary fetcher (key -1) if no bots joined, or if it's a bot client (keeps User Session out when bots work)
+    user_sess_ids = {id(c) for c in (globals().get("USER_CLIENTS") or {}).values() if c is not None}
+    is_user_sess = (id(client) in user_sess_ids) or (getattr(getattr(client, "me", None), "is_bot", None) is False)
+    if not active_clients or (dl_chat_id == src_chat_id and not is_user_sess):
         if all(c is not client for c in active_clients.values()):
             active_clients[-1] = client
+            if dl_chat_id == src_chat_id:
+                prefetched_msgs[-1] = message
 
     use_wz = (
         os.environ.get("HYPER_ENGINE", "wzgram").strip().lower() != "raw"
@@ -1068,10 +1097,14 @@ async def hyper_download_media(
 
     try:
         dl_cls = WzgramHyperDL if use_wz else DestinyHyperDL
-        dl = dl_cls(
-            active_clients, dl_chat_id, dl_msg_id, file_size,
-            progress=progress, progress_args=progress_args, cancel_check=cancel_check,
-        )
+        dl_kwargs = {
+            "progress": progress,
+            "progress_args": progress_args,
+            "cancel_check": cancel_check,
+        }
+        if use_wz:
+            dl_kwargs["prefetched_msgs"] = prefetched_msgs
+        dl = dl_cls(active_clients, dl_chat_id, dl_msg_id, file_size, **dl_kwargs)
         return await dl.run(target_path)
     except (asyncio.CancelledError, StopTransmission):
         try:
