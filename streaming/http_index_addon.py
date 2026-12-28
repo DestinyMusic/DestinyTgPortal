@@ -6,9 +6,16 @@ import gc
 import html as _hi_html
 import re
 import time
+import hashlib
 import unicodedata
 import uuid
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
+
+
+def _hi_normalize_url(url: str) -> str:
+    parts = urlsplit(str(url or "").strip())
+    safe_path = quote(unquote(parts.path), safe="/-_.~!*'():@&=+$,;")
+    return urlunsplit((parts.scheme, parts.netloc, safe_path, parts.query, ""))
 
 import aiohttp
 from aiohttp import web
@@ -117,85 +124,29 @@ def _hi_clean_urls(raw) -> list:
     return out
 
 
-async def _hi_fetch_html(url: str, timeout_sec: int = 25) -> tuple:
-    """Returns (html_text, final_effective_url). Auto-bypasses 403 via HTTP/2 curl or CF Worker."""
+async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = None) -> tuple:
+    """Fetches standard/authorized directory HTML and fails fast on interactive verification pages."""
     sess = await _video_http()
-    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     headers = {
-        "User-Agent": ua,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Upgrade-Insecure-Requests": "1",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
+        "User-Agent": "DestinyTG-HttpIndex/1.0",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
+    if isinstance(extra_headers, dict):
+        headers.update({str(k): str(v) for k, v in extra_headers.items() if k and v})
 
-    last_status = 0
-    # 1. Direct aiohttp
     async with sess.get(
         url,
         headers=headers,
         allow_redirects=True,
         timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10),
     ) as resp:
-        last_status = resp.status
+        body = await resp.text(errors="ignore")
         if resp.status == 200:
-            return await resp.text(errors="ignore"), str(resp.url)
-
-    # 2. Fallback on 403: HTTP/2 curl (bypasses Python aiohttp TLS/HTTP1.1 blocks)
-    if last_status == 403:
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "curl", "-sSL", "--http2", "--compressed",
-                "--max-time", str(timeout_sec),
-                "-A", ua,
-                "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "-H", "Accept-Language: en-US,en;q=0.9",
-                "-w", "\n__HI_META__%{http_code}__HI_SEP__%{url_effective}",
-                url,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec + 5)
-            raw = stdout.decode("utf-8", errors="ignore")
-            if "__HI_META__" in raw:
-                body, meta = raw.rsplit("\n__HI_META__", 1)
-                code_str, eff_url = (meta.split("__HI_SEP__", 1) + [url])[:2]
-                if code_str.strip() == "200" and body:
-                    return body, (eff_url.strip() or url)
-                if code_str.strip().isdigit():
-                    last_status = int(code_str.strip())
-        except Exception:
-            pass
-
-    # 3. Fallback on 403: Cloudflare Worker /http proxy (bypasses VPS datacenter IP blocks)
-    if last_status == 403:
-        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
-        if wp is not None:
-            cf_u = wp.build_http_stream_url(
-                target_url=url,
-                filename="index.html",
-                mime="text/html",
-                file_size=0,
-                feature="direct_stream",
-                ttl=300,
-                count_dispatch=False,
-            )
-            if cf_u:
-                async with sess.get(
-                    cf_u,
-                    headers={"User-Agent": ua},
-                    allow_redirects=True,
-                    timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10),
-                ) as cresp:
-                    if cresp.status == 200:
-                        text = await cresp.text(errors="ignore")
-                        if text and ("data-entry" in text or "<a " in text):
-                            return text, url
-                    last_status = cresp.status
-
-    raise RuntimeError(f"HTTP {last_status} for {url}")
+            return body, str(resp.url)
+        cf_mitigated = str(resp.headers.get("cf-mitigated") or "").lower()
+        if cf_mitigated == "challenge" or "just a moment..." in body[:600].lower():
+            raise RuntimeError(f"Host requires interactive browser verification (HTTP {resp.status}) for {url}")
+        raise RuntimeError(f"HTTP {resp.status} for {url}")
 
 def _hi_parse_directory_rows(raw_html: str, page_url: str) -> list:
     """
@@ -211,7 +162,7 @@ def _hi_parse_directory_rows(raw_html: str, page_url: str) -> list:
         if not name or not rel_url or name in ("..", "../"):
             continue
         is_dir = (size_val < 0) or rel_url.endswith("/")
-        full_url = urljoin(page_url, rel_url)
+        full_url = _hi_normalize_url(urljoin(page_url, rel_url))
         rows.append((name, full_url, is_dir, max(0, size_val)))
 
     if rows:
@@ -227,7 +178,7 @@ def _hi_parse_directory_rows(raw_html: str, page_url: str) -> list:
         name = unquote(href.rstrip("/").rsplit("/", 1)[-1]) or label.rstrip("/")
         if not name or name in ("..", "Parent Directory"):
             continue
-        rows.append((name, urljoin(page_url, href), is_dir, 0))
+        rows.append((name, _hi_normalize_url(urljoin(page_url, href)), is_dir, 0))
     return rows
 
 
@@ -935,12 +886,13 @@ async def http_index_lookup_streams(
     )
 
     entries = []
-    seen_urls = set()
+    seen_keys = set()
     for res in raw_lists:
         if isinstance(res, list):
             for item in res:
-                if item["url"] not in seen_urls:
-                    seen_urls.add(item["url"])
+                dk = (item["url"], item.get("unwrap_token") or "")
+                if dk not in seen_keys:
+                    seen_keys.add(dk)
                     entries.append(item)
 
     if not entries:
@@ -995,7 +947,8 @@ async def init_http_index_service():
     cfg = await db.get_http_index_config()
     HTTP_INDEX_STATE["config"] = cfg
     logger.info(f"🌐 [HttpIndex] Ready (enabled={cfg.get('enabled')}, {len(cfg.get('sources') or [])} source(s)).")
-
+    if cfg.get("enabled") and (cfg.get("sources") or []):
+        asyncio.create_task(refresh_http_indexes())
 
 # ------------------------------------------------------------------------------
 # Dashboard Admin APIs (/api/http-index/*)
@@ -1175,8 +1128,9 @@ async def _api_http_index_test(request):
         # Temporarily bypass master enabled check during manual test
         orig_en = HTTP_INDEX_STATE["config"].get("enabled", False)
         HTTP_INDEX_STATE["config"]["enabled"] = True
+        base_url = _video_base_url(request)
         try:
-            streams = await http_index_lookup_streams(req_type, base_id, season_f, ep_f, addon_name, preset)
+            streams = await http_index_lookup_streams(req_type, base_id, season_f, ep_f, addon_name, preset, base_url=base_url)
         finally:
             HTTP_INDEX_STATE["config"]["enabled"] = orig_en
         return web.json_response({"status": "success", "count": len(streams), "streams": streams})
@@ -1198,7 +1152,7 @@ async def _api_http_index_test(request):
         return_exceptions=True,
     )
     entries = [it for sub in raw_lists if isinstance(sub, list) for it in sub]
-    cards = [_hi_format_stream_card(e, req_type, nt, addon_name, preset) for e in entries]
+    cards = [_hi_format_stream_card(e, req_type, nt, addon_name, preset, base_url=_video_base_url(request)) for e in entries]
     cards.sort(key=lambda c: (-c["_rank"], -c["_size"]))
     out = [{k: v for k, v in c.items() if not k.startswith("_")} for c in cards[:15]]
     return web.json_response({"status": "success", "count": len(out), "streams": out})
@@ -1322,6 +1276,19 @@ async def _hi_unwrap_stream_handler(request):
                                 if ob and rem > 0:
                                     w = ob[:rem]; await resp.write(w); rem -= len(w)
                         s1 = await asyncio.to_thread(o_dec.decompress, o_dec.unconsumed_tail, 512 * 1024) if (o_dec.unconsumed_tail and rem > 0) else b""
+                if rem > 0:
+                    tail1 = await asyncio.to_thread(o_dec.flush)
+                    if tail1 and h_skip > 0:
+                        tail1 = tail1[h_skip:]
+                    if i_dec is None:
+                        ob = tail1
+                    else:
+                        ob = await asyncio.to_thread(i_dec.decompress, tail1) if tail1 else b""
+                        ob += await asyncio.to_thread(i_dec.flush)
+                    if to_skip > 0:
+                        ob = ob[to_skip:]
+                    if ob:
+                        await resp.write(ob[:rem])
             else:
                 dec = zlib.decompressobj(-zlib.MAX_WBITS)
                 async for c_ch in _stream_parts(z_off, z_cs):
@@ -1337,6 +1304,12 @@ async def _hi_unwrap_stream_handler(request):
                         if ob:
                             w = ob[:rem]; await resp.write(w); rem -= len(w)
                         ob = await asyncio.to_thread(dec.decompress, dec.unconsumed_tail, 512 * 1024) if (dec.unconsumed_tail and rem > 0) else b""
+                if rem > 0:
+                    tail = await asyncio.to_thread(dec.flush)
+                    if to_skip > 0:
+                        tail = tail[to_skip:]
+                    if tail:
+                        await resp.write(tail[:rem])
         else:
             async for ch in _stream_parts(z_off + start, bytes_needed):
                 await resp.write(ch)
@@ -1345,6 +1318,56 @@ async def _hi_unwrap_stream_handler(request):
         pass
     return resp
 
+def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, limit: int = 60) -> list:
+    cfg = HTTP_INDEX_STATE.get("config") or {}
+    if not cfg.get("enabled", False):
+        return []
+    q = str(search_q or "").strip().lower()
+    seen = set()
+    metas = []
+    prefix = "httpidx_m" if req_type == "movie" else "httpidx_s"
+    for (_sid, rel_path), entry in list(_HI_ROOT_CACHE.items()):
+        low_p = str(rel_path or "").lower()
+        is_series_path = any(k in low_p for k in ("/tv", "/series", "/drama", "/kdrama", "/asiandrama"))
+        if (req_type == "series") != is_series_path and "/anime" not in low_p:
+            continue
+        for nt, items in (entry.get("by_title") or {}).items():
+            if not nt or nt in seen:
+                continue
+            yr, raw_name, _url = items[0]
+            disp = _hi_html.unescape(raw_name).rstrip("/")
+            if q and q not in nt and q not in disp.lower():
+                continue
+            seen.add(nt)
+            cid = f"{prefix}:{hashlib.md5(f'{nt}:{yr or 0}'.encode()).hexdigest()[:12]}"
+            _HI_ID_CACHE.set(f"{req_type}::{cid}", {
+                "fetched_at": time.time(),
+                "title": disp,
+                "year": int(yr) if yr else None,
+                "alts": [],
+            })
+            metas.append({
+                "id": cid,
+                "type": req_type,
+                "name": disp,
+                "releaseInfo": str(yr) if yr else None,
+                "description": f"HTTP Index • {rel_path}",
+            })
+    metas.sort(key=lambda m: m["name"].lower())
+    return [{k: v for k, v in m.items() if v is not None} for m in metas[skip:skip + limit]]
+
+
+def http_index_get_meta(req_type: str, raw_id: str) -> dict:
+    cached = _HI_ID_CACHE.get(f"{req_type}::{raw_id}")
+    if not cached:
+        return {}
+    return {
+        "id": raw_id,
+        "type": req_type,
+        "name": cached.get("title") or raw_id,
+        "releaseInfo": str(cached["year"]) if cached.get("year") else None,
+        "description": "HTTP Open-Directory Index Item",
+    }
 
 def register_http_index_routes(app_web):
     app_web.router.add_route("*", "/stremio/{secret}/http-unwrap/{token}/{fname:.*}", _hi_unwrap_stream_handler)
