@@ -58,7 +58,14 @@ _HI_TR_ENTRY_RE = re.compile(
 _HI_HREF_FALLBACK_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"[^>]*>([^<]+)</a>', re.I)
 _HI_YEAR_TAIL_RE = re.compile(r"[\s._-]*[\(\[](19\d\d|20\d\d)[\)\]]\s*$")
 _HI_SEASON_DIR_RE = re.compile(r"(?:^|[\s._-])(?:season|s|series|cour)[\s._-]*0*(\d{1,2})(?:\b|$)", re.I)
+_HI_DRIVE_MOUNT_RE = re.compile(r"^/(\d+:)/?$")
+_HI_SERIES_HINT_RE = re.compile(r"(?:series|show|drama|tv|anime|kdrama|asiandrama|season)", re.I)
+_HI_COLLECTION_HINT_RE = re.compile(r"(?:collection|anthology|trilogy|quadrilogy|octalogy|pentalogy|vol|volume|pack|set)\b", re.I)
 
+
+def _hi_is_global_root(paths: list) -> bool:
+    cleaned = {str(p or "").strip().lower() for p in (paths or []) if str(p or "").strip()}
+    return not cleaned or cleaned <= {"/", "/0:/", "0:/"}
 
 def _hi_norm_title(text: str) -> str:
     s = _hi_html.unescape(str(text or "")).strip()
@@ -255,10 +262,35 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
         parsed_rows = _hi_parse_directory_rows(raw_html, effective_url)
         del raw_html  # Release large HTML buffer immediately
 
+        # If a root/drive page only lists drive mounts (e.g. /0:/) or 1 wrapper folder, follow it once
+        norm_rel = "/" + rel_path.strip("/") + ("/" if rel_path.strip("/") else "")
+        if norm_rel == "//":
+            norm_rel = "/"
+        dir_rows = [r for r in parsed_rows if r[2]]
+        file_rows = [r for r in parsed_rows if not r[2] and _hi_is_video_name(r[0])]
+        if not file_rows and len(dir_rows) <= 2:
+            for d_name, d_url, _is_d, _sz in dir_rows:
+                d_path = urlparse(d_url).path
+                if _HI_DRIVE_MOUNT_RE.match(d_path) or (norm_rel == "/" and len(dir_rows) == 1):
+                    try:
+                        sub_html, sub_eff = await _hi_fetch_html(
+                            d_url, timeout_sec=35, extra_headers=_hi_source_headers(source)
+                        )
+                        sub_parsed = _hi_parse_directory_rows(sub_html, sub_eff)
+                        del sub_html
+                        if len(sub_parsed) > len(parsed_rows):
+                            parsed_rows = sub_parsed
+                            effective_url = sub_eff
+                            break
+                    except Exception:
+                        continue
+
         by_title = {}
         root_files = []
+        sub_dirs_index = []
         for name, full_url, is_dir, size_b in parsed_rows:
             if is_dir:
+                sub_dirs_index.append((name, full_url))
                 nt, yr = _hi_split_name_year(name)
                 if nt:
                     by_title.setdefault(nt, []).append((yr or 0, name, full_url))
@@ -278,6 +310,7 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
             "entries": len(parsed_rows),
             "by_title": by_title,
             "files": root_files,
+            "subdirs": sub_dirs_index[:80],
         }
         _HI_ROOT_CACHE[key] = entry
         gc.collect()
@@ -641,16 +674,36 @@ async def _hi_collect_source_files(
     ep_filter=None,
 ) -> list:
     """Returns list of dicts: {source_name, proxied_override, filename, url, size_bytes, folder_path}."""
-    paths = source.get("movie_paths") or ["/movies/"] if req_type == "movie" else source.get("series_paths") or ["/tvs/"]
+    raw_paths = source.get("movie_paths") or ["/movies/"] if req_type == "movie" else source.get("series_paths") or ["/tvs/"]
+    global_mode = _hi_is_global_root(raw_paths)
+    paths = ["/"] if global_mode else raw_paths
     found = []
     seen_urls = set()
+    expanded_roots = set()
 
-    async def _scan_path(rel_path: str):
+    async def _scan_path(rel_path: str, allow_expand: bool = True):
         try:
             idx = await _hi_get_root_index(source, rel_path, force=False)
         except Exception as exc:
             logger.debug(f"[HttpIndex] Failed loading {source.get('name')} {rel_path}: {exc}")
             return
+
+        # In global mode (or when a configured path is a category/drive shell with 0 direct matches),
+        # fan out into its indexed subdirectories once (capped for latency).
+        if allow_expand and (global_mode or (not idx.get("files") and not _hi_match_root_dirs(idx, norm_titles, year=year, is_series=(req_type != "movie")))):
+            subdirs = idx.get("subdirs") or []
+            if subdirs and rel_path not in expanded_roots:
+                expanded_roots.add(rel_path)
+                filtered_subs = []
+                for s_name, s_url in subdirs:
+                    s_low = s_name.lower()
+                    if req_type == "movie" and _HI_SERIES_HINT_RE.search(s_low) and "movie" not in s_low:
+                        continue
+                    filtered_subs.append((s_name, s_url))
+                cap = 20 if global_mode else 8
+                for s_name, s_url in filtered_subs[:cap]:
+                    s_path = urlparse(s_url).path or "/"
+                    await _scan_path(s_path, allow_expand=False)
 
         # 1. Check loose root-level video files (e.g. files placed directly in /movies/)
         for f_nt, f_yr, fname, furl, fsz in idx.get("files") or []:
@@ -714,8 +767,12 @@ async def _hi_collect_source_files(
                     sub_rows = await _hi_get_subdir_rows(surl, source=source)
                 except Exception:
                     continue
+                nested_dirs = []
                 for fname, furl, is_dir, fsz in sub_rows:
-                    if is_dir or not _hi_is_video_name(fname) or furl in seen_urls:
+                    if is_dir:
+                        nested_dirs.append((fname, furl))
+                        continue
+                    if not _hi_is_video_name(fname) or furl in seen_urls:
                         continue
                     if req_type != "movie" and ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
                         continue
@@ -730,7 +787,29 @@ async def _hi_collect_source_files(
                         "folder_path": f"{rel_path.strip('/')}/{dir_name}/{sname}",
                     })
 
-    await asyncio.gather(*(_scan_path(p) for p in paths), return_exceptions=True)
+                if not found and nested_dirs:
+                    for n_name, n_url in nested_dirs[:4]:
+                        try:
+                            n_rows = await _hi_get_subdir_rows(n_url, source=source)
+                        except Exception:
+                            continue
+                        for fname, furl, is_dir, fsz in n_rows:
+                            if is_dir or not _hi_is_video_name(fname) or furl in seen_urls:
+                                continue
+                            if req_type != "movie" and ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
+                                continue
+                            seen_urls.add(furl)
+                            found.append({
+                                "source_id": source.get("id"),
+                                "source_name": source.get("name") or "HTTP Index",
+                                "proxied_override": source.get("proxied_playback"),
+                                "filename": fname,
+                                "url": furl,
+                                "size_bytes": fsz,
+                                "folder_path": f"{rel_path.strip('/')}/{dir_name}/{sname}/{n_name}",
+                            })
+
+    await asyncio.gather(*(_scan_path(p, allow_expand=True) for p in paths), return_exceptions=True)
     if not found:
         return []
 
