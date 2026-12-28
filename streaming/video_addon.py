@@ -19,6 +19,7 @@ import sys
 import time
 import unicodedata
 from collections import OrderedDict
+from contextlib import aclosing
 from difflib import SequenceMatcher
 try:
     from rapidfuzz import fuzz as _v_rfuzz
@@ -2368,9 +2369,14 @@ def _v_rebuild_webdav_tree():
         new_map[full_norm] = tid
         new_map.setdefault(final_fname.lower(), tid)
 
-    VIDEO_WEBDAV_MAP.clear(); VIDEO_WEBDAV_MAP.update(new_map)
-    VIDEO_WEBDAV_TREE.clear(); VIDEO_WEBDAV_TREE.update(new_tree)
-    VIDEO_WEBDAV_DIR_LOOKUP.clear(); VIDEO_WEBDAV_DIR_LOOKUP.update(new_dir_lookup)
+    def _swap(target, fresh):
+        target.update(fresh)
+        for k in list(target.keys() - fresh.keys()):
+            target.pop(k, None)
+
+    _swap(VIDEO_WEBDAV_MAP, new_map)
+    _swap(VIDEO_WEBDAV_TREE, new_tree)
+    _swap(VIDEO_WEBDAV_DIR_LOOKUP, new_dir_lookup)
 
 def _v_normalize_lookup_id(raw_id: str) -> str:
     s = str(raw_id or "").strip()
@@ -2442,13 +2448,17 @@ def _v_sync_memory_structures():
     VIDEO_BY_ID.update(new_by_id)
     for stale_k in list(VIDEO_BY_ID.keys() - new_by_id.keys()):
         VIDEO_BY_ID.pop(stale_k, None)
-    VIDEO_BY_CANONICAL.clear(); VIDEO_BY_CANONICAL.update(new_by_canonical)
+    VIDEO_BY_CANONICAL.update(new_by_canonical)
+    for stale_k in list(VIDEO_BY_CANONICAL.keys() - new_by_canonical.keys()):
+        VIDEO_BY_CANONICAL.pop(stale_k, None)
     VIDEO_INDEXED_ZIP_MSGS.clear(); VIDEO_INDEXED_ZIP_MSGS.update(new_zip_msgs)
     VIDEO_INDEXED_SPLIT_MSGS.clear(); VIDEO_INDEXED_SPLIT_MSGS.update(new_split_msgs)
     VIDEO_SUB_BY_ID.update(new_sub_by_id)
     for stale_k in list(VIDEO_SUB_BY_ID.keys() - new_sub_by_id.keys()):
         VIDEO_SUB_BY_ID.pop(stale_k, None)
-    VIDEO_SUBS_BY_CANONICAL.clear(); VIDEO_SUBS_BY_CANONICAL.update(new_subs_by_canonical)
+    VIDEO_SUBS_BY_CANONICAL.update(new_subs_by_canonical)
+    for stale_k in list(VIDEO_SUBS_BY_CANONICAL.keys() - new_subs_by_canonical.keys()):
+        VIDEO_SUBS_BY_CANONICAL.pop(stale_k, None)
     _v_rebuild_webdav_tree()
 
 # ------------------------------------------------------------------------------
@@ -3365,12 +3375,14 @@ async def _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallbac
     buf = bytearray()
     pool, _ = await _get_working_tg_pool(owner_id, chat_id, int(parts_map[0]["msg_id"]))
     primary = pool[0] if pool else fallback_client
-    async for chunk in parallel_stream_generator(primary, chat_id, parts_map, off, end - off, valid_pool=pool):
-        buf.extend(chunk)
-        if len(buf) >= length:
-            break
+    async with aclosing(
+        parallel_stream_generator(primary, chat_id, parts_map, off, end - off, valid_pool=pool)
+    ) as stream:
+        async for chunk in stream:
+            buf.extend(chunk)
+            if len(buf) >= length:
+                break
     return bytes(buf[:length])
-
 
 async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto"):
     if not _v_is_zip_message(msg):
