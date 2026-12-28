@@ -68,7 +68,26 @@ _TG_TRANSIENT_ERRORS = (
 )
 _TG_WZ_CHUNK = 1024 * 1024  # Exact 1 MiB chunk size yielded by wzgram client.stream_media()
 _TG_WZ_ACTIVE = {}          # id(client) -> active wzgram stream_media() transfers
-_TG_WZ_POOL_SEMS = {}       # pool_key -> asyncio.Semaphore
+_TG_WZ_WAKE = None
+
+
+def _get_wz_wake():
+    global _TG_WZ_WAKE
+    if _TG_WZ_WAKE is None:
+        _TG_WZ_WAKE = asyncio.Event()
+    return _TG_WZ_WAKE
+
+
+def _release_wz_slot(cid):
+    if cid is None:
+        return
+    rem = _TG_WZ_ACTIVE.get(cid, 1) - 1
+    if rem <= 0:
+        _TG_WZ_ACTIVE.pop(cid, None)
+    else:
+        _TG_WZ_ACTIVE[cid] = rem
+    if _TG_WZ_WAKE is not None:
+        _TG_WZ_WAKE.set()
 
 _TG_MEDIA_SESSION_LOCKS = {}
 _TG_CDN_SESSIONS = {}
@@ -547,6 +566,7 @@ async def _wzgram_stream_generator(
         return
 
     n_bots = len(working_pool)
+    per_bot_cap = max(1, int(os.environ.get("TG_MAX_WZ_PER_BOT", "2") or 2))
     access_err_tokens = ("CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID", "USER_NOT_PARTICIPANT")
     idle_timeout = max(20.0, float(os.environ.get("STREAM_IDLE_TIMEOUT", "60") or 60))
 
@@ -566,9 +586,10 @@ async def _wzgram_stream_generator(
             cid = id(working_pool[i])
             cooling = 1 if _TG_BOT_COOLDOWN.get(cid, 0.0) > now else 0
             active = _TG_WZ_ACTIVE.get(cid, 0)
+            over_cap = 1 if active >= per_bot_cap else 0
             bot_dc = _TG_CLIENT_DC_MAP.get(cid)
             dc_mismatch = 0 if (target_dc is None or bot_dc == target_dc) else 1
-            return (cooling, active, dc_mismatch, (i + rr) % n_bots)
+            return (cooling, over_cap, active, dc_mismatch, (i + rr) % n_bots)
 
         return min(candidates, key=_score)
 
@@ -576,21 +597,18 @@ async def _wzgram_stream_generator(
 
     def _acquire_bot(bot_idx):
         nonlocal active_cid
-        if active_cid is not None:
-            rem = _TG_WZ_ACTIVE.get(active_cid, 1) - 1
-            if rem <= 0:
-                _TG_WZ_ACTIVE.pop(active_cid, None)
-            else:
-                _TG_WZ_ACTIVE[active_cid] = rem
+        _release_wz_slot(active_cid)
         cid = id(working_pool[bot_idx])
         _TG_WZ_ACTIVE[cid] = _TG_WZ_ACTIVE.get(cid, 0) + 1
         active_cid = cid
         return working_pool[bot_idx], cid
 
-    pool_key = tuple(sorted(id(c) for c in working_pool))
-    per_bot_cap = max(1, int(os.environ.get("TG_MAX_WZ_PER_BOT", "2") or 2))
-    pool_sem = _TG_WZ_POOL_SEMS.setdefault(pool_key, asyncio.Semaphore(max(2, n_bots * per_bot_cap)))
-    await pool_sem.acquire()
+    wake = _get_wz_wake()
+    while not any(_TG_WZ_ACTIVE.get(id(c), 0) < per_bot_cap for c in working_pool):
+        wake.clear()
+        if any(_TG_WZ_ACTIVE.get(id(c), 0) < per_bot_cap for c in working_pool):
+            break
+        await wake.wait()
     try:
         cur_bot_idx = _pick_wz_bot(set(), part_slices[0][0])
         client, cid = _acquire_bot(cur_bot_idx)
@@ -642,7 +660,11 @@ async def _wzgram_stream_generator(
                                 sent_this_try += clen
                                 cur_off += clen
                                 cur_rem -= clen
-                    # Reached natural EOF of this part (either satisfied or file shorter than expected)
+                    if cur_rem > 0:
+                        logger.warning(
+                            f"⚠️ [TG WZGRAM] Early EOF on bot={getattr(client, 'name', cur_bot_idx)} "
+                            f"chat={chat_id}#{part_msg_id}: {cur_rem} byte(s) short"
+                        )
                     break
                 except asyncio.CancelledError:
                     raise
@@ -707,14 +729,7 @@ async def _wzgram_stream_generator(
                         continue
                     raise
     finally:
-        pool_sem.release()
-        if active_cid is not None:
-            rem = _TG_WZ_ACTIVE.get(active_cid, 1) - 1
-            if rem <= 0:
-                _TG_WZ_ACTIVE.pop(active_cid, None)
-            else:
-                _TG_WZ_ACTIVE[active_cid] = rem
-
+        _release_wz_slot(active_cid)
 
 async def parallel_stream_generator(
     fallback_client,
