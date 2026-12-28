@@ -5,6 +5,7 @@ import asyncio
 import re
 from pathlib import Path
 from collections import defaultdict, OrderedDict
+from contextlib import aclosing
 from urllib.parse import quote, unquote
 from aiohttp import web
 
@@ -17,7 +18,7 @@ async def partial_download_tg(client, message, file_path, limit_mb=15, user_id=0
 
     if file_size <= limit_bytes:
         if "hyper_download_media" in globals():
-            await hyper_download_media(client, message, file_name=str(file_path), user_id=user_id)
+            await hyper_download_media(client, message, file_name=str(file_path), user_id=0)
         else:
             await client.download_media(message, file_name=str(file_path))
         return
@@ -51,8 +52,9 @@ async def partial_download_tg(client, message, file_path, limit_mb=15, user_id=0
     edge_chunks = min(edge_chunks, total_chunks // 2)
 
     with open(file_path, "wb") as f:
-        async for chunk in client.stream_media(message, limit=edge_chunks):
-            f.write(chunk)
+        async with aclosing(client.stream_media(message, limit=edge_chunks)) as stream:
+            async for chunk in stream:
+                f.write(chunk)
         if total_chunks > edge_chunks:
             offset_chunk = max(edge_chunks, total_chunks - edge_chunks)
             tail_limit = total_chunks - offset_chunk
@@ -60,8 +62,9 @@ async def partial_download_tg(client, message, file_path, limit_mb=15, user_id=0
                 f.seek(offset_chunk * chunk_size)
                 f.write(b'\0' * 1)
                 f.seek(offset_chunk * chunk_size)
-                async for chunk in client.stream_media(message, offset=offset_chunk, limit=tail_limit):
-                    f.write(chunk)
+                async with aclosing(client.stream_media(message, offset=offset_chunk, limit=tail_limit)) as tail_stream:
+                    async for chunk in tail_stream:
+                        f.write(chunk)
 
 async def _run_ffprobe_json(input_url, fast=True, extract_tags=False, req_headers=""):
     """Fast probe first; retry with a larger probe only when the small probe fails."""
@@ -121,6 +124,15 @@ def _tg_client_cache_name(client):
 
 async def _get_user_stream_client(user_id):
     """Return the single persistent user session used as Telegram streaming fallback."""
+    if "ensure_user_client" in globals():
+        try:
+            uc = await ensure_user_client(user_id)
+            if uc is not None:
+                return uc, False
+        except Exception as exc:
+            logger.warning(f"User streaming session start failed: {exc}")
+            return None, False
+
     uclient = USER_CLIENTS.get(user_id)
     if uclient and getattr(uclient, "is_connected", False):
         return uclient, False
@@ -164,9 +176,10 @@ async def _probe_tg_client(client, chat_id, msg_id):
                 if isinstance(chat_id, str) and not chat_id.lstrip('-').isdigit():
                     await client.resolve_peer(chat_id)
                     
-                # 🟢 FIX: Yield to the event loop to prevent blocking, and pace the API calls
-                async for _ in client.get_dialogs(limit=20):
-                    await asyncio.sleep(0.05)
+                # 🟢 FIX: Yield to the event loop to prevent blocking, and pace the API calls (users only)
+                if not getattr(getattr(client, "me", None), "is_bot", False):
+                    async for _ in client.get_dialogs(limit=20):
+                        await asyncio.sleep(0.05)
                     
                 await get_client_msg(client, chat_id, msg_id)
                 logger.info(f"✅ Client {getattr(client, 'name', 'session')} successfully resolved {chat_id} after scan.")
