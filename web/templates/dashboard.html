@@ -3585,6 +3585,18 @@
                                     <label>Series / Drama / Anime Paths</label>
                                     <input type="text" id="hi-add-spaths" data-no-i18n="1" value="/tvs/, /kdrama/, /asiandrama/, /misc/anime/">
                                 </div>
+                                <div class="input-group" style="margin-bottom: 0;">
+                                    <label>Auth Mode (Optional — Private Server)</label>
+                                    <select id="hi-add-auth-mode">
+                                        <option value="none">None (Public / Pre-Signed)</option>
+                                        <option value="bearer">Bearer Token</option>
+                                        <option value="basic">Basic Auth (user:pass)</option>
+                                    </select>
+                                </div>
+                                <div class="input-group" style="margin-bottom: 0;">
+                                    <label>Auth Token or user:pass (Optional)</label>
+                                    <input type="password" id="hi-add-auth-secret" data-no-i18n="1" autocomplete="new-password" placeholder="token or username:password">
+                                </div>
                             </div>
                             <button type="button" class="primary-btn" style="margin-top: 12px;" onclick="addHttpIndexSource()">➕ Add Index Source</button>
                         </div>
@@ -13520,6 +13532,7 @@
                             <div class="srv-chips">
                                 <span class="srv-chip">🎬 ${_escHtml(mpaths || '-')}</span>
                                 <span class="srv-chip purple">📺 ${_escHtml(spaths || '-')}</span>
+                                ${s.auth_set && s.auth_mode !== 'none' ? `<span class="srv-chip ok">🔐 ${_escHtml(s.auth_mode.toUpperCase())}</span>` : ''}
                             </div>
                             <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px;">
                                 <button type="button" class="srv-refresh-btn" onclick="refreshHttpIndexCache('${sid}')">⚡ Warm Cache</button>
@@ -13547,6 +13560,21 @@
                                     <div class="input-group" style="margin-bottom: 0;">
                                         <label>Series Paths</label>
                                         <input type="text" id="hi-ed-sp-${sid}" data-no-i18n="1" value="${_escHtml(spaths)}">
+                                    </div>
+                                    <div class="input-group" style="margin-bottom: 0;">
+                                        <label>Auth Mode</label>
+                                        <select id="hi-ed-amode-${sid}">
+                                            <option value="none" ${(s.auth_mode || 'none') === 'none' ? 'selected' : ''}>None</option>
+                                            <option value="bearer" ${s.auth_mode === 'bearer' ? 'selected' : ''}>Bearer Token</option>
+                                            <option value="basic" ${s.auth_mode === 'basic' ? 'selected' : ''}>Basic Auth (user:pass)</option>
+                                        </select>
+                                    </div>
+                                    <div class="input-group" style="margin-bottom: 0;">
+                                        <label>Auth Credential ${s.auth_set ? '✅ Saved' : '(Optional)'}</label>
+                                        <div class="srv-inline-row">
+                                            <input type="password" id="hi-ed-asec-${sid}" data-no-i18n="1" autocomplete="new-password" placeholder="Leave blank to keep saved">
+                                            ${s.auth_set ? `<button type="button" class="task-kill srv-inline-btn" onclick="updateHttpIndexSource('${sid}', { clear_auth: true })">🗑️</button>` : ''}
+                                        </div>
                                     </div>
                                 </div>
                                 <button type="button" class="primary-btn" style="margin-top: 10px; padding: 10px;" onclick="saveHttpIndexSourceEdit('${sid}')">💾 Save Source</button>
@@ -13583,6 +13611,8 @@
                 mirror_urls: (document.getElementById('hi-add-mirrors')?.value || '').trim(),
                 movie_paths: (document.getElementById('hi-add-mpaths')?.value || '/movies/').trim(),
                 series_paths: (document.getElementById('hi-add-spaths')?.value || '/tvs/').trim(),
+                auth_mode: document.getElementById('hi-add-auth-mode')?.value || 'none',
+                auth_secret: (document.getElementById('hi-add-auth-secret')?.value || '').trim(),
             };
             try {
                 const res = await fetch('/api/http-index/sources/add', {
@@ -13593,6 +13623,8 @@
                 if (d.status === 'success') {
                     document.getElementById('hi-add-name').value = '';
                     document.getElementById('hi-add-url').value = '';
+                    if (document.getElementById('hi-add-auth-mode')) document.getElementById('hi-add-auth-mode').value = 'none';
+                    if (document.getElementById('hi-add-auth-secret')) document.getElementById('hi-add-auth-secret').value = '';
                     loadHttpIndexStatus();
                 }
             } catch (_) { showToast('Failed to add source.', 'error'); }
@@ -13610,13 +13642,17 @@
         }
 
         async function saveHttpIndexSourceEdit(sid) {
-            await updateHttpIndexSource(sid, {
+            const payload = {
                 name: (document.getElementById(`hi-ed-name-${sid}`)?.value || '').trim(),
                 base_url: (document.getElementById(`hi-ed-url-${sid}`)?.value || '').trim(),
                 mirror_urls: (document.getElementById(`hi-ed-mirrors-${sid}`)?.value || '').trim(),
                 movie_paths: (document.getElementById(`hi-ed-mp-${sid}`)?.value || '').trim(),
                 series_paths: (document.getElementById(`hi-ed-sp-${sid}`)?.value || '').trim(),
-            });
+                auth_mode: document.getElementById(`hi-ed-amode-${sid}`)?.value || 'none',
+            };
+            const sec = (document.getElementById(`hi-ed-asec-${sid}`)?.value || '').trim();
+            if (sec) payload.auth_secret = sec;
+            await updateHttpIndexSource(sid, payload);
         }
 
         async function deleteHttpIndexSource(sid) {
