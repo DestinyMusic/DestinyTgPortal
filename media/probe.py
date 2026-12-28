@@ -177,84 +177,75 @@ async def _probe_tg_client(client, chat_id, msg_id):
         return None
 
 async def _get_working_tg_pool(user_id, chat_id, msg_id, fallback_client=None, pool_type='stream'):
-    """Return accessible bot clients with smart borrowing if the other pool is idle."""
-    
-    # 1. 🟢 Detect if the "other" side of the bot is currently busy doing work
-    is_streaming_active = any(str(s.get("user_id", "")) == str(user_id) for s in GLOBAL_NETWORK_STATS.get("active", {}).values())
-    is_tasks_active = len(ACTIVE_PROCESSES.get(user_id, {})) > 0
-    
-    can_borrow = False
-    if pool_type == 'stream':
-        can_borrow = not is_tasks_active # Stream can borrow if tasks are idle
-    else:
-        can_borrow = not is_streaming_active # Tasks can borrow if stream is idle
-
-    # 2. 🟢 Add 'can_borrow' to the cache key! 
-    # If a task suddenly starts, this key changes, instantly releasing the borrowed bots!
-    key = (user_id, chat_id, int(msg_id), pool_type, can_borrow)
+    """Return accessible primary bots; only fall back to the secondary pool if none work."""
+    key = (user_id, chat_id, int(msg_id), pool_type)
     cached = TG_ACCESS_CACHE.get(key)
     now = time.time()
-    
+
     if cached and cached[1] > now:
         pool = [c for c in cached[0] if getattr(c, "is_connected", True)]
-        if pool: return pool, False
+        if pool:
+            return pool, False
 
     lock = TG_ACCESS_LOCKS[key]
     async with lock:
         cached = TG_ACCESS_CACHE.get(key)
         if cached and cached[1] > time.time():
             pool = [c for c in cached[0] if getattr(c, "is_connected", True)]
-            if pool: return pool, False
+            if pool:
+                return pool, False
 
         primary_pool = list(USER_STREAM_BOTS.get(user_id, [])) if pool_type == 'stream' else list(USER_TASK_BOTS.get(user_id, []))
         secondary_pool = list(USER_TASK_BOTS.get(user_id, [])) if pool_type == 'stream' else list(USER_STREAM_BOTS.get(user_id, []))
-        
-        candidates = []
         seen = set()
-        
-        # 3. 🟢 Always load your primary assigned bots first
-        for client in primary_pool:
-            if client is None: continue
-            if not getattr(client, "is_connected", False):
-                try: await client.connect()
-                except Exception: continue
-            marker = _tg_client_cache_name(client)
-            if marker in seen: continue
-            seen.add(marker)
-            candidates.append(client)
-            
-        # 4. 🟢 ONLY load the secondary bots if they are completely free, OR if you have zero primary bots configured
-        if can_borrow or len(primary_pool) == 0:
-            for client in secondary_pool:
-                if client is None: continue
+
+        async def _probe_pool(clients):
+            candidates = []
+            for client in clients:
+                if client is None:
+                    continue
                 if not getattr(client, "is_connected", False):
-                    try: await client.connect()
-                    except Exception: continue
+                    try:
+                        await client.connect()
+                    except Exception:
+                        continue
                 marker = _tg_client_cache_name(client)
-                if marker in seen: continue
+                if marker in seen:
+                    continue
                 seen.add(marker)
                 candidates.append(client)
 
-        pool = []
-        if candidates:
+            if not candidates:
+                return []
+
             results = await asyncio.gather(
-                # 🟢 FIX: Increased timeout to 20s. If a bot needs to fetch dialogs, 
-                # it needs enough time to finish before being marked as 'failed'.
+                # Increased timeout to 20s so bots that fetch dialogs can finish before timing out.
                 *[asyncio.wait_for(_probe_tg_client(c, chat_id, msg_id), timeout=20.0) for c in candidates],
                 return_exceptions=True,
             )
-            for result in results:
-                if result is not None and not isinstance(result, Exception):
-                    pool.append(result)
+            return [r for r in results if r is not None and not isinstance(r, Exception)]
 
-        if pool:
-            TG_ACCESS_CACHE[key] = (pool, time.time() + TG_ACCESS_CACHE_TTL)
-            return pool, False
+        # 1. Try primary pool alone first (keeps cold Task Bots out of active streams)
+        primary_ok = await _probe_pool(primary_pool)
+        if primary_ok:
+            TG_ACCESS_CACHE[key] = (primary_ok, time.time() + TG_ACCESS_CACHE_TTL)
+            return primary_ok, False
 
-        # 5. 🟢 Only block the User Session fallback if AT LEAST ONE bot pool was configured
+        # 2. Only fall back to secondary pool if primary is empty or has no access
+        secondary_ok = await _probe_pool(secondary_pool)
+        if secondary_ok:
+            fallback_ttl = 60 if primary_pool else TG_ACCESS_CACHE_TTL
+            logger.info(
+                f"[TGPool] Primary '{pool_type}' pool unavailable for {chat_id}; "
+                f"falling back to secondary pool ({len(secondary_ok)} bot(s))."
+            )
+            TG_ACCESS_CACHE[key] = (secondary_ok, time.time() + fallback_ttl)
+            return secondary_ok, False
+
+        # 3. Block User Session fallback if at least one bot pool is configured
         if primary_pool or secondary_pool:
-             logger.warning(f"All worker bots failed to access {chat_id}. Blocking fallback to prevent User Session FloodWaits.")
-             return [], False
+            logger.warning(f"All worker bots failed to access {chat_id}. Blocking fallback to prevent User Session FloodWaits.")
+            return [], False
 
         if fallback_client is not None and getattr(fallback_client, "is_connected", False):
             user_client = fallback_client
