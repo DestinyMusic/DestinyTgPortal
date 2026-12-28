@@ -5163,7 +5163,7 @@ async def _v_meta_handler(request):
     req_type = request.match_info.get("type", "movie")
     raw_id = unquote(request.match_info.get("id", "")).replace(".json", "")
     if raw_id.startswith("httpidx_") and "http_index_get_meta" in globals():
-        m_obj = http_index_get_meta(req_type, raw_id)
+        m_obj = await http_index_get_meta(req_type, raw_id)
         return web.json_response({"meta": {k: v for k, v in m_obj.items() if v is not None}}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
 
     lookup_id = _v_normalize_lookup_id(raw_id)
