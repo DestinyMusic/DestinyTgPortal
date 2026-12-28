@@ -2,11 +2,12 @@
 # --- ON-DEMAND HTTP OPEN-DIRECTORY STREAMING ENGINE (0% VPS BANDWIDTH) ---
 # ==============================================================================
 import asyncio
+import base64
 import gc
+import hashlib
 import html as _hi_html
 import re
 import time
-import hashlib
 import unicodedata
 import uuid
 from urllib.parse import quote, unquote, urljoin, urlparse, urlsplit, urlunsplit
@@ -44,6 +45,7 @@ _HI_SUBDIR_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
 _HI_ID_CACHE = _VideoLRU(250 if _V_LOW_RAM else 600)
 _HI_UNWRAP_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
 _HI_PROXY_REGISTRY = _VideoLRU(80 if _V_LOW_RAM else 200)
+_HI_META_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
 
 _HI_SUBDIR_TTL_SEC = 1800
 _HI_ID_TTL_SEC = 86400
@@ -125,14 +127,20 @@ def _hi_clean_urls(raw) -> list:
 
 
 async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = None) -> tuple:
-    """Fetches standard/authorized directory HTML and fails fast on interactive verification pages."""
+    """Fetches standard/authorized directory HTML; fails fast on challenges, retries CF Worker on plain 403s."""
     sess = await _video_http()
     headers = {
         "User-Agent": "DestinyTG-HttpIndex/1.0",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
+    has_auth = False
     if isinstance(extra_headers, dict):
-        headers.update({str(k): str(v) for k, v in extra_headers.items() if k and v})
+        for k, v in extra_headers.items():
+            if k and v:
+                ks = str(k).strip()
+                headers[ks] = str(v)
+                if ks.lower() == "authorization":
+                    has_auth = True
 
     async with sess.get(
         url,
@@ -144,9 +152,40 @@ async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = 
         if resp.status == 200:
             return body, str(resp.url)
         cf_mitigated = str(resp.headers.get("cf-mitigated") or "").lower()
-        if cf_mitigated == "challenge" or "just a moment..." in body[:600].lower():
+        low_head = body[:900].lower()
+        if cf_mitigated == "challenge" or "just a moment..." in low_head or "performing security verification" in low_head:
             raise RuntimeError(f"Host requires interactive browser verification (HTTP {resp.status}) for {url}")
-        raise RuntimeError(f"HTTP {resp.status} for {url}")
+        last_status = resp.status
+
+    if last_status == 403 and not has_auth:
+        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        if wp is not None:
+            cf_u = wp.build_http_stream_url(
+                target_url=url,
+                filename="index.html",
+                mime="text/html",
+                file_size=0,
+                feature="direct_stream",
+                ttl=300,
+                count_dispatch=False,
+            )
+            if cf_u:
+                async with sess.get(
+                    cf_u,
+                    headers={"User-Agent": "DestinyTG-HttpIndex/1.0"},
+                    allow_redirects=True,
+                    timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10),
+                ) as cresp:
+                    cbody = await cresp.text(errors="ignore")
+                    if cresp.status == 200 and ("data-entry" in cbody or "<a " in cbody):
+                        return cbody, url
+                    cf_mit = str(cresp.headers.get("cf-mitigated") or "").lower()
+                    clow = cbody[:900].lower()
+                    if cf_mit == "challenge" or "just a moment..." in clow or "performing security verification" in clow:
+                        raise RuntimeError(f"Host requires interactive browser verification (HTTP {cresp.status}) for {url}")
+                    last_status = cresp.status
+
+    raise RuntimeError(f"HTTP {last_status} for {url}")
 
 def _hi_parse_directory_rows(raw_html: str, page_url: str) -> list:
     """
@@ -203,7 +242,9 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
         for cand_base in candidates:
             target_url = urljoin(cand_base + "/", rel_path.lstrip("/"))
             try:
-                raw_html, effective_url = await _hi_fetch_html(target_url, timeout_sec=35)
+                raw_html, effective_url = await _hi_fetch_html(
+                    target_url, timeout_sec=35, extra_headers=_hi_source_headers(source)
+                )
                 break
             except Exception as exc:
                 last_err = exc
@@ -244,15 +285,16 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
         return entry
 
 
-async def _hi_get_subdir_rows(dir_url: str, force: bool = False) -> list:
+async def _hi_get_subdir_rows(dir_url: str, force: bool = False, source: dict = None) -> list:
     cached = _HI_SUBDIR_CACHE.get(dir_url)
     if not force and cached and (time.time() - cached["fetched_at"]) < _HI_SUBDIR_TTL_SEC:
         return cached["rows"]
-    raw_html, effective_url = await _hi_fetch_html(dir_url, timeout_sec=12)
+    raw_html, effective_url = await _hi_fetch_html(
+        dir_url, timeout_sec=12, extra_headers=_hi_source_headers(source)
+    )
     rows = _hi_parse_directory_rows(raw_html, effective_url)
     _HI_SUBDIR_CACHE.set(dir_url, {"fetched_at": time.time(), "rows": rows})
     return rows
-
 
 # ------------------------------------------------------------------------------
 # IMDb / TMDB / Kitsu / AniList ID -> Title & Year Resolution
@@ -411,18 +453,41 @@ def _hi_episode_matches(fname: str, season_filter: int, ep_filter: int) -> bool:
     return False
 
 
-def _hi_http_headers(url: str, extra: dict = None) -> dict:
-    o = urlparse(url)
-    h = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        "Referer": f"{o.scheme}://{o.netloc}/",
-    }
+def _hi_get_source_by_id(source_id: str):
+    if not source_id:
+        return None
+    sources = (HTTP_INDEX_STATE.get("config") or {}).get("sources") or []
+    return next((s for s in sources if str(s.get("id")) == str(source_id)), None)
+
+
+def _hi_source_headers(source: dict = None, extra: dict = None) -> dict:
+    h = {}
+    mode = str((source or {}).get("auth_mode") or "none").strip().lower()
+    secret = str((source or {}).get("auth_secret") or "").strip()
+    if secret:
+        if mode == "bearer":
+            h["Authorization"] = f"Bearer {secret}"
+        elif mode == "basic":
+            tok = base64.b64encode(secret.encode("utf-8")).decode("ascii")
+            h["Authorization"] = f"Basic {tok}"
     if extra:
         h.update(extra)
     return h
 
 
-async def _hi_read_parts_range(parts_map: list, off: int, length: int) -> bytes:
+def _hi_http_headers(url: str, extra: dict = None, source: dict = None) -> dict:
+    o = urlparse(url)
+    h = {
+        "User-Agent": "DestinyTG-HttpIndex/1.0",
+        "Referer": f"{o.scheme}://{o.netloc}/",
+    }
+    if source:
+        h.update(_hi_source_headers(source))
+    if extra:
+        h.update(extra)
+    return h
+
+async def _hi_read_parts_range(parts_map: list, off: int, length: int, source: dict = None) -> bytes:
     if length <= 0 or off < 0 or not parts_map:
         return b""
     total_sz = int(parts_map[-1]["end"])
@@ -440,7 +505,7 @@ async def _hi_read_parts_range(parts_map: list, off: int, length: int) -> bytes:
         try:
             async with sess.get(
                 p["url"],
-                headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}),
+                headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}, source=source),
                 timeout=aiohttp.ClientTimeout(total=12, connect=6),
             ) as resp:
                 if resp.status in (200, 206):
@@ -468,11 +533,14 @@ async def _hi_unwrap_entry(entry: dict) -> list:
     if cached and (time.time() - cached["ts"]) < 21600:
         return cached["items"]
 
+    src = _hi_get_source_by_id(entry.get("source_id"))
     raw_size = int(entry.get("size_bytes") or 0)
     if raw_size <= 0 and not is_split:
         try:
             sess = await _video_http()
-            async with sess.head(entry["url"], headers=_hi_http_headers(entry["url"]), timeout=aiohttp.ClientTimeout(total=6)) as hr:
+            async with sess.head(
+                entry["url"], headers=_hi_http_headers(entry["url"], source=src), timeout=aiohttp.ClientTimeout(total=6)
+            ) as hr:
                 raw_size = int(hr.headers.get("Content-Length") or 0)
         except Exception:
             raw_size = 0
@@ -482,7 +550,7 @@ async def _hi_unwrap_entry(entry: dict) -> list:
     read_parts = parts_map or [{"url": entry["url"], "start": 0, "end": raw_size, "size": raw_size}]
 
     async def _h_read(off, length):
-        return await _hi_read_parts_range(read_parts, off, length)
+        return await _hi_read_parts_range(read_parts, off, length, source=src)
 
     out = []
     if is_zip:
@@ -519,6 +587,7 @@ async def _hi_unwrap_entry(entry: dict) -> list:
                     ebase = re.sub(r"(?i)\.iso$", f".{eext}", ebase)
             tok = hashlib.md5(f"{cache_key}:{idx}".encode()).hexdigest()[:16]
             spec = {
+                "source_id": entry.get("source_id"),
                 "parts": read_parts,
                 "size": esz,
                 "mime": VIDEO_EXT_TO_MIME.get(eext, "video/x-matroska"),
@@ -546,6 +615,7 @@ async def _hi_unwrap_entry(entry: dict) -> list:
         if e_off or e_slices or is_split:
             tok = hashlib.md5(f"{cache_key}:raw".encode()).hexdigest()[:16]
             spec = {
+                "source_id": entry.get("source_id"),
                 "parts": read_parts,
                 "size": e_sz,
                 "mime": VIDEO_EXT_TO_MIME.get(e_ext, "video/x-matroska"),
@@ -591,6 +661,7 @@ async def _hi_collect_source_files(
                     continue
                 seen_urls.add(furl)
                 found.append({
+                    "source_id": source.get("id"),
                     "source_name": source.get("name") or "HTTP Index",
                     "proxied_override": source.get("proxied_playback"),
                     "filename": fname,
@@ -603,7 +674,7 @@ async def _hi_collect_source_files(
         dirs = _hi_match_root_dirs(idx, norm_titles, year=year, is_series=(req_type != "movie"))
         for _yr, dir_name, dir_url in dirs:
             try:
-                rows = await _hi_get_subdir_rows(dir_url)
+                rows = await _hi_get_subdir_rows(dir_url, source=source)
             except Exception:
                 continue
 
@@ -616,6 +687,7 @@ async def _hi_collect_source_files(
                         continue
                     seen_urls.add(furl)
                     found.append({
+                        "source_id": source.get("id"),
                         "source_name": source.get("name") or "HTTP Index",
                         "proxied_override": source.get("proxied_playback"),
                         "filename": name,
@@ -639,7 +711,7 @@ async def _hi_collect_source_files(
 
             for sname, surl in target_subs[:3]:
                 try:
-                    sub_rows = await _hi_get_subdir_rows(surl)
+                    sub_rows = await _hi_get_subdir_rows(surl, source=source)
                 except Exception:
                     continue
                 for fname, furl, is_dir, fsz in sub_rows:
@@ -649,6 +721,7 @@ async def _hi_collect_source_files(
                         continue
                     seen_urls.add(furl)
                     found.append({
+                        "source_id": source.get("id"),
                         "source_name": source.get("name") or "HTTP Index",
                         "proxied_override": source.get("proxied_playback"),
                         "filename": fname,
@@ -797,9 +870,11 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
             },
         }
 
+    src = _hi_get_source_by_id(entry.get("source_id"))
+    auth_hdrs = _hi_source_headers(src)
     final_url = entry["url"]
     is_cf = False
-    if use_proxy:
+    if use_proxy and not auth_hdrs:
         wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
         if wp is not None:
             ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
@@ -835,12 +910,9 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
         "notWebReady": True if not is_cf else (not is_web_ready),
     }
     if not is_cf:
-        behavior_hints["proxyHeaders"] = {
-            "request": {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Referer": origin_referer,
-            }
-        }
+        req_hdrs = {"User-Agent": "DestinyTG-HttpIndex/1.0", "Referer": origin_referer}
+        req_hdrs.update(auth_hdrs)
+        behavior_hints["proxyHeaders"] = {"request": req_hdrs}
 
     return {
         "_rank": rank,
@@ -974,7 +1046,10 @@ async def _api_http_index_status(request):
                 src_entries += int(c.get("entries") or 0)
                 last_ts = max(last_ts, int(c.get("fetched_at") or 0))
         total_cached += src_entries
-        sources_view.append({**s, "cached_entries": src_entries, "cached_at": last_ts})
+        safe_s = {k: v for k, v in s.items() if k != "auth_secret"}
+        safe_s["auth_mode"] = str(s.get("auth_mode") or "none").lower()
+        safe_s["auth_set"] = bool(str(s.get("auth_secret") or "").strip())
+        sources_view.append({**safe_s, "cached_entries": src_entries, "cached_at": last_ts})
 
     return web.json_response({
         "status": "success",
@@ -1024,6 +1099,10 @@ async def _api_http_index_add_source(request):
         return web.json_response({"status": "error", "message": "Invalid Base URL."}, status=400)
 
     cfg = await db.get_http_index_config()
+    auth_mode = str(data.get("auth_mode") or "none").strip().lower()
+    if auth_mode not in ("none", "bearer", "basic"):
+        auth_mode = "none"
+    auth_secret = str(data.get("auth_secret") or "").strip() if auth_mode != "none" else ""
     src = {
         "id": f"idx_{uuid.uuid4().hex[:8]}",
         "name": str(data.get("name") or parsed.netloc).strip()[:48],
@@ -1033,6 +1112,8 @@ async def _api_http_index_add_source(request):
         "movie_paths": _hi_clean_paths(data.get("movie_paths") or ["/movies/"]),
         "series_paths": _hi_clean_paths(data.get("series_paths") or ["/tvs/"]),
         "proxied_playback": None,
+        "auth_mode": auth_mode,
+        "auth_secret": auth_secret,
     }
     cfg.setdefault("sources", []).append(src)
     await db.set_http_index_config(cfg)
@@ -1066,9 +1147,21 @@ async def _api_http_index_update_source(request):
     if "proxied_playback" in data:
         v = data["proxied_playback"]
         target["proxied_playback"] = None if (v is None or v == "" or v == "inherit") else bool(v)
+    if data.get("clear_auth"):
+        target["auth_mode"] = "none"
+        target.pop("auth_secret", None)
+    else:
+        if "auth_mode" in data:
+            am = str(data.get("auth_mode") or "none").strip().lower()
+            target["auth_mode"] = am if am in ("none", "bearer", "basic") else "none"
+            if target["auth_mode"] == "none":
+                target.pop("auth_secret", None)
+        if "auth_secret" in data and str(data.get("auth_secret") or "").strip():
+            target["auth_secret"] = str(data["auth_secret"]).strip()
 
     for k in [k for k in list(_HI_ROOT_CACHE.keys()) if k[0] == sid]:
         _HI_ROOT_CACHE.pop(k, None)
+    _HI_META_CACHE.clear()
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
     return web.json_response({"status": "success", "message": "HTTP Index source updated."})
@@ -1211,6 +1304,8 @@ async def _hi_unwrap_stream_handler(request):
     if request.method == "HEAD":
         return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
 
+    src = _hi_get_source_by_id(spec.get("source_id"))
+
     async def _stream_parts(p_off: int, p_len: int):
         sess = await _video_http()
         t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
@@ -1221,7 +1316,11 @@ async def _hi_unwrap_stream_handler(request):
                 continue
             sub_s = max(p_off, ps) - ps
             sub_e = min(p_end, pe) - ps - 1
-            async with sess.get(p["url"], headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}), timeout=t_out) as up:
+            async with sess.get(
+                p["url"],
+                headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}, source=src),
+                timeout=t_out,
+            ) as up:
                 if up.status >= 400:
                     raise RuntimeError(f"HTTP {up.status}")
                 async for ch in up.content.iter_chunked(256 * 1024):
@@ -1332,24 +1431,26 @@ def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, l
         if (req_type == "series") != is_series_path and "/anime" not in low_p:
             continue
         for nt, items in (entry.get("by_title") or {}).items():
-            if not nt or nt in seen:
+            yr, raw_name, url = items[0]
+            if not nt or nt in seen or url in seen:
                 continue
-            yr, raw_name, _url = items[0]
             disp = _hi_html.unescape(raw_name).rstrip("/")
-            if q and q not in nt and q not in disp.lower():
+            clean_disp = _HI_YEAR_TAIL_RE.sub("", disp).strip() or disp
+            if q and q not in nt and q not in clean_disp.lower():
                 continue
             seen.add(nt)
+            seen.add(url)
             cid = f"{prefix}:{hashlib.md5(f'{nt}:{yr or 0}'.encode()).hexdigest()[:12]}"
             _HI_ID_CACHE.set(f"{req_type}::{cid}", {
                 "fetched_at": time.time(),
-                "title": disp,
+                "title": clean_disp,
                 "year": int(yr) if yr else None,
-                "alts": [],
+                "alts": [nt] if _hi_norm_title(clean_disp) != nt else [],
             })
             metas.append({
                 "id": cid,
                 "type": req_type,
-                "name": disp,
+                "name": clean_disp,
                 "releaseInfo": str(yr) if yr else None,
                 "description": f"HTTP Index • {rel_path}",
             })
@@ -1357,17 +1458,120 @@ def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, l
     return [{k: v for k, v in m.items() if v is not None} for m in metas[skip:skip + limit]]
 
 
-def http_index_get_meta(req_type: str, raw_id: str) -> dict:
-    cached = _HI_ID_CACHE.get(f"{req_type}::{raw_id}")
-    if not cached:
+async def http_index_get_meta(req_type: str, raw_id: str) -> dict:
+    cache_key = f"{req_type}::{raw_id}"
+    cached_meta = _HI_META_CACHE.get(cache_key)
+    if cached_meta and (time.time() - cached_meta["ts"]) < _HI_SUBDIR_TTL_SEC:
+        return cached_meta["meta"]
+
+    id_info = _HI_ID_CACHE.get(cache_key)
+    if not id_info:
+        prefix = "httpidx_m" if req_type == "movie" else "httpidx_s"
+        for (_sid, rel_path), entry in list(_HI_ROOT_CACHE.items()):
+            low_p = str(rel_path or "").lower()
+            is_s = any(k in low_p for k in ("/tv", "/series", "/drama", "/kdrama", "/asiandrama"))
+            if (req_type == "series") != is_s and "/anime" not in low_p:
+                continue
+            for nt, items in (entry.get("by_title") or {}).items():
+                yr, raw_name, _url = items[0]
+                cand_id = f"{prefix}:{hashlib.md5(f'{nt}:{yr or 0}'.encode()).hexdigest()[:12]}"
+                if cand_id == raw_id:
+                    disp = _HI_YEAR_TAIL_RE.sub("", _hi_html.unescape(raw_name).rstrip("/")).strip()
+                    id_info = {
+                        "fetched_at": time.time(),
+                        "title": disp or nt,
+                        "year": int(yr) if yr else None,
+                        "alts": [nt] if _hi_norm_title(disp) != nt else [],
+                    }
+                    _HI_ID_CACHE.set(cache_key, id_info)
+                    break
+            if id_info:
+                break
+
+    if not id_info:
         return {}
-    return {
+
+    title = (id_info.get("title") or raw_id).strip()
+    yr = id_info.get("year")
+    meta = {
         "id": raw_id,
         "type": req_type,
-        "name": cached.get("title") or raw_id,
-        "releaseInfo": str(cached["year"]) if cached.get("year") else None,
+        "name": title,
+        "releaseInfo": str(yr) if yr else None,
         "description": "HTTP Open-Directory Index Item",
     }
+    if req_type != "series":
+        return meta
+
+    norm_titles = list(dict.fromkeys(
+        _hi_norm_title(t) for t in [title, *(id_info.get("alts") or [])] if _hi_norm_title(t)
+    ))
+    sources = [s for s in ((HTTP_INDEX_STATE.get("config") or {}).get("sources") or []) if s.get("enabled", True) and s.get("base_url")]
+    ep_map = {}
+
+    def _record_file(fname: str, hint_folder: str = ""):
+        p = _video_parse_release_info(fname, caption=hint_folder, source_category="series")
+        s_num = int(p.get("season") or 1)
+        if hint_folder:
+            sm = _HI_SEASON_DIR_RE.search(hint_folder)
+            if sm and not re.search(r"\bS0?\d{1,2}\b", fname, re.I):
+                s_num = int(sm.group(1))
+        e1 = int(p.get("episode") or 0)
+        if e1 <= 0:
+            return
+        e2 = max(e1, int(p.get("episode_end") or e1))
+        for ep_n in range(e1, min(e2, e1 + 200) + 1):
+            ep_map.setdefault((s_num, ep_n), fname)
+
+    async def _collect_episodes():
+        for src in sources:
+            for rel_path in (src.get("series_paths") or ["/tvs/"]):
+                idx = _HI_ROOT_CACHE.get((str(src["id"]), rel_path))
+                if not idx:
+                    continue
+                for f_nt, _f_yr, fname, _furl, _fsz in (idx.get("files") or []):
+                    if f_nt in norm_titles:
+                        _record_file(fname)
+                for _yr, _dname, dir_url in _hi_match_root_dirs(idx, norm_titles, year=yr, is_series=True):
+                    try:
+                        rows = await _hi_get_subdir_rows(dir_url, source=src)
+                    except Exception:
+                        continue
+                    sub_dirs = []
+                    for name, furl, is_dir, _sz in rows:
+                        if is_dir:
+                            sub_dirs.append((name, furl))
+                        elif _hi_is_video_name(name):
+                            _record_file(name)
+                    season_dirs = [x for x in sub_dirs if _HI_SEASON_DIR_RE.search(x[0])] or sub_dirs
+                    for sname, surl in season_dirs[:12]:
+                        try:
+                            srows = await _hi_get_subdir_rows(surl, source=src)
+                        except Exception:
+                            continue
+                        for fname, _furl, is_dir, _sz in srows:
+                            if not is_dir and _hi_is_video_name(fname):
+                                _record_file(fname, hint_folder=sname)
+
+    try:
+        await asyncio.wait_for(_collect_episodes(), timeout=10.0)
+    except Exception:
+        pass
+
+    if ep_map:
+        released = f"{int(yr)}-01-01T00:00:00Z" if yr else _v_dt.now(_v_tz.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        meta["videos"] = [
+            {
+                "id": f"{raw_id}:{s_num}:{e_num}",
+                "title": f"Episode {e_num}",
+                "season": s_num,
+                "episode": e_num,
+                "released": released,
+            }
+            for (s_num, e_num) in sorted(ep_map.keys())
+        ]
+        _HI_META_CACHE.set(cache_key, {"ts": time.time(), "meta": meta})
+    return meta
 
 def register_http_index_routes(app_web):
     app_web.router.add_route("*", "/stremio/{secret}/http-unwrap/{token}/{fname:.*}", _hi_unwrap_stream_handler)
