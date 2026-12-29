@@ -1342,38 +1342,72 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
 
     src = _hi_get_source_by_id(entry.get("source_id"))
     auth_hdrs = _hi_source_headers(src)
-    if auth_hdrs and base_url:
+    if auth_hdrs:
         ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
-        auth_tok = hashlib.md5(f"auth:{entry.get('source_id')}:{entry['url']}".encode()).hexdigest()[:16]
-        _HI_PROXY_REGISTRY.set(auth_tok, {
-            "source_id": entry.get("source_id"),
-            "parts": [{"url": entry["url"], "start": 0, "end": sz_bytes, "size": sz_bytes}],
-            "size": sz_bytes,
-            "mime": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
-            "offset": 0,
-            "method": 0,
-        })
-        safe_fn = quote(fname, safe="-_.~(),'!+;=@")
-        final_url = f"{base_url.rstrip('/')}/http-unwrap/{auth_tok}/{safe_fn}"
-        loc_line = f"📂 /{folder_path}\n" if folder_path else ""
-        card_desc = f"🔐 {src_name} Direct Auth\n{loc_line}{desc}"
+        mime_t = VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska")
         is_web_ready = fname.lower().endswith((".mp4", ".webm")) and not any(
             t in str(parsed.get("audio") or "").lower() for t in ("ac3", "dd+", "dts", "truehd", "atmos")
         )
-        return {
-            "_rank": _video_quality_rank(parsed),
-            "_size": sz_bytes,
-            "name": f"🌐 {s_name}",
-            "title": card_desc,
-            "description": card_desc,
-            "url": final_url,
-            "behaviorHints": {
-                "bingeGroup": f"httpidx-auth-{base_id}-{res}",
-                "filename": fname,
-                "videoSize": sz_bytes,
-                "notWebReady": not is_web_ready,
-            },
-        }
+        loc_line = f"📂 /{folder_path}\n" if folder_path else ""
+
+        # 1. Try Cloudflare Worker /http edge first (0% VPS bandwidth)
+        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        if wp is not None:
+            cf_u = wp.build_http_stream_url(
+                target_url=entry["url"],
+                headers=_hi_http_headers(entry["url"], source=src),
+                filename=fname,
+                mime=mime_t,
+                file_size=sz_bytes,
+                feature="direct_stream",
+                ttl=43200,
+                count_dispatch=False,
+            )
+            if cf_u:
+                card_desc = f"⚡ {src_name} CF Edge Auth • 0 Server BW\n{loc_line}{desc}"
+                return {
+                    "_rank": _video_quality_rank(parsed),
+                    "_size": sz_bytes,
+                    "name": f"⚡ {s_name}",
+                    "title": card_desc,
+                    "description": card_desc,
+                    "url": cf_u,
+                    "behaviorHints": {
+                        "bingeGroup": f"httpidx-cf-auth-{base_id}-{res}",
+                        "filename": fname,
+                        "videoSize": sz_bytes,
+                        "notWebReady": not is_web_ready,
+                    },
+                }
+
+        # 2. Fallback to VPS /http-unwrap/ only when Worker Pool is OFF or quota-capped
+        if base_url:
+            auth_tok = hashlib.md5(f"auth:{entry.get('source_id')}:{entry['url']}".encode()).hexdigest()[:16]
+            _HI_PROXY_REGISTRY.set(auth_tok, {
+                "source_id": entry.get("source_id"),
+                "parts": [{"url": entry["url"], "start": 0, "end": sz_bytes, "size": sz_bytes}],
+                "size": sz_bytes,
+                "mime": mime_t,
+                "offset": 0,
+                "method": 0,
+            })
+            safe_fn = quote(fname, safe="-_.~(),'!+;=@")
+            final_url = f"{base_url.rstrip('/')}/http-unwrap/{auth_tok}/{safe_fn}"
+            card_desc = f"🔐 {src_name} Server Auth\n{loc_line}{desc}"
+            return {
+                "_rank": _video_quality_rank(parsed),
+                "_size": sz_bytes,
+                "name": f"🌐 {s_name}",
+                "title": card_desc,
+                "description": card_desc,
+                "url": final_url,
+                "behaviorHints": {
+                    "bingeGroup": f"httpidx-auth-{base_id}-{res}",
+                    "filename": fname,
+                    "videoSize": sz_bytes,
+                    "notWebReady": not is_web_ready,
+                },
+            }
 
     final_url = entry["url"]
     is_cf = False
@@ -1860,7 +1894,7 @@ async def _hi_unwrap_stream_handler(request):
             ) as up:
                 if up.status >= 400:
                     raise RuntimeError(f"HTTP {up.status}")
-                async for ch in up.content.iter_chunked(256 * 1024):
+                async for ch in up.content.iter_chunked(512 * 1024):
                     yield ch
 
     resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
@@ -1948,9 +1982,12 @@ async def _hi_unwrap_stream_handler(request):
                         await resp.write(tail[:rem])
         else:
             async for ch in _stream_parts(z_off + start, bytes_needed):
+                if request.transport is None or request.transport.is_closing():
+                    break
                 await resp.write(ch)
-        await resp.write_eof()
-    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, aiohttp.ClientError):
+        if request.transport is not None and not request.transport.is_closing():
+            await resp.write_eof()
+    except (ConnectionError, asyncio.CancelledError, aiohttp.ClientError):
         pass
     return resp
 
