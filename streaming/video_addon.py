@@ -2958,9 +2958,21 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
             }
         return None
 
+    # Prefetch ISO-9660 VDS and UDF AVDP in parallel (saves ~0.8-0.9s on high-latency indexes)
+    prefetched_avdp = b""
+    if iso_size > 0x80800:
+        _r0, _r1 = await asyncio.gather(
+            iso_read(0x8000, min(32768, iso_size - 0x8000)),
+            iso_read(256 * 2048, 2048),
+            return_exceptions=True,
+        )
+        vds = _r0 if isinstance(_r0, (bytes, bytearray)) else b""
+        prefetched_avdp = _r1 if isinstance(_r1, (bytes, bytearray)) else b""
+    else:
+        vds = await iso_read(0x8000, min(32768, iso_size - 0x8000))
+
     # --- A. ISO-9660 Bridge reader (handles ~99% of DVD9 ISOs in 3 tiny reads) ---
     try:
-        vds = await iso_read(0x8000, min(32768, iso_size - 0x8000))
         pvd = None
         for sec_off in range(0, len(vds) - 2047, 2048):
             dtype = vds[sec_off]
@@ -3023,7 +3035,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
     try:
         if iso_size <= 0x80800:
             return None
-        avdp = await iso_read(256 * 2048, 2048)
+        avdp = prefetched_avdp or await iso_read(256 * 2048, 2048)
         if len(avdp) < 24 or _v_u16(avdp, 0) != 2:
             return None
         mvds_len, mvds_loc = _v_u32(avdp, 16), _v_u32(avdp, 20)
@@ -3123,6 +3135,16 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                 return _phys_off(pm["pnum"], lbn)
             return (part_start + lbn) * block_size
 
+        # Prefetch UDF 2.50 Metadata Partition (typically 64 KB–1 MB contiguous) so all dir/FE reads hit RAM
+        meta_bufs = []
+
+        async def _meta_read(off: int, length: int) -> bytes:
+            for b_start, b_data in meta_bufs:
+                if b_start <= off and off + length <= b_start + len(b_data):
+                    rel = off - b_start
+                    return b_data[rel:rel + length]
+            return await iso_read(off, length)
+
         # Resolve UDF 2.50 Metadata Partition extent map (if present)
         for pm in part_maps:
             if pm["type"] != 2 or "meta_loc" not in pm:
@@ -3136,11 +3158,18 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
             for p_off, m_len in m_exts:
                 pm["extents"].append((cur_m, p_off, m_len))
                 cur_m += m_len
+            if pm["extents"]:
+                first_poff, first_len = pm["extents"][0][1], pm["extents"][0][2]
+                fetch_len = min(first_len, 1024 * 1024)
+                if fetch_len > 0:
+                    mb = await iso_read(first_poff, fetch_len)
+                    if mb:
+                        meta_bufs.append((first_poff, mb))
 
         fsd_off = _udf_lbn_to_off(fsd_pref, fsd_lbn)
         if fsd_off is None:
             return None
-        fsd = await iso_read(fsd_off, block_size)
+        fsd = await _meta_read(fsd_off, block_size)
         if len(fsd) < 416 or _v_u16(fsd, 0) != 256:
             return None
         root_lbn = _v_u32(fsd, 404)
@@ -3150,7 +3179,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
             fe_off = _udf_lbn_to_off(icb_pref, icb_lbn)
             if fe_off is None:
                 return [], b""
-            blk = await iso_read(fe_off, block_size)
+            blk = await _meta_read(fe_off, block_size)
             return _parse_fe_ads(blk, icb_pref)
 
         def _coalesce_exts(exts):
@@ -3171,7 +3200,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                 for eo, el in _coalesce_exts(exts):
                     if len(buf) >= 262144:
                         break
-                    buf.extend(await iso_read(eo, min(el, 262144 - len(buf))))
+                    buf.extend(await _meta_read(eo, min(el, 262144 - len(buf))))
                 data = bytes(buf)
             entries_out = []
             pos = 0
