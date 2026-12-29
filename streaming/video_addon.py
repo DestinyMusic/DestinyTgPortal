@@ -3019,7 +3019,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
     except Exception:
         pass
 
-    # --- B. UDF 1.02 fallback (for UDF-only DVD9 / Blu-ray ISOs without ISO-9660) ---
+    # --- B. UDF 1.02 / 2.50 fallback (DVD9 + Blu-ray Metadata Partition ISOs) ---
     try:
         if iso_size <= 0x80800:
             return None
@@ -3030,28 +3030,53 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
         if mvds_len < 2048 or mvds_loc <= 0:
             return None
         mvds = await iso_read(mvds_loc * 2048, min(mvds_len, 65536))
-        part_start, block_size, fsd_lbn = None, 2048, None
+        phys_parts = {}
+        part_maps = []
+        part_start, block_size, fsd_lbn, fsd_pref = None, 2048, None, 0
         for p in range(0, len(mvds) - 2047, 2048):
             tag = _v_u16(mvds, p)
             if tag == 5:
-                part_start = _v_u32(mvds, p + 188)
+                pnum = _v_u16(mvds, p + 22)
+                pstart = _v_u32(mvds, p + 188)
+                phys_parts[pnum] = pstart
+                if part_start is None:
+                    part_start = pstart
             elif tag == 6:
                 bs = _v_u32(mvds, p + 212)
                 if bs in (512, 1024, 2048, 4096):
                     block_size = bs
                 fsd_lbn = _v_u32(mvds, p + 252)
+                fsd_pref = _v_u16(mvds, p + 256)
+                map_len = _v_u32(mvds, p + 264)
+                mp = p + 440
+                mp_end = min(p + 2048, mp + map_len)
+                part_maps = []
+                while mp + 2 <= mp_end:
+                    mt, ml = mvds[mp], mvds[mp + 1]
+                    if ml < 6 or mp + ml > mp_end:
+                        break
+                    if mt == 1:
+                        part_maps.append({"type": 1, "pnum": _v_u16(mvds, mp + 4)})
+                    elif mt == 2 and ml >= 64 and b"UDF Metadata Partition" in mvds[mp + 4:mp + 36]:
+                        part_maps.append({
+                            "type": 2,
+                            "pnum": _v_u16(mvds, mp + 38),
+                            "meta_loc": _v_u32(mvds, mp + 40),
+                            "meta_mirror": _v_u32(mvds, mp + 44),
+                            "extents": [],
+                        })
+                    else:
+                        part_maps.append({"type": mt, "pnum": 0})
+                    mp += ml
             elif tag == 8:
                 break
         if part_start is None or fsd_lbn is None:
             return None
 
-        fsd = await iso_read((part_start + fsd_lbn) * block_size, block_size)
-        if len(fsd) < 416 or _v_u16(fsd, 0) != 256:
-            return None
-        root_lbn = _v_u32(fsd, 404)
+        def _phys_off(pnum: int, lbn: int) -> int:
+            return (phys_parts.get(pnum, part_start) + lbn) * block_size
 
-        async def _udf_fe(icb_lbn: int):
-            blk = await iso_read((part_start + icb_lbn) * block_size, block_size)
+        def _parse_fe_ads(blk: bytes, default_pref: int, force_phys_pnum=None):
             if len(blk) < 176:
                 return [], b""
             tag = _v_u16(blk, 0)
@@ -3070,19 +3095,80 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                 return [], b""
             exts = []
             for i in range(0, len(ad) - step + 1, step):
-                elen = _v_u32(ad, i) & 0x3FFFFFFF
+                raw_len = _v_u32(ad, i)
+                if ((raw_len >> 30) & 3) != 0:
+                    continue
+                elen = raw_len & 0x3FFFFFFF
                 elbn = _v_u32(ad, i + 4)
-                if elen > 0:
-                    exts.append(((part_start + elbn) * block_size, elen))
+                if elen <= 0:
+                    continue
+                if force_phys_pnum is not None:
+                    eo = _phys_off(force_phys_pnum, elbn)
+                else:
+                    epref = _v_u16(ad, i + 8) if alloc_t == 1 else default_pref
+                    eo = _udf_lbn_to_off(epref, elbn)
+                if eo is not None:
+                    exts.append((eo, elen))
             return exts, b""
 
-        async def _udf_dir(icb_lbn: int):
-            exts, inline = await _udf_fe(icb_lbn)
+        def _udf_lbn_to_off(part_ref: int, lbn: int):
+            if 0 <= part_ref < len(part_maps):
+                pm = part_maps[part_ref]
+                if pm["type"] == 2 and pm.get("extents"):
+                    bpos = lbn * block_size
+                    for m_start, p_off, m_len in pm["extents"]:
+                        if m_start <= bpos < m_start + m_len:
+                            return p_off + (bpos - m_start)
+                    return None
+                return _phys_off(pm["pnum"], lbn)
+            return (part_start + lbn) * block_size
+
+        # Resolve UDF 2.50 Metadata Partition extent map (if present)
+        for pm in part_maps:
+            if pm["type"] != 2 or "meta_loc" not in pm:
+                continue
+            m_blk = await iso_read(_phys_off(pm["pnum"], pm["meta_loc"]), block_size)
+            if len(m_blk) < 176 or _v_u16(m_blk, 0) not in (261, 266):
+                if pm.get("meta_mirror"):
+                    m_blk = await iso_read(_phys_off(pm["pnum"], pm["meta_mirror"]), block_size)
+            m_exts, _ = _parse_fe_ads(m_blk, 0, force_phys_pnum=pm["pnum"])
+            cur_m = 0
+            for p_off, m_len in m_exts:
+                pm["extents"].append((cur_m, p_off, m_len))
+                cur_m += m_len
+
+        fsd_off = _udf_lbn_to_off(fsd_pref, fsd_lbn)
+        if fsd_off is None:
+            return None
+        fsd = await iso_read(fsd_off, block_size)
+        if len(fsd) < 416 or _v_u16(fsd, 0) != 256:
+            return None
+        root_lbn = _v_u32(fsd, 404)
+        root_pref = _v_u16(fsd, 408)
+
+        async def _udf_fe(icb_lbn: int, icb_pref: int):
+            fe_off = _udf_lbn_to_off(icb_pref, icb_lbn)
+            if fe_off is None:
+                return [], b""
+            blk = await iso_read(fe_off, block_size)
+            return _parse_fe_ads(blk, icb_pref)
+
+        def _coalesce_exts(exts):
+            merged = []
+            for eo, el in exts:
+                if merged and merged[-1][0] + merged[-1][1] == eo:
+                    merged[-1][1] += el
+                else:
+                    merged.append([eo, el])
+            return merged
+
+        async def _udf_dir(icb_lbn: int, icb_pref: int):
+            exts, inline = await _udf_fe(icb_lbn, icb_pref)
             if inline:
                 data = inline
             else:
                 buf = bytearray()
-                for eo, el in exts:
+                for eo, el in _coalesce_exts(exts):
                     if len(buf) >= 262144:
                         break
                     buf.extend(await iso_read(eo, min(el, 262144 - len(buf))))
@@ -3095,6 +3181,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                 flags = data[pos + 18]
                 l_fi = data[pos + 19]
                 c_lbn = _v_u32(data, pos + 24)
+                c_pref = _v_u16(data, pos + 28)
                 l_iu = _v_u16(data, pos + 36)
                 raw_n = data[pos + 38 + l_iu:pos + 38 + l_iu + l_fi]
                 pos += ((38 + l_iu + l_fi + 3) // 4) * 4
@@ -3107,25 +3194,35 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                     nm = raw_n[1:].decode("utf-16-be", "ignore").strip().upper()
                 else:
                     nm = raw_n.decode("latin-1", "ignore").strip().upper()
-                entries_out.append((nm, bool(flags & 0x02), c_lbn))
+                entries_out.append((nm, bool(flags & 0x02), c_lbn, c_pref))
             return entries_out
 
         udf_files = []
-        for nm, is_dir, clbn in await _udf_dir(root_lbn):
+        for nm, is_dir, clbn, cpref in await _udf_dir(root_lbn, root_pref):
             if is_dir and nm == "VIDEO_TS":
-                for fn, fdir, flbn in await _udf_dir(clbn):
+                for fn, fdir, flbn, fpref in await _udf_dir(clbn, cpref):
                     if not fdir and fn.endswith(".VOB"):
-                        fexts, _ = await _udf_fe(flbn)
-                        for eo, el in fexts:
+                        fexts, _ = await _udf_fe(flbn, fpref)
+                        for eo, el in _coalesce_exts(fexts):
                             udf_files.append((f"VIDEO_TS/{fn}", eo, el))
             elif is_dir and nm == "BDMV":
-                for dn, ddir, dlbn in await _udf_dir(clbn):
+                for dn, ddir, dlbn, dpref in await _udf_dir(clbn, cpref):
                     if ddir and dn == "STREAM":
-                        for fn, fdir, flbn in await _udf_dir(dlbn):
-                            if not fdir and fn.endswith(".M2TS"):
-                                fexts, _ = await _udf_fe(flbn)
-                                for eo, el in fexts:
-                                    udf_files.append((f"BDMV/STREAM/{fn}", eo, el))
+                        m2ts_items = [
+                            (fn, flbn, fpref)
+                            for fn, fdir, flbn, fpref in await _udf_dir(dlbn, dpref)
+                            if not fdir and fn.endswith(".M2TS")
+                        ][:80]
+                        sem = asyncio.Semaphore(10)
+
+                        async def _read_m2ts(fn, flbn, fpref):
+                            async with sem:
+                                fexts, _ = await _udf_fe(flbn, fpref)
+                                return fn, _coalesce_exts(fexts)
+
+                        for fn, merged in await asyncio.gather(*(_read_m2ts(*x) for x in m2ts_items)):
+                            for eo, el in merged:
+                                udf_files.append((f"BDMV/STREAM/{fn}", eo, el))
         return _pick_disc_feature(udf_files)
     except Exception:
         return None
