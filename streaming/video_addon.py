@@ -5447,6 +5447,7 @@ async def _v_stream_handler(request):
         except Exception as exc:
             logger.warning(f"🌐 [HttpIndex] Stream lookup skipped for {raw_id}: {type(exc).__name__}: {exc}")
 
+    logger.info(f"🎬 [StremioStream] {req_type}/{raw_id} -> {len(streams)} stream(s) (UA={request.headers.get('User-Agent', '-')[:40]})")
     return web.json_response({"streams": streams}, headers=_v_cors_headers({"Cache-Control": "no-cache"}))
 
 async def _v_subtitles_handler(request):
