@@ -49,6 +49,7 @@ _HI_PROXY_REGISTRY = _VideoLRU(200 if _V_LOW_RAM else 400)
 _HI_META_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
 _HI_ID2PATH_CACHE = _VideoLRU(200 if _V_LOW_RAM else 500)
 _HI_GDI_SOURCES = {}  # source_id -> {"base_url": str, "drive": str}
+_HI_GDI_JSON_SOURCES = set()  # source_ids that require JSON POST instead of FormData
 _HI_STREAM_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
 
 _HI_SUBDIR_TTL_SEC = 1800
@@ -259,24 +260,30 @@ def _hi_parse_drive_path(rel_path: str) -> tuple:
 
 
 async def _hi_gdi_post(source: dict, url: str, form_data: dict, timeout_sec: int = 15) -> str:
-    """Sends FormData first, auto-falling back to JSON for GoIndex/GDIndex forks."""
+    """Sends FormData first, auto-falling back to JSON for GoIndex/GDIndex forks and caching JSON-only hosts."""
     sess = await _video_http()
     hdrs = _hi_http_headers(url, source=source)
     t_out = aiohttp.ClientTimeout(total=timeout_sec, connect=8)
+    sid = str((source or {}).get("id") or "")
+    json_body = {
+        k: (None if (k == "page_token" and v == "") else (int(v) if k == "page_index" and str(v).isdigit() else v))
+        for k, v in form_data.items()
+    }
+    if sid and sid in _HI_GDI_JSON_SOURCES:
+        async with sess.post(url, json=json_body, headers=hdrs, allow_redirects=True, timeout=t_out) as resp_j:
+            if resp_j.status == 200:
+                return await resp_j.text(errors="ignore")
     async with sess.post(url, data=form_data, headers=hdrs, allow_redirects=True, timeout=t_out) as resp:
         if resp.status == 200:
             return await resp.text(errors="ignore")
         if resp.status not in (400, 415, 500):
             return ""
-    json_body = {
-        k: (None if (k == "page_token" and v == "") else (int(v) if k == "page_index" and str(v).isdigit() else v))
-        for k, v in form_data.items()
-    }
     async with sess.post(url, json=json_body, headers=hdrs, allow_redirects=True, timeout=t_out) as resp2:
         if resp2.status == 200:
+            if sid:
+                _HI_GDI_JSON_SOURCES.add(sid)
             return await resp2.text(errors="ignore")
     return ""
-
 
 async def _hi_gdi_post_list(source: dict, base_url: str, drive_idx: str, inner_path: str, max_pages: int = 2) -> list:
     enc_inner = _hi_gdi_encode_path(inner_path)
