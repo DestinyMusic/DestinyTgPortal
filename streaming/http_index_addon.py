@@ -818,6 +818,8 @@ async def _hi_unwrap_entry(entry: dict) -> list:
             z_entries = await _v_resolve_zip64_entries(_h_read, raw_size)
 
         for idx, e in enumerate(z_entries):
+            if int(e.get("method") or 0) not in (0, 8) or int(e.get("outer_method") or 0) not in (0, 8):
+                continue
             ebase, eext = _v_decode_percent(e["base"]), e["ext"]
             eoff, esz, eslices = int(e["data_offset"]), int(e["size"]), e.get("iso_slices")
             if e.get("use_archive_name"):
@@ -933,6 +935,13 @@ async def _hi_collect_gdi_files(
                 if not any(f_nt == st for st in stems):
                     return False
             if ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
+                if fname.lower().endswith(".zip") and int(p.get("episode") or 0) == 0:
+                    s_nums = {
+                        int(x) for x in re.findall(r"\b(?:s|season)[\s._-]*0*(\d{1,2})(?!\d)", fname, re.I)
+                    }
+                    if s_nums:
+                        return int(season_filter or 1) in s_nums
+                    return int(season_filter or 1) == 1 or "complete" in fname.lower()
                 return False
             return True
 
@@ -1084,7 +1093,7 @@ async def _hi_collect_gdi_files(
     return found
 
 
-async def _hi_finalize_entries(found: list) -> list:
+async def _hi_finalize_entries(found: list, req_type: str = "movie", season_filter=None, ep_filter=None) -> list:
     """Groups split parts (.001/.002/...) per folder and unwraps .zip/.iso entries."""
     if not found:
         return []
@@ -1129,6 +1138,11 @@ async def _hi_finalize_entries(found: list) -> list:
     for res in unwrapped:
         if isinstance(res, list):
             final.extend(res)
+    if req_type != "movie" and ep_filter is not None:
+        final = [
+            it for it in final
+            if _hi_episode_matches(it["filename"], season_filter or 1, ep_filter)
+        ]
     return final
 
 async def _hi_collect_source_files(
@@ -1158,7 +1172,9 @@ async def _hi_collect_source_files(
             year=year, season_filter=season_filter, ep_filter=ep_filter,
             stem_titles=stem_titles,
         )
-        return await _hi_finalize_entries(gdi_found)
+        return await _hi_finalize_entries(
+            gdi_found, req_type=req_type, season_filter=season_filter, ep_filter=ep_filter
+        )
     paths = ["/"] if global_mode else raw_paths
     found = []
     seen_urls = set()
@@ -1293,7 +1309,9 @@ async def _hi_collect_source_files(
                             })
 
     await asyncio.gather(*(_scan_path(p, allow_expand=True) for p in paths), return_exceptions=True)
-    return await _hi_finalize_entries(found)
+    return await _hi_finalize_entries(
+        found, req_type=req_type, season_filter=season_filter, ep_filter=ep_filter
+    )
     
 def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name: str, preset: str, base_url: str = "") -> dict:
     fname = entry["filename"]
