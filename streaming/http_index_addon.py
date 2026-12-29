@@ -1117,13 +1117,19 @@ async def _hi_finalize_entries(found: list) -> list:
         if len(parts_map) >= 2:
             singles.append({**first_it, "filename": stripped, "size_bytes": cum, "parts": parts_map})
 
-    unwrapped = await asyncio.gather(*(_hi_unwrap_entry(it) for it in singles), return_exceptions=True)
+    async def _safe_unwrap(it: dict) -> list:
+        try:
+            return await asyncio.wait_for(_hi_unwrap_entry(it), timeout=8.5)
+        except Exception as exc:
+            logger.warning(f"📀 [HttpIndex] Unwrap skipped for '{it.get('filename')}': {type(exc).__name__}")
+            return [] if str(it.get("filename") or "").lower().endswith(".zip") else [it]
+
+    unwrapped = await asyncio.gather(*(_safe_unwrap(it) for it in singles), return_exceptions=True)
     final = []
     for res in unwrapped:
         if isinstance(res, list):
             final.extend(res)
     return final
-
 
 async def _hi_collect_source_files(
     source: dict,
