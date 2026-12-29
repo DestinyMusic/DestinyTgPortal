@@ -66,10 +66,9 @@ _HI_DRIVE_MOUNT_RE = re.compile(r"^/(\d+:)/?$")
 _HI_SERIES_HINT_RE = re.compile(r"(?:series|show|drama|tv|anime|kdrama|asiandrama|season)", re.I)
 _HI_COLLECTION_HINT_RE = re.compile(r"(?:collection|anthology|trilogy|quadrilogy|octalogy|pentalogy|vol|volume|pack|set)\b", re.I)
 
-
 def _hi_is_global_root(paths: list) -> bool:
-    cleaned = {str(p or "").strip().lower() for p in (paths or []) if str(p or "").strip()}
-    return not cleaned or cleaned <= {"/", "/0:/", "0:/"}
+    cleaned = [str(p or "").strip().lower() for p in (paths or []) if str(p or "").strip()]
+    return not cleaned or all(p == "/" or bool(re.match(r"^/?\d+:/?$", p)) for p in cleaned)
 
 def _hi_norm_title(text: str) -> str:
     s = _hi_html.unescape(str(text or "")).strip()
@@ -79,6 +78,23 @@ def _hi_norm_title(text: str) -> str:
     s = re.sub(r"[^a-z0-9]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
+
+def _hi_expand_titles(raw_titles: list) -> tuple:
+    """Splits 'Title: Subtitle' into (exact_norm_titles, year_locked_stem_titles)."""
+    exacts, stems = [], []
+    for raw in raw_titles:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        nt = _hi_norm_title(s)
+        if nt and nt not in exacts:
+            exacts.append(nt)
+        parts = re.split(r"\s*(?::|—|–|\s-\s|\|)\s*", s, maxsplit=1)
+        if len(parts) > 1:
+            st = _hi_norm_title(parts[0])
+            if st and len(st) >= 4 and st not in exacts and st not in stems:
+                stems.append(st)
+    return exacts, stems
 
 def _hi_split_name_year(raw_name: str):
     clean = _hi_html.unescape(str(raw_name or "")).strip().rstrip("/")
@@ -321,6 +337,9 @@ async def _hi_gdi_id2path(source: dict, base_url: str, drive_idx: str, file_id: 
                 raw = str(dec.get("path") or dec.get("data") or "").strip()
             elif isinstance(dec, str):
                 raw = dec.strip()
+        raw = re.sub(r"^/?\d+:(?=/|$)", "", raw)
+        if raw and not raw.startswith("/"):
+            raw = "/" + raw
         if raw.startswith("/"):
             _HI_ID2PATH_CACHE.set(ck, raw)
             return raw
@@ -866,6 +885,7 @@ async def _hi_collect_gdi_files(
     year=None,
     season_filter=None,
     ep_filter=None,
+    stem_titles: list = None,
 ) -> list:
     """Uses Drive-Index POST /:search + /:id2path for instant global or path-scoped lookups."""
     sid = str(source["id"])
@@ -884,30 +904,44 @@ async def _hi_collect_gdi_files(
     if not drives:
         drives = [ginfo.get("drive") or "0"]
 
-    search_terms = [t for t in norm_titles if len(t) >= 2][:2]
+    stems = [t for t in (stem_titles or []) if len(t) >= 4]
+    search_terms = list(dict.fromkeys(
+        [t for t in ([*(norm_titles[:1]), *(stems[:1]), *(norm_titles[1:2])]) if len(t) >= 2]
+    ))[:2]
     if not search_terms:
         return []
+
+    _SEQ_NEXT_RE = re.compile(r"^(?:ii|iii|iv|v|vi|2|3|4|5|part\s*\d|chapter\s*\d|vol\s*\d)\b")
 
     def _title_ok(fname: str, folder_hint: str = "", in_matched_folder: bool = False) -> bool:
         p = _video_parse_release_info(
             fname, caption=folder_hint, source_category=("movie" if req_type == "movie" else "series")
         )
+        f_nt = _hi_norm_title(p.get("clean_title") or fname)
+        f_yr = int(p.get("year") or 0)
+        exact_hit = any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles)
+
         if req_type != "movie":
-            if not in_matched_folder:
-                f_nt = _hi_norm_title(p.get("clean_title") or fname)
-                if not any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles):
+            if not in_matched_folder and not exact_hit:
+                if not any(f_nt == st for st in stems):
                     return False
             if ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
                 return False
             return True
 
-        f_nt = _hi_norm_title(p.get("clean_title") or fname)
-        if not any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles):
-            return False
-        f_yr = int(p.get("year") or 0)
-        if year and f_yr and abs(f_yr - int(year)) > 1:
-            return False
-        return True
+        if exact_hit:
+            return not (year and f_yr and abs(f_yr - int(year)) > 1)
+
+        # Year-locked match for 'Title: Subtitle' <-> 'Title (Year)' (e.g. Ramayana 2026)
+        if year and f_yr and abs(f_yr - int(year)) <= 1:
+            if any(f_nt == st or f_nt == (st[4:] if st.startswith("the ") else f"the {st}") for st in stems):
+                return True
+            for nt in norm_titles:
+                if len(nt) >= 5 and f_nt.startswith(nt + " "):
+                    tail = f_nt[len(nt) + 1:]
+                    if not _SEQ_NEXT_RE.match(tail):
+                        return True
+        return False
 
     def _path_allowed(full_rel_path: str) -> bool:
         if global_mode or not allowed_prefixes:
@@ -919,9 +953,10 @@ async def _hi_collect_gdi_files(
     seen_urls = set()
 
     for drive_idx in drives[:2]:
-        search_res = [await _hi_gdi_search(source, base_url, drive_idx, search_terms[0])]
-        if not search_res[0] and len(search_terms) > 1:
-            search_res.append(await _hi_gdi_search(source, base_url, drive_idx, search_terms[1]))
+        search_res = await asyncio.gather(
+            *(_hi_gdi_search(source, base_url, drive_idx, q) for q in search_terms),
+            return_exceptions=True,
+        )
 
         video_hits = []
         folder_hits = []
@@ -938,7 +973,7 @@ async def _hi_collect_gdi_files(
                 mime = str(f.get("mimeType") or "").lower()
                 if "folder" in mime:
                     n_dir = _hi_norm_title(name)
-                    if any(nt in n_dir for nt in norm_titles):
+                    if any(nt in n_dir for nt in (norm_titles + stems)):
                         folder_hits.append(f)
                 elif _hi_is_video_name(name) and _title_ok(name):
                     video_hits.append(f)
@@ -1049,9 +1084,10 @@ async def _hi_collect_source_files(
     year=None,
     season_filter=None,
     ep_filter=None,
+    stem_titles: list = None,
 ) -> list:
     """Returns list of dicts: {source_name, proxied_override, filename, url, size_bytes, folder_path}."""
-    raw_paths = source.get("movie_paths") or ["/movies/"] if req_type == "movie" else source.get("series_paths") or ["/tvs/"]
+    raw_paths = source.get("movie_paths") or ["/"] if req_type == "movie" else source.get("series_paths") or ["/"]
     global_mode = _hi_is_global_root(raw_paths)
 
     # Auto-detect Worker/Drive Index API on cold cache (works on workers.dev & custom domains)
@@ -1066,6 +1102,7 @@ async def _hi_collect_source_files(
         return await _hi_collect_gdi_files(
             source, req_type, norm_titles, raw_paths,
             year=year, season_filter=season_filter, ep_filter=ep_filter,
+            stem_titles=stem_titles,
         )
     paths = ["/"] if global_mode else raw_paths
     found = []
@@ -1380,34 +1417,37 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
                     },
                 }
 
-        # 2. Fallback to VPS /http-unwrap/ only when Worker Pool is OFF or quota-capped
-        if base_url:
-            auth_tok = hashlib.md5(f"auth:{entry.get('source_id')}:{entry['url']}".encode()).hexdigest()[:16]
-            _HI_PROXY_REGISTRY.set(auth_tok, {
-                "source_id": entry.get("source_id"),
-                "parts": [{"url": entry["url"], "start": 0, "end": sz_bytes, "size": sz_bytes}],
-                "size": sz_bytes,
-                "mime": mime_t,
-                "offset": 0,
-                "method": 0,
-            })
-            safe_fn = quote(fname, safe="-_.~(),'!+;=@")
-            final_url = f"{base_url.rstrip('/')}/http-unwrap/{auth_tok}/{safe_fn}"
-            card_desc = f"🔐 {src_name} Server Auth\n{loc_line}{desc}"
-            return {
-                "_rank": _video_quality_rank(parsed),
-                "_size": sz_bytes,
-                "name": f"🌐 {s_name}",
-                "title": card_desc,
-                "description": card_desc,
-                "url": final_url,
-                "behaviorHints": {
-                    "bingeGroup": f"httpidx-auth-{base_id}-{res}",
-                    "filename": fname,
-                    "videoSize": sz_bytes,
-                    "notWebReady": not is_web_ready,
-                },
-            }
+        # 2. Worker Pool OFF -> Direct URL with embedded Basic Auth + proxyHeaders (0% VPS bandwidth)
+        direct_url = entry["url"]
+        if str((src or {}).get("auth_mode") or "").strip().lower() == "basic":
+            sec = str((src or {}).get("auth_secret") or "").strip()
+            if ":" in sec:
+                u_part, p_part = sec.split(":", 1)
+                sp_u = urlsplit(direct_url)
+                host_only = sp_u.netloc.rsplit("@", 1)[-1]
+                direct_url = urlunsplit((
+                    sp_u.scheme,
+                    f"{quote(u_part, safe='')}:{quote(p_part, safe='')}@{host_only}",
+                    sp_u.path,
+                    sp_u.query,
+                    "",
+                ))
+        card_desc = f"🔐 {src_name} Direct Auth • 0 Server BW\n{loc_line}{desc}"
+        return {
+            "_rank": _video_quality_rank(parsed),
+            "_size": sz_bytes,
+            "name": f"🌐 {s_name}",
+            "title": card_desc,
+            "description": card_desc,
+            "url": direct_url,
+            "behaviorHints": {
+                "bingeGroup": f"httpidx-auth-{base_id}-{res}",
+                "filename": fname,
+                "videoSize": sz_bytes,
+                "notWebReady": True,
+                "proxyHeaders": {"request": _hi_http_headers(entry["url"], source=src)},
+            },
+        }
 
     final_url = entry["url"]
     is_cf = False
@@ -1490,16 +1530,18 @@ async def http_index_lookup_streams(
             return []
 
         year = meta.get("year")
-        norm_titles = list(dict.fromkeys(
-            _hi_norm_title(t) for t in [title, *(meta.get("alts") or [])] if _hi_norm_title(t)
-        ))
+        norm_titles, stem_titles = _hi_expand_titles([title, *(meta.get("alts") or [])])
         if not norm_titles:
             return []
 
         async def _safe_src(s):
             try:
                 return await asyncio.wait_for(
-                    _hi_collect_source_files(s, req_type, norm_titles, year=year, season_filter=season_filter, ep_filter=ep_filter),
+                    _hi_collect_source_files(
+                        s, req_type, norm_titles, year=year,
+                        season_filter=season_filter, ep_filter=ep_filter,
+                        stem_titles=stem_titles,
+                    ),
                     timeout=13.5,
                 )
             except Exception as exc:
@@ -1547,7 +1589,7 @@ async def refresh_http_indexes(source_id: str = None) -> dict:
     errors = []
     try:
         for src in targets:
-            all_paths = list(dict.fromkeys((src.get("movie_paths") or []) + (src.get("series_paths") or [])))
+            all_paths = list(dict.fromkeys((src.get("movie_paths") or ["/"]) + (src.get("series_paths") or ["/"])))
             for p in all_paths:
                 try:
                     res = await _hi_get_root_index(src, p, force=True)
@@ -1663,8 +1705,8 @@ async def _api_http_index_add_source(request):
         "base_url": raw_url,
         "mirror_urls": _hi_clean_urls(data.get("mirror_urls") or []),
         "enabled": True,
-        "movie_paths": _hi_clean_paths(data.get("movie_paths") or ["/movies/"]),
-        "series_paths": _hi_clean_paths(data.get("series_paths") or ["/tvs/"]),
+        "movie_paths": _hi_clean_paths(data.get("movie_paths")) or ["/"],
+        "series_paths": _hi_clean_paths(data.get("series_paths")) or ["/"],
         "proxied_playback": None,
         "auth_mode": auth_mode,
         "auth_secret": auth_secret,
@@ -1695,9 +1737,9 @@ async def _api_http_index_update_source(request):
     if "enabled" in data:
         target["enabled"] = bool(data["enabled"])
     if "movie_paths" in data:
-        target["movie_paths"] = _hi_clean_paths(data["movie_paths"])
+        target["movie_paths"] = _hi_clean_paths(data["movie_paths"]) or ["/"]
     if "series_paths" in data:
-        target["series_paths"] = _hi_clean_paths(data["series_paths"])
+        target["series_paths"] = _hi_clean_paths(data["series_paths"]) or ["/"]
     if "proxied_playback" in data:
         v = data["proxied_playback"]
         target["proxied_playback"] = None if (v is None or v == "" or v == "inherit") else bool(v)
@@ -1794,11 +1836,12 @@ async def _api_http_index_test(request):
     yr_m = re.search(r"\b(19\d\d|20\d\d)\b", raw_q)
     yr = int(yr_m.group(1)) if yr_m else None
     clean_t = re.sub(r"\b(19\d\d|20\d\d)\b", "", raw_q).strip()
-    nt = _hi_norm_title(clean_t)
+    norm_titles, stem_titles = _hi_expand_titles([clean_t])
+    nt = norm_titles[0] if norm_titles else _hi_norm_title(clean_t)
 
     sources = [s for s in (HTTP_INDEX_STATE["config"].get("sources") or []) if s.get("enabled", True) and s.get("base_url")]
     raw_lists = await asyncio.gather(
-        *(_hi_collect_source_files(s, req_type, [nt], year=yr, season_filter=season_f, ep_filter=ep_f) for s in sources),
+        *(_hi_collect_source_files(s, req_type, norm_titles or [nt], year=yr, season_filter=season_f, ep_filter=ep_f, stem_titles=stem_titles) for s in sources),
         return_exceptions=True,
     )
     entries = [it for sub in raw_lists if isinstance(sub, list) for it in sub]
