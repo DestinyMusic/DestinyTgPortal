@@ -921,6 +921,9 @@ async def _hi_collect_gdi_files(
         return []
 
     _SEQ_NEXT_RE = re.compile(r"^(?:ii|iii|iv|v|vi|2|3|4|5|part\s*\d|chapter\s*\d|vol\s*\d)\b")
+    _SERIES_TAIL_RE = re.compile(r"(?:\s+(?:(?:season|s)\s*0*\d{1,2}|complete|full|batch|pack))+$", re.I)
+    _HAS_EP_RE = re.compile(r"(?:\bS\d{1,2}[\s._-]*E\d{1,3}\b|\b(?:ep|episode)[\s._-]*\d{1,3}\b|\b\d{1,2}x\d{1,3}\b)", re.I)
+    _EP_RANGE_RE = re.compile(r"\bE\d{1,3}[\s._-]*[-–~][\s._-]*E?\d{1,3}\b", re.I)
 
     def _title_ok(fname: str, folder_hint: str = "", in_matched_folder: bool = False) -> bool:
         p = _video_parse_release_info(
@@ -931,18 +934,28 @@ async def _hi_collect_gdi_files(
         exact_hit = any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles)
 
         if req_type != "movie":
+            f_nt_base = _SERIES_TAIL_RE.sub("", f_nt).strip() or f_nt
+            series_cands = [f_nt] if f_nt_base == f_nt else [f_nt, f_nt_base]
+            exact_hit = any(
+                c == nt or c == (nt[4:] if nt.startswith("the ") else f"the {nt}")
+                for c in series_cands for nt in norm_titles
+            )
             if not in_matched_folder and not exact_hit:
-                if not any(f_nt == st for st in stems):
+                if not any(
+                    c == st or c == (st[4:] if st.startswith("the ") else f"the {st}")
+                    for c in series_cands for st in stems
+                ):
                     return False
-            if ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
-                if fname.lower().endswith(".zip") and int(p.get("episode") or 0) == 0:
+            if ep_filter is not None:
+                if fname.lower().endswith(".zip") and (not _HAS_EP_RE.search(fname) or bool(_EP_RANGE_RE.search(fname))):
                     s_nums = {
                         int(x) for x in re.findall(r"\b(?:s|season)[\s._-]*0*(\d{1,2})(?!\d)", fname, re.I)
                     }
                     if s_nums:
                         return int(season_filter or 1) in s_nums
                     return int(season_filter or 1) == 1 or "complete" in fname.lower()
-                return False
+                if not _hi_episode_matches(fname, season_filter or 1, ep_filter):
+                    return False
             return True
 
         if exact_hit:
