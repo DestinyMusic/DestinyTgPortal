@@ -49,6 +49,7 @@ _HI_PROXY_REGISTRY = _VideoLRU(200 if _V_LOW_RAM else 400)
 _HI_META_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
 _HI_ID2PATH_CACHE = _VideoLRU(200 if _V_LOW_RAM else 500)
 _HI_GDI_SOURCES = {}  # source_id -> {"base_url": str, "drive": str}
+_HI_STREAM_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
 
 _HI_SUBDIR_TTL_SEC = 1800
 _HI_ID_TTL_SEC = 86400
@@ -917,11 +918,11 @@ async def _hi_collect_gdi_files(
     found = []
     seen_urls = set()
 
-    for drive_idx in drives[:4]:
-        search_res = await asyncio.gather(
-            *(_hi_gdi_search(source, base_url, drive_idx, q) for q in search_terms),
-            return_exceptions=True,
-        )
+    for drive_idx in drives[:2]:
+        search_res = [await _hi_gdi_search(source, base_url, drive_idx, search_terms[0])]
+        if not search_res[0] and len(search_terms) > 1:
+            search_res.append(await _hi_gdi_search(source, base_url, drive_idx, search_terms[1]))
+
         video_hits = []
         folder_hits = []
         seen_ids = set()
@@ -943,11 +944,12 @@ async def _hi_collect_gdi_files(
                     video_hits.append(f)
 
         video_hits.sort(key=lambda x: int(x.get("size") or 0), reverse=True)
+        top_vids = video_hits[:8]
         v_paths = await asyncio.gather(
-            *(_hi_gdi_id2path(source, base_url, drive_idx, f["id"]) for f in video_hits[:18]),
+            *(_hi_gdi_id2path(source, base_url, drive_idx, f["id"]) for f in top_vids),
             return_exceptions=True,
         )
-        for f, rel_p in zip(video_hits[:18], v_paths):
+        for f, rel_p in zip(top_vids, v_paths):
             if not isinstance(rel_p, str) or not rel_p.startswith("/") or not _path_allowed(rel_p):
                 continue
             full_url = f"{base_url.rstrip('/')}/{drive_idx}:{_hi_gdi_encode_path(rel_p)}"
@@ -965,19 +967,23 @@ async def _hi_collect_gdi_files(
                 "folder_path": f"{drive_idx}:/{folder_p}" if folder_p else f"{drive_idx}:",
             })
 
-        if folder_hits and (len(found) < 4 or req_type != "movie"):
+        if folder_hits and (len(found) < 2 or req_type != "movie"):
             f_paths = await asyncio.gather(
                 *(_hi_gdi_id2path(source, base_url, drive_idx, f["id"]) for f in folder_hits[:3]),
                 return_exceptions=True,
             )
-            for _f, f_rel in zip(folder_hits[:3], f_paths):
-                if not isinstance(f_rel, str) or not f_rel.startswith("/") or not _path_allowed(f_rel + "/"):
+            valid_frels = [
+                fp for fp in f_paths
+                if isinstance(fp, str) and fp.startswith("/") and _path_allowed(fp + "/")
+            ]
+            sub_lists = await asyncio.gather(
+                *(_hi_gdi_post_list(source, base_url, drive_idx, fp + "/", max_pages=1) for fp in valid_frels),
+                return_exceptions=True,
+            )
+            season_subs = []
+            for f_rel, sub_files in zip(valid_frels, sub_lists):
+                if not isinstance(sub_files, list):
                     continue
-                try:
-                    sub_files = await _hi_gdi_post_list(source, base_url, drive_idx, f_rel + "/", max_pages=1)
-                except Exception:
-                    continue
-                season_subs = []
                 for sf in sub_files:
                     sname = str(sf.get("name") or "").strip()
                     smime = str(sf.get("mimeType") or "").lower()
@@ -1005,10 +1011,13 @@ async def _hi_collect_gdi_files(
                         "size_bytes": int(sf.get("size") or 0),
                         "folder_path": f"{drive_idx}:/{f_rel.strip('/')}",
                     })
-                for s_dir in season_subs[:2]:
-                    try:
-                        ep_files = await _hi_gdi_post_list(source, base_url, drive_idx, s_dir, max_pages=1)
-                    except Exception:
+            if season_subs:
+                ep_lists = await asyncio.gather(
+                    *(_hi_gdi_post_list(source, base_url, drive_idx, sd, max_pages=1) for sd in season_subs[:2]),
+                    return_exceptions=True,
+                )
+                for s_dir, ep_files in zip(season_subs[:2], ep_lists):
+                    if not isinstance(ep_files, list):
                         continue
                     for ef in ep_files:
                         ename = str(ef.get("name") or "").strip()
@@ -1434,32 +1443,44 @@ async def http_index_lookup_streams(
     if not sources:
         return []
 
-    meta = await _hi_resolve_id_meta(req_type, base_id)
-    title = (meta.get("title") or "").strip()
-    if not title:
-        return []
+    t0 = time.monotonic()
+    ck = f"{req_type}::{base_id}::{season_filter or 0}::{ep_filter or 0}::{','.join(s['id'] for s in sources)}"
+    cached_res = _HI_STREAM_CACHE.get(ck)
+    if cached_res and (time.time() - cached_res["ts"]) < 300:
+        entries = cached_res["entries"]
+    else:
+        meta = await _hi_resolve_id_meta(req_type, base_id)
+        title = (meta.get("title") or "").strip()
+        if not title:
+            logger.info(f"🌐 [HttpIndex] {req_type} {base_id} -> unresolved title (check TMDB key if tmdb: ID)")
+            return []
 
-    year = meta.get("year")
-    norm_titles = list(dict.fromkeys(
-        _hi_norm_title(t) for t in [title, *(meta.get("alts") or [])] if _hi_norm_title(t)
-    ))
-    if not norm_titles:
-        return []
+        year = meta.get("year")
+        norm_titles = list(dict.fromkeys(
+            _hi_norm_title(t) for t in [title, *(meta.get("alts") or [])] if _hi_norm_title(t)
+        ))
+        if not norm_titles:
+            return []
 
-    raw_lists = await asyncio.gather(
-        *(_hi_collect_source_files(s, req_type, norm_titles, year=year, season_filter=season_filter, ep_filter=ep_filter) for s in sources),
-        return_exceptions=True,
-    )
+        async def _safe_src(s):
+            return await asyncio.wait_for(
+                _hi_collect_source_files(s, req_type, norm_titles, year=year, season_filter=season_filter, ep_filter=ep_filter),
+                timeout=9.0,
+            )
 
-    entries = []
-    seen_keys = set()
-    for res in raw_lists:
-        if isinstance(res, list):
-            for item in res:
-                dk = (item["url"], item.get("unwrap_token") or "")
-                if dk not in seen_keys:
-                    seen_keys.add(dk)
-                    entries.append(item)
+        raw_lists = await asyncio.gather(*(_safe_src(s) for s in sources), return_exceptions=True)
+
+        entries = []
+        seen_keys = set()
+        for res in raw_lists:
+            if isinstance(res, list):
+                for item in res:
+                    dk = (item["url"], item.get("unwrap_token") or "")
+                    if dk not in seen_keys:
+                        seen_keys.add(dk)
+                        entries.append(item)
+        _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "entries": entries})
+        logger.info(f"🌐 [HttpIndex] {req_type} {base_id} ('{title}') -> {len(entries)} stream(s) in {time.monotonic() - t0:.2f}s")
 
     if not entries:
         return []
