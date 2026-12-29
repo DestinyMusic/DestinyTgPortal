@@ -3578,12 +3578,12 @@
                                     <input type="text" id="hi-add-mirrors" data-no-i18n="1" placeholder="https://a.111477.com, https://b.111477.xyz">
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
-                                    <label>Movie Paths (comma-separated)</label>
-                                    <input type="text" id="hi-add-mpaths" data-no-i18n="1" value="/movies/, /misc/anime/">
+                                    <label>Movie Paths (Leave blank for global /)</label>
+                                    <input type="text" id="hi-add-mpaths" data-no-i18n="1" value="" placeholder="/ (global auto-scan) or /movies/, /0:/4K/">
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
-                                    <label>Series / Drama / Anime Paths</label>
-                                    <input type="text" id="hi-add-spaths" data-no-i18n="1" value="/tvs/, /kdrama/, /asiandrama/, /misc/anime/">
+                                    <label>Series / Drama / Anime Paths (Leave blank for global /)</label>
+                                    <input type="text" id="hi-add-spaths" data-no-i18n="1" value="" placeholder="/ (global auto-scan) or /tvs/, /0:/Series/">
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
                                     <label>Auth Mode (Optional — Private Server)</label>
@@ -13609,8 +13609,8 @@
                 name: (document.getElementById('hi-add-name')?.value || '').trim(),
                 base_url,
                 mirror_urls: (document.getElementById('hi-add-mirrors')?.value || '').trim(),
-                movie_paths: (document.getElementById('hi-add-mpaths')?.value || '/movies/').trim(),
-                series_paths: (document.getElementById('hi-add-spaths')?.value || '/tvs/').trim(),
+                movie_paths: (document.getElementById('hi-add-mpaths')?.value || '/').trim(),
+                series_paths: (document.getElementById('hi-add-spaths')?.value || '/').trim(),
                 auth_mode: document.getElementById('hi-add-auth-mode')?.value || 'none',
                 auth_secret: (document.getElementById('hi-add-auth-secret')?.value || '').trim(),
             };
