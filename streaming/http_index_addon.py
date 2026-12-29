@@ -6,6 +6,7 @@ import base64
 import gc
 import hashlib
 import html as _hi_html
+import json
 import re
 import time
 import unicodedata
@@ -44,8 +45,10 @@ _HI_SUBDIR_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
 # key = (req_type, base_id) -> {"fetched_at": float, "title": str, "year": int|None, "alts": list[str]}
 _HI_ID_CACHE = _VideoLRU(250 if _V_LOW_RAM else 600)
 _HI_UNWRAP_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
-_HI_PROXY_REGISTRY = _VideoLRU(80 if _V_LOW_RAM else 200)
+_HI_PROXY_REGISTRY = _VideoLRU(200 if _V_LOW_RAM else 400)
 _HI_META_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
+_HI_ID2PATH_CACHE = _VideoLRU(200 if _V_LOW_RAM else 500)
+_HI_GDI_SOURCES = {}  # source_id -> {"base_url": str, "drive": str}
 
 _HI_SUBDIR_TTL_SEC = 1800
 _HI_ID_TTL_SEC = 86400
@@ -194,6 +197,157 @@ async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = 
 
     raise RuntimeError(f"HTTP {last_status} for {url}")
 
+
+def _hi_decode_gdi(raw_text: str):
+    """Decodes Worker Drive Index plain JSON or obfuscated reversed-Base64 payloads."""
+    s = str(raw_text or "").strip()
+    if not s:
+        return None
+    try:
+        return json.loads(s)
+    except Exception:
+        pass
+    body = s[20:] if s.startswith("Y29kZWlzcHJvdGVjdGVk") else s
+    for cand in (body[::-1], body[:-20][::-1], s[::-1]):
+        idx = cand.find("eyJ")
+        for sub in ([cand] if idx <= 0 else [cand, cand[idx:]]):
+            pad = sub + "=" * ((4 - len(sub) % 4) % 4)
+            try:
+                return json.loads(base64.b64decode(pad).decode("utf-8"))
+            except Exception:
+                pass
+    return None
+
+
+def _hi_gdi_encode_path(raw_path: str) -> str:
+    p = unquote(str(raw_path or "").strip())
+    if not p.startswith("/"):
+        p = "/" + p
+    return quote(p, safe="/-_.~()+,&=:@")
+
+
+def _hi_parse_drive_path(rel_path: str) -> tuple:
+    """Splits '/0:/4K Movies/' -> ('0', '/4K Movies/') or '/' -> ('0', '/')."""
+    s = str(rel_path or "/").strip()
+    if not s.startswith("/"):
+        s = "/" + s
+    m = re.match(r"^/(\d+):(?:/(.*))?$", s)
+    if m:
+        inner = "/" + (m.group(2) or "").lstrip("/")
+        if inner != "/" and not inner.endswith("/"):
+            inner += "/"
+        return m.group(1), inner
+    inner = "/" if s in ("", "/") else ("/" + s.strip("/") + "/")
+    return "0", inner
+
+
+async def _hi_gdi_post(source: dict, url: str, form_data: dict, timeout_sec: int = 15) -> str:
+    """Sends FormData first, auto-falling back to JSON for GoIndex/GDIndex forks."""
+    sess = await _video_http()
+    hdrs = _hi_http_headers(url, source=source)
+    t_out = aiohttp.ClientTimeout(total=timeout_sec, connect=8)
+    async with sess.post(url, data=form_data, headers=hdrs, allow_redirects=True, timeout=t_out) as resp:
+        if resp.status == 200:
+            return await resp.text(errors="ignore")
+        if resp.status not in (400, 415, 500):
+            return ""
+    json_body = {
+        k: (None if (k == "page_token" and v == "") else (int(v) if k == "page_index" and str(v).isdigit() else v))
+        for k, v in form_data.items()
+    }
+    async with sess.post(url, json=json_body, headers=hdrs, allow_redirects=True, timeout=t_out) as resp2:
+        if resp2.status == 200:
+            return await resp2.text(errors="ignore")
+    return ""
+
+
+async def _hi_gdi_post_list(source: dict, base_url: str, drive_idx: str, inner_path: str, max_pages: int = 2) -> list:
+    enc_inner = _hi_gdi_encode_path(inner_path)
+    if not enc_inner.endswith("/"):
+        enc_inner += "/"
+    url = f"{base_url.rstrip('/')}/{drive_idx}:{enc_inner}"
+    all_files = []
+    page_token = ""
+    for page_i in range(max_pages):
+        raw = await _hi_gdi_post(
+            source, url, {"password": "", "page_token": page_token, "page_index": str(page_i)}, timeout_sec=20
+        )
+        dec = _hi_decode_gdi(raw)
+        if not isinstance(dec, dict):
+            break
+        files = (dec.get("data") or {}).get("files") or dec.get("files") or []
+        if not isinstance(files, list):
+            break
+        all_files.extend(f for f in files if isinstance(f, dict))
+        page_token = str(dec.get("nextPageToken") or "").strip()
+        if not page_token:
+            break
+    return all_files
+
+
+async def _hi_gdi_search(source: dict, base_url: str, drive_idx: str, query: str) -> list:
+    q = str(query or "").strip()
+    if not q:
+        return []
+    url = f"{base_url.rstrip('/')}/{drive_idx}:search"
+    try:
+        raw = await _hi_gdi_post(
+            source, url, {"q": q, "page_token": "", "page_index": "0"}, timeout_sec=12
+        )
+        dec = _hi_decode_gdi(raw)
+        if not isinstance(dec, dict):
+            return []
+        files = (dec.get("data") or {}).get("files") or dec.get("files") or []
+        return [f for f in files if isinstance(f, dict)] if isinstance(files, list) else []
+    except Exception:
+        return []
+
+
+async def _hi_gdi_id2path(source: dict, base_url: str, drive_idx: str, file_id: str) -> str:
+    fid = str(file_id or "").strip()
+    if not fid:
+        return ""
+    ck = f"{source.get('id')}::{drive_idx}::{fid}"
+    hit = _HI_ID2PATH_CACHE.get(ck)
+    if hit:
+        return hit
+    url = f"{base_url.rstrip('/')}/{drive_idx}:id2path"
+    try:
+        raw = (await _hi_gdi_post(source, url, {"id": fid}, timeout_sec=10)).strip()
+        if raw.startswith(("Y29kZWlzcHJvdGVjdGVk", "{")):
+            dec = _hi_decode_gdi(raw)
+            if isinstance(dec, dict):
+                raw = str(dec.get("path") or dec.get("data") or "").strip()
+            elif isinstance(dec, str):
+                raw = dec.strip()
+        if raw.startswith("/"):
+            _HI_ID2PATH_CACHE.set(ck, raw)
+            return raw
+    except Exception:
+        pass
+    return ""
+
+
+def _hi_gdi_files_to_rows(base_url: str, drive_idx: str, inner_path: str, files: list) -> list:
+    prefix = inner_path if inner_path.endswith("/") else (inner_path + "/")
+    if not prefix.startswith("/"):
+        prefix = "/" + prefix
+    rows = []
+    for f in files:
+        name = str(f.get("name") or "").strip()
+        if not name:
+            continue
+        mime = str(f.get("mimeType") or "").lower()
+        is_dir = ("folder" in mime) or (mime == "application/vnd.google-apps.folder")
+        try:
+            sz = int(f.get("size") or 0)
+        except Exception:
+            sz = 0
+        raw_full_path = f"{prefix}{name}/" if is_dir else f"{prefix}{name}"
+        full_url = f"{base_url.rstrip('/')}/{drive_idx}:{_hi_gdi_encode_path(raw_full_path)}"
+        rows.append((name, full_url, is_dir, max(0, sz)))
+    return rows
+
 def _hi_parse_directory_rows(raw_html: str, page_url: str) -> list:
     """
     Parses a.111477.xyz custom <tr data-entry="true"> tables (with exact byte sizes)
@@ -245,22 +399,51 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
             return cached
 
         candidates = _hi_clean_urls([base_url, *(source.get("mirror_urls") or [])])
+        drive_idx, inner_path = _hi_parse_drive_path(rel_path)
+        parsed_rows = []
         raw_html, effective_url, last_err = "", "", None
-        for cand_base in candidates:
-            target_url = urljoin(cand_base + "/", rel_path.lstrip("/"))
-            try:
-                raw_html, effective_url = await _hi_fetch_html(
-                    target_url, timeout_sec=35, extra_headers=_hi_source_headers(source)
-                )
-                break
-            except Exception as exc:
-                last_err = exc
-                continue
-        if not raw_html:
-            raise RuntimeError(f"All mirrors failed for {rel_path}: {last_err}")
 
-        parsed_rows = _hi_parse_directory_rows(raw_html, effective_url)
-        del raw_html  # Release large HTML buffer immediately
+        # Fast path if already identified as a Worker / Drive Index API
+        if sid in _HI_GDI_SOURCES:
+            for cand_base in candidates:
+                try:
+                    g_files = await _hi_gdi_post_list(source, cand_base, drive_idx, inner_path, max_pages=2)
+                    if g_files:
+                        parsed_rows = _hi_gdi_files_to_rows(cand_base, drive_idx, inner_path, g_files)
+                        effective_url = f"{cand_base}/{drive_idx}:{_hi_gdi_encode_path(inner_path)}"
+                        break
+                except Exception as exc:
+                    last_err = exc
+
+        if not parsed_rows:
+            used_base = candidates[0] if candidates else base_url
+            for cand_base in candidates:
+                target_url = urljoin(cand_base + "/", rel_path.lstrip("/"))
+                try:
+                    raw_html, effective_url = await _hi_fetch_html(
+                        target_url, timeout_sec=35, extra_headers=_hi_source_headers(source)
+                    )
+                    used_base = cand_base
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    continue
+            if not raw_html:
+                raise RuntimeError(f"All mirrors failed for {rel_path}: {last_err}")
+
+            parsed_rows = _hi_parse_directory_rows(raw_html, effective_url)
+            del raw_html  # Release large HTML buffer immediately
+
+            # Auto-probe Drive-Index POST API whenever HTML returns an SPA shell (works on workers.dev & custom domains)
+            if len(parsed_rows) <= 2:
+                try:
+                    g_files = await _hi_gdi_post_list(source, used_base, drive_idx, inner_path, max_pages=2)
+                    if g_files:
+                        _HI_GDI_SOURCES[sid] = {"base_url": used_base, "drive": drive_idx}
+                        parsed_rows = _hi_gdi_files_to_rows(used_base, drive_idx, inner_path, g_files)
+                        effective_url = f"{used_base}/{drive_idx}:{_hi_gdi_encode_path(inner_path)}"
+                except Exception:
+                    pass
 
         # If a root/drive page only lists drive mounts (e.g. /0:/) or 1 wrapper folder, follow it once
         norm_rel = "/" + rel_path.strip("/") + ("/" if rel_path.strip("/") else "")
@@ -322,6 +505,15 @@ async def _hi_get_subdir_rows(dir_url: str, force: bool = False, source: dict = 
     cached = _HI_SUBDIR_CACHE.get(dir_url)
     if not force and cached and (time.time() - cached["fetched_at"]) < _HI_SUBDIR_TTL_SEC:
         return cached["rows"]
+    sid = str((source or {}).get("id") or "")
+    if sid and sid in _HI_GDI_SOURCES:
+        parsed_u = urlparse(dir_url)
+        b_url = f"{parsed_u.scheme}://{parsed_u.netloc}"
+        d_idx, inn = _hi_parse_drive_path(unquote(parsed_u.path))
+        g_files = await _hi_gdi_post_list(source, b_url, d_idx, inn, max_pages=2)
+        rows = _hi_gdi_files_to_rows(b_url, d_idx, inn, g_files)
+        _HI_SUBDIR_CACHE.set(dir_url, {"fetched_at": time.time(), "rows": rows})
+        return rows
     raw_html, effective_url = await _hi_fetch_html(
         dir_url, timeout_sec=12, extra_headers=_hi_source_headers(source)
     )
@@ -665,6 +857,182 @@ async def _hi_unwrap_entry(entry: dict) -> list:
     return out
 
 
+async def _hi_collect_gdi_files(
+    source: dict,
+    req_type: str,
+    norm_titles: list,
+    raw_paths: list,
+    year=None,
+    season_filter=None,
+    ep_filter=None,
+) -> list:
+    """Uses Drive-Index POST /:search + /:id2path for instant global or path-scoped lookups."""
+    sid = str(source["id"])
+    ginfo = _HI_GDI_SOURCES.get(sid) or {}
+    base_url = ginfo.get("base_url") or str(source.get("base_url") or "").rstrip("/")
+    global_mode = _hi_is_global_root(raw_paths)
+
+    drives = []
+    allowed_prefixes = []
+    for rp in (raw_paths or ["/"]):
+        d_idx, inn = _hi_parse_drive_path(rp)
+        if d_idx not in drives:
+            drives.append(d_idx)
+        if not global_mode and inn != "/":
+            allowed_prefixes.append(unquote(inn).rstrip("/").lower() + "/")
+    if not drives:
+        drives = [ginfo.get("drive") or "0"]
+
+    search_terms = [t for t in norm_titles if len(t) >= 2][:2]
+    if not search_terms:
+        return []
+
+    def _title_ok(fname: str, folder_hint: str = "", in_matched_folder: bool = False) -> bool:
+        p = _video_parse_release_info(
+            fname, caption=folder_hint, source_category=("movie" if req_type == "movie" else "series")
+        )
+        if req_type != "movie":
+            if not in_matched_folder:
+                f_nt = _hi_norm_title(p.get("clean_title") or fname)
+                if not any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles):
+                    return False
+            if ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
+                return False
+            return True
+
+        f_nt = _hi_norm_title(p.get("clean_title") or fname)
+        if not any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles):
+            return False
+        f_yr = int(p.get("year") or 0)
+        if year and f_yr and abs(f_yr - int(year)) > 1:
+            return False
+        return True
+
+    def _path_allowed(full_rel_path: str) -> bool:
+        if global_mode or not allowed_prefixes:
+            return True
+        low_p = unquote(full_rel_path).lower()
+        return any(low_p.startswith(pref) for pref in allowed_prefixes)
+
+    found = []
+    seen_urls = set()
+
+    for drive_idx in drives[:4]:
+        search_res = await asyncio.gather(
+            *(_hi_gdi_search(source, base_url, drive_idx, q) for q in search_terms),
+            return_exceptions=True,
+        )
+        video_hits = []
+        folder_hits = []
+        seen_ids = set()
+        for res in search_res:
+            if not isinstance(res, list):
+                continue
+            for f in res:
+                fid = str(f.get("id") or "").strip()
+                name = str(f.get("name") or "").strip()
+                if not fid or not name or fid in seen_ids:
+                    continue
+                seen_ids.add(fid)
+                mime = str(f.get("mimeType") or "").lower()
+                if "folder" in mime:
+                    n_dir = _hi_norm_title(name)
+                    if any(nt in n_dir for nt in norm_titles):
+                        folder_hits.append(f)
+                elif _hi_is_video_name(name) and _title_ok(name):
+                    video_hits.append(f)
+
+        video_hits.sort(key=lambda x: int(x.get("size") or 0), reverse=True)
+        v_paths = await asyncio.gather(
+            *(_hi_gdi_id2path(source, base_url, drive_idx, f["id"]) for f in video_hits[:18]),
+            return_exceptions=True,
+        )
+        for f, rel_p in zip(video_hits[:18], v_paths):
+            if not isinstance(rel_p, str) or not rel_p.startswith("/") or not _path_allowed(rel_p):
+                continue
+            full_url = f"{base_url.rstrip('/')}/{drive_idx}:{_hi_gdi_encode_path(rel_p)}"
+            if full_url in seen_urls:
+                continue
+            seen_urls.add(full_url)
+            folder_p = rel_p.rsplit("/", 1)[0].strip("/")
+            found.append({
+                "source_id": sid,
+                "source_name": source.get("name") or "HTTP Index",
+                "proxied_override": source.get("proxied_playback"),
+                "filename": str(f.get("name") or rel_p.rsplit("/", 1)[-1]),
+                "url": full_url,
+                "size_bytes": int(f.get("size") or 0),
+                "folder_path": f"{drive_idx}:/{folder_p}" if folder_p else f"{drive_idx}:",
+            })
+
+        if folder_hits and (len(found) < 4 or req_type != "movie"):
+            f_paths = await asyncio.gather(
+                *(_hi_gdi_id2path(source, base_url, drive_idx, f["id"]) for f in folder_hits[:3]),
+                return_exceptions=True,
+            )
+            for _f, f_rel in zip(folder_hits[:3], f_paths):
+                if not isinstance(f_rel, str) or not f_rel.startswith("/") or not _path_allowed(f_rel + "/"):
+                    continue
+                try:
+                    sub_files = await _hi_gdi_post_list(source, base_url, drive_idx, f_rel + "/", max_pages=1)
+                except Exception:
+                    continue
+                season_subs = []
+                for sf in sub_files:
+                    sname = str(sf.get("name") or "").strip()
+                    smime = str(sf.get("mimeType") or "").lower()
+                    if not sname:
+                        continue
+                    if "folder" in smime:
+                        if req_type != "movie" and season_filter is not None:
+                            sm = _HI_SEASON_DIR_RE.search(sname)
+                            if sm and int(sm.group(1)) == int(season_filter):
+                                season_subs.append(f"{f_rel.rstrip('/')}/{sname}/")
+                        continue
+                    if not _hi_is_video_name(sname) or not _title_ok(sname, folder_hint=f_rel, in_matched_folder=True):
+                        continue
+                    file_rel = f"{f_rel.rstrip('/')}/{sname}"
+                    full_url = f"{base_url.rstrip('/')}/{drive_idx}:{_hi_gdi_encode_path(file_rel)}"
+                    if full_url in seen_urls:
+                        continue
+                    seen_urls.add(full_url)
+                    found.append({
+                        "source_id": sid,
+                        "source_name": source.get("name") or "HTTP Index",
+                        "proxied_override": source.get("proxied_playback"),
+                        "filename": sname,
+                        "url": full_url,
+                        "size_bytes": int(sf.get("size") or 0),
+                        "folder_path": f"{drive_idx}:/{f_rel.strip('/')}",
+                    })
+                for s_dir in season_subs[:2]:
+                    try:
+                        ep_files = await _hi_gdi_post_list(source, base_url, drive_idx, s_dir, max_pages=1)
+                    except Exception:
+                        continue
+                    for ef in ep_files:
+                        ename = str(ef.get("name") or "").strip()
+                        if "folder" in str(ef.get("mimeType") or "").lower() or not _hi_is_video_name(ename):
+                            continue
+                        if not _title_ok(ename, folder_hint=s_dir, in_matched_folder=True):
+                            continue
+                        file_rel = f"{s_dir.rstrip('/')}/{ename}"
+                        full_url = f"{base_url.rstrip('/')}/{drive_idx}:{_hi_gdi_encode_path(file_rel)}"
+                        if full_url in seen_urls:
+                            continue
+                        seen_urls.add(full_url)
+                        found.append({
+                            "source_id": sid,
+                            "source_name": source.get("name") or "HTTP Index",
+                            "proxied_override": source.get("proxied_playback"),
+                            "filename": ename,
+                            "url": full_url,
+                            "size_bytes": int(ef.get("size") or 0),
+                            "folder_path": f"{drive_idx}:/{s_dir.strip('/')}",
+                        })
+    return found
+
+
 async def _hi_collect_source_files(
     source: dict,
     req_type: str,
@@ -676,6 +1044,20 @@ async def _hi_collect_source_files(
     """Returns list of dicts: {source_name, proxied_override, filename, url, size_bytes, folder_path}."""
     raw_paths = source.get("movie_paths") or ["/movies/"] if req_type == "movie" else source.get("series_paths") or ["/tvs/"]
     global_mode = _hi_is_global_root(raw_paths)
+
+    # Auto-detect Worker/Drive Index API on cold cache (works on workers.dev & custom domains)
+    sid = str(source.get("id") or "")
+    probe_path = raw_paths[0] if raw_paths else "/"
+    if sid not in _HI_GDI_SOURCES and (sid, probe_path) not in _HI_ROOT_CACHE:
+        try:
+            await _hi_get_root_index(source, probe_path, force=False)
+        except Exception:
+            pass
+    if sid in _HI_GDI_SOURCES:
+        return await _hi_collect_gdi_files(
+            source, req_type, norm_titles, raw_paths,
+            year=year, season_filter=season_filter, ep_filter=ep_filter,
+        )
     paths = ["/"] if global_mode else raw_paths
     found = []
     seen_urls = set()
@@ -951,6 +1333,39 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
 
     src = _hi_get_source_by_id(entry.get("source_id"))
     auth_hdrs = _hi_source_headers(src)
+    if auth_hdrs and base_url:
+        ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
+        auth_tok = hashlib.md5(f"auth:{entry.get('source_id')}:{entry['url']}".encode()).hexdigest()[:16]
+        _HI_PROXY_REGISTRY.set(auth_tok, {
+            "source_id": entry.get("source_id"),
+            "parts": [{"url": entry["url"], "start": 0, "end": sz_bytes, "size": sz_bytes}],
+            "size": sz_bytes,
+            "mime": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
+            "offset": 0,
+            "method": 0,
+        })
+        safe_fn = quote(fname, safe="-_.~(),'!+;=@")
+        final_url = f"{base_url.rstrip('/')}/http-unwrap/{auth_tok}/{safe_fn}"
+        loc_line = f"📂 /{folder_path}\n" if folder_path else ""
+        card_desc = f"🔐 {src_name} Direct Auth\n{loc_line}{desc}"
+        is_web_ready = fname.lower().endswith((".mp4", ".webm")) and not any(
+            t in str(parsed.get("audio") or "").lower() for t in ("ac3", "dd+", "dts", "truehd", "atmos")
+        )
+        return {
+            "_rank": _video_quality_rank(parsed),
+            "_size": sz_bytes,
+            "name": f"🌐 {s_name}",
+            "title": card_desc,
+            "description": card_desc,
+            "url": final_url,
+            "behaviorHints": {
+                "bingeGroup": f"httpidx-auth-{base_id}-{res}",
+                "filename": fname,
+                "videoSize": sz_bytes,
+                "notWebReady": not is_web_ready,
+            },
+        }
+
     final_url = entry["url"]
     is_cf = False
     if use_proxy and not auth_hdrs:
@@ -1240,6 +1655,7 @@ async def _api_http_index_update_source(request):
 
     for k in [k for k in list(_HI_ROOT_CACHE.keys()) if k[0] == sid]:
         _HI_ROOT_CACHE.pop(k, None)
+    _HI_GDI_SOURCES.pop(sid, None)
     _HI_META_CACHE.clear()
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
@@ -1257,6 +1673,8 @@ async def _api_http_index_delete_source(request):
         return web.json_response({"status": "error", "message": "Source not found."}, status=404)
     for k in [k for k in list(_HI_ROOT_CACHE.keys()) if k[0] == sid]:
         _HI_ROOT_CACHE.pop(k, None)
+    _HI_GDI_SOURCES.pop(sid, None)
+    _HI_META_CACHE.clear()
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
     return web.json_response({"status": "success", "message": "HTTP Index source removed."})
@@ -1338,7 +1756,27 @@ async def _hi_unwrap_stream_handler(request):
     if not spec:
         return web.Response(status=404, text="Unwrapped stream expired; reopen movie in Stremio", headers=_v_cors_headers())
 
-    sz = int(spec["size"])
+    src = _hi_get_source_by_id(spec.get("source_id"))
+    sz = int(spec.get("size") or 0)
+    if sz <= 0 and spec.get("parts"):
+        try:
+            sess = await _video_http()
+            p0 = spec["parts"][0]
+            async with sess.head(
+                p0["url"],
+                headers=_hi_http_headers(p0["url"], source=src),
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as hr:
+                sz = int(hr.headers.get("Content-Length") or 0)
+                if sz > 0:
+                    spec["size"] = sz
+                    p0["end"] = sz
+                    p0["size"] = sz
+        except Exception:
+            sz = 0
+    if sz <= 0:
+        return web.Response(status=502, text="Upstream file size unavailable", headers=_v_cors_headers())
     mime = spec.get("mime") or "video/x-matroska"
     z_off = int(spec.get("offset") or 0)
     z_m = int(spec.get("method") or 0)
@@ -1383,8 +1821,6 @@ async def _hi_unwrap_stream_handler(request):
     if request.method == "HEAD":
         return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
 
-    src = _hi_get_source_by_id(spec.get("source_id"))
-
     async def _stream_parts(p_off: int, p_len: int):
         sess = await _video_http()
         t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
@@ -1398,6 +1834,7 @@ async def _hi_unwrap_stream_handler(request):
             async with sess.get(
                 p["url"],
                 headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}, source=src),
+                allow_redirects=True,
                 timeout=t_out,
             ) as up:
                 if up.status >= 400:
