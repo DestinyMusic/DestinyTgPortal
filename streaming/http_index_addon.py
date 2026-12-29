@@ -1077,6 +1077,47 @@ async def _hi_collect_gdi_files(
     return found
 
 
+async def _hi_finalize_entries(found: list) -> list:
+    """Groups split parts (.001/.002/...) per folder and unwraps .zip/.iso entries."""
+    if not found:
+        return []
+    singles, split_groups = [], {}
+    for it in found:
+        sp = _v_parse_split_info(it["filename"], "")
+        if not sp:
+            singles.append(it)
+            continue
+        nkey, pnum, stripped, _iz = sp
+        split_groups.setdefault((it["folder_path"], nkey), []).append((pnum, stripped, it))
+
+    for (_fp, _nk), grp in split_groups.items():
+        by_num = {}
+        for pnum, stripped, it in grp:
+            by_num.setdefault(pnum, (stripped, it))
+        nums = sorted(by_num.keys())
+        if len(nums) < 2 or nums != list(range(1, len(nums) + 1)):
+            continue
+        stripped, first_it = by_num[1]
+        parts_map, cum = [], 0
+        for n in nums:
+            pit = by_num[n][1]
+            psz = int(pit.get("size_bytes") or 0)
+            if psz <= 0:
+                parts_map = []
+                break
+            parts_map.append({"url": pit["url"], "start": cum, "end": cum + psz, "size": psz})
+            cum += psz
+        if len(parts_map) >= 2:
+            singles.append({**first_it, "filename": stripped, "size_bytes": cum, "parts": parts_map})
+
+    unwrapped = await asyncio.gather(*(_hi_unwrap_entry(it) for it in singles), return_exceptions=True)
+    final = []
+    for res in unwrapped:
+        if isinstance(res, list):
+            final.extend(res)
+    return final
+
+
 async def _hi_collect_source_files(
     source: dict,
     req_type: str,
@@ -1099,11 +1140,12 @@ async def _hi_collect_source_files(
         except Exception:
             pass
     if sid in _HI_GDI_SOURCES:
-        return await _hi_collect_gdi_files(
+        gdi_found = await _hi_collect_gdi_files(
             source, req_type, norm_titles, raw_paths,
             year=year, season_filter=season_filter, ep_filter=ep_filter,
             stem_titles=stem_titles,
         )
+        return await _hi_finalize_entries(gdi_found)
     paths = ["/"] if global_mode else raw_paths
     found = []
     seen_urls = set()
@@ -1238,45 +1280,7 @@ async def _hi_collect_source_files(
                             })
 
     await asyncio.gather(*(_scan_path(p, allow_expand=True) for p in paths), return_exceptions=True)
-    if not found:
-        return []
-
-    # Group split files (.001/.002/...) inside the same folder
-    singles, split_groups = [], {}
-    for it in found:
-        sp = _v_parse_split_info(it["filename"], "")
-        if not sp:
-            singles.append(it)
-            continue
-        nkey, pnum, stripped, _iz = sp
-        split_groups.setdefault((it["folder_path"], nkey), []).append((pnum, stripped, it))
-
-    for (_fp, _nk), grp in split_groups.items():
-        by_num = {}
-        for pnum, stripped, it in grp:
-            by_num.setdefault(pnum, (stripped, it))
-        nums = sorted(by_num.keys())
-        if len(nums) < 2 or nums != list(range(1, len(nums) + 1)):
-            continue
-        stripped, first_it = by_num[1]
-        parts_map, cum = [], 0
-        for n in nums:
-            pit = by_num[n][1]
-            psz = int(pit.get("size_bytes") or 0)
-            if psz <= 0:
-                parts_map = []
-                break
-            parts_map.append({"url": pit["url"], "start": cum, "end": cum + psz, "size": psz})
-            cum += psz
-        if len(parts_map) >= 2:
-            singles.append({**first_it, "filename": stripped, "size_bytes": cum, "parts": parts_map})
-
-    unwrapped = await asyncio.gather(*(_hi_unwrap_entry(it) for it in singles), return_exceptions=True)
-    final = []
-    for res in unwrapped:
-        if isinstance(res, list):
-            final.extend(res)
-    return final
+    return await _hi_finalize_entries(found)
     
 def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name: str, preset: str, base_url: str = "") -> dict:
     fname = entry["filename"]
@@ -1354,28 +1358,77 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
         use_proxy = bool(cfg.get("proxied_playback", False))
 
     unwrap_tok = entry.get("unwrap_token")
-    if unwrap_tok and base_url:
-        if entry.get("unwrap_spec"):
-            _HI_PROXY_REGISTRY.set(unwrap_tok, entry["unwrap_spec"])
-        safe_fn = quote(fname, safe="-_.~(),'!+;=@")
-        final_url = f"{base_url.rstrip('/')}/http-unwrap/{unwrap_tok}/{safe_fn}"
-        is_cf = False
+    if unwrap_tok:
+        spec = entry.get("unwrap_spec") or _HI_PROXY_REGISTRY.get(unwrap_tok)
+        if spec:
+            _HI_PROXY_REGISTRY.set(unwrap_tok, spec)
         loc_line = f"📂 /{folder_path}\n" if folder_path else ""
-        card_desc = f"📀 {src_name} Unwrapped\n{loc_line}{desc}"
-        return {
-            "_rank": _video_quality_rank(parsed),
-            "_size": sz_bytes,
-            "name": f"📀 {s_name}",
-            "title": card_desc,
-            "description": card_desc,
-            "url": final_url,
-            "behaviorHints": {
-                "bingeGroup": f"httpidx-unwrap-{base_id}-{res}",
-                "filename": fname,
-                "videoSize": sz_bytes,
-                "notWebReady": True,
-            },
-        }
+
+        # 1. Offload contiguous .iso, STORED .zip, and .001 splits to CF Worker /vmap (0% VPS BW)
+        if (
+            spec
+            and int(spec.get("method") or 0) == 0
+            and int(spec.get("outer_method") or 0) == 0
+            and not spec.get("slices")
+        ):
+            wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+            if wp is not None:
+                u_src = _hi_get_source_by_id(spec.get("source_id") or entry.get("source_id"))
+                vparts = [
+                    {
+                        "u": p["url"],
+                        "l": int(p.get("size") or 0),
+                        "h": _hi_http_headers(p["url"], source=u_src),
+                    }
+                    for p in (spec.get("parts") or [])
+                ]
+                cf_vmap = wp.build_virtual_stream_url(
+                    parts=vparts,
+                    total_size=int(spec.get("size") or sz_bytes),
+                    inner_offset=int(spec.get("offset") or 0),
+                    filename=fname,
+                    mime=spec.get("mime") or "video/x-matroska",
+                    compression_method=0,
+                    feature="direct_stream",
+                    ttl=43200,
+                    count_dispatch=False,
+                )
+                if cf_vmap:
+                    card_desc = f"⚡ {src_name} CF Edge Unwrapped • 0 Server BW\n{loc_line}{desc}"
+                    return {
+                        "_rank": _video_quality_rank(parsed),
+                        "_size": sz_bytes,
+                        "name": f"⚡📀 {s_name}",
+                        "title": card_desc,
+                        "description": card_desc,
+                        "url": cf_vmap,
+                        "behaviorHints": {
+                            "bingeGroup": f"httpidx-cf-vmap-{base_id}-{res}",
+                            "filename": fname,
+                            "videoSize": sz_bytes,
+                            "notWebReady": True,
+                        },
+                    }
+
+        # 2. Fallback to VPS /http-unwrap/ (DEFLATE ZIPs, fragmented ISO slices, or Worker Pool OFF)
+        if base_url:
+            safe_fn = quote(fname, safe="-_.~(),'!+;=@")
+            final_url = f"{base_url.rstrip('/')}/http-unwrap/{unwrap_tok}/{safe_fn}"
+            card_desc = f"📀 {src_name} Unwrapped\n{loc_line}{desc}"
+            return {
+                "_rank": _video_quality_rank(parsed),
+                "_size": sz_bytes,
+                "name": f"📀 {s_name}",
+                "title": card_desc,
+                "description": card_desc,
+                "url": final_url,
+                "behaviorHints": {
+                    "bingeGroup": f"httpidx-unwrap-{base_id}-{res}",
+                    "filename": fname,
+                    "videoSize": sz_bytes,
+                    "notWebReady": True,
+                },
+            }
 
     src = _hi_get_source_by_id(entry.get("source_id"))
     auth_hdrs = _hi_source_headers(src)
