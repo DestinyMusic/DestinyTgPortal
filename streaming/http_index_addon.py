@@ -769,7 +769,91 @@ async def _hi_read_parts_range(parts_map: list, off: int, length: int, source: d
     return bytes(out[:length])
 
 
-async def _hi_unwrap_entry(entry: dict) -> list:
+async def _hi_read_zip_cd_fast(_h_read, raw_size: int):
+    """Reads ZIP/ZIP64 Central Directory in 1 tail fetch. Returns (rows_or_None, is_pk)."""
+    _u16 = lambda b, o: int.from_bytes(b[o:o + 2], "little")
+    _u32 = lambda b, o: int.from_bytes(b[o:o + 4], "little")
+    _u64 = lambda b, o: int.from_bytes(b[o:o + 8], "little")
+
+    tail_len = min(262144, raw_size)
+    tail_base = raw_size - tail_len
+    tail = await _h_read(tail_base, tail_len)
+    epos = tail.rfind(b"PK\x05\x06")
+    if epos < 0 or epos + 22 > len(tail):
+        return None, False
+
+    cd_sz, cd_off = _u32(tail, epos + 12), _u32(tail, epos + 16)
+    if cd_off == 0xFFFFFFFF or cd_sz == 0xFFFFFFFF:
+        lp = epos - 20
+        if lp < 0 or tail[lp:lp + 4] != b"PK\x06\x07":
+            return None, True
+        z64_off = _u64(tail, lp + 8)
+        if tail_base <= z64_off and z64_off + 56 <= raw_size:
+            z64 = tail[z64_off - tail_base:z64_off - tail_base + 56]
+        else:
+            z64 = await _h_read(z64_off, 56)
+        if len(z64) < 56 or z64[:4] != b"PK\x06\x06":
+            return None, True
+        cd_sz, cd_off = _u64(z64, 40), _u64(z64, 48)
+
+    if cd_sz <= 0 or cd_off >= raw_size:
+        return None, True
+    if cd_off >= tail_base and cd_off + cd_sz <= raw_size:
+        cd_buf = tail[cd_off - tail_base:cd_off - tail_base + cd_sz]
+    else:
+        cd_buf = await _h_read(cd_off, min(cd_sz, 512 * 1024))
+
+    rows = []
+    p = 0
+    while p + 46 <= len(cd_buf) and cd_buf[p:p + 4] == b"PK\x01\x02":
+        m = _u16(cd_buf, p + 10)
+        cs = _u32(cd_buf, p + 20)
+        us = _u32(cd_buf, p + 24)
+        nl = _u16(cd_buf, p + 28)
+        el = _u16(cd_buf, p + 30)
+        cl = _u16(cd_buf, p + 32)
+        lhoff = _u32(cd_buf, p + 42)
+        fn = cd_buf[p + 46:p + 46 + nl].decode("utf-8", "ignore")
+        ex = cd_buf[p + 46 + nl:p + 46 + nl + el]
+        p += 46 + nl + el + cl
+        ep = 0
+        while ep + 4 <= len(ex):
+            eid, esz = _u16(ex, ep), _u16(ex, ep + 2)
+            if eid == 1:
+                o = ep + 4
+                eend = min(len(ex), o + esz)
+                if us == 0xFFFFFFFF and o + 8 <= eend:
+                    us = _u64(ex, o); o += 8
+                if cs == 0xFFFFFFFF and o + 8 <= eend:
+                    cs = _u64(ex, o); o += 8
+                if lhoff == 0xFFFFFFFF and o + 8 <= eend:
+                    lhoff = _u64(ex, o); o += 8
+                break
+            ep += 4 + esz
+        if fn.endswith("/"):
+            continue
+        base_f = fn.split("/")[-1].split("\\")[-1]
+        if not base_f or base_f.startswith("._") or "." not in base_f:
+            continue
+        ext = base_f.rsplit(".", 1)[-1].lower()
+        if ext == "zip":
+            return None, True  # Nested archive -> fall back to _v_resolve_zip64_entries
+        if ext not in VIDEO_FILE_EXTS and ext != "iso":
+            continue
+        if m not in (0, 8) or us <= 0:
+            continue
+        rows.append({
+            "base": base_f,
+            "ext": ext,
+            "method": m,
+            "size": us,
+            "comp_size": cs if m == 8 else us,
+            "lhoff": lhoff,
+        })
+    return rows, True
+
+
+async def _hi_unwrap_entry(entry: dict, req_type: str = "movie", season_filter=None, ep_filter=None) -> list:
     """Unwraps .iso, .zip, .iso.zip, .zip.zip, and split parts on demand; passes normal videos straight through."""
     fname = entry["filename"]
     low = fname.lower()
@@ -780,7 +864,9 @@ async def _hi_unwrap_entry(entry: dict) -> list:
     if not (is_split or is_iso or is_zip):
         return [entry]
 
-    cache_key = entry["url"] + (f"::{len(parts_map)}" if is_split else "")
+    base_cache_key = entry["url"] + (f"::{len(parts_map)}" if is_split else "")
+    ep_tag = f"::s{season_filter or 0}e{ep_filter or 0}" if (is_zip and req_type != "movie" and ep_filter is not None) else ""
+    cache_key = base_cache_key + ep_tag
     cached = _HI_UNWRAP_CACHE.get(cache_key)
     if cached and (time.time() - cached["ts"]) < 21600:
         return cached["items"]
@@ -806,14 +892,58 @@ async def _hi_unwrap_entry(entry: dict) -> list:
 
     out = []
     if is_zip:
-        magic = await _h_read(0, 4)
-        if not magic.startswith(b"PK"):
-            iso_sig = await _h_read(0x8000, 6) if raw_size > 0x8006 else b""
-            if iso_sig[1:6] in (b"CD001", b"BEA01") or low.endswith(".iso.zip"):
-                raw_iso = fname[:-4] if low.endswith(".zip") else f"{fname}.iso"
-                z_entries = [{"base": raw_iso, "ext": "iso", "data_offset": 0, "size": raw_size, "method": 0}]
+        cd_ck = base_cache_key + "::cd"
+        cd_cached = _HI_UNWRAP_CACHE.get(cd_ck)
+        if cd_cached and (time.time() - cd_cached["ts"]) < 21600:
+            cd_rows, is_pk = cd_cached["rows"], True
+        else:
+            cd_rows, is_pk = await _hi_read_zip_cd_fast(_h_read, raw_size)
+            if cd_rows is not None:
+                _HI_UNWRAP_CACHE.set(cd_ck, {"ts": time.time(), "rows": cd_rows})
+
+        if cd_rows is not None:
+            targets = cd_rows
+            if req_type != "movie" and ep_filter is not None:
+                targets = [
+                    r for r in cd_rows
+                    if _hi_episode_matches(r["base"], season_filter or 1, ep_filter)
+                ]
+            sem = asyncio.Semaphore(6)
+
+            async def _resolve_lfh(r):
+                async with sem:
+                    lfh = await _h_read(r["lhoff"], min(1024, max(0, raw_size - r["lhoff"])))
+                    if len(lfh) < 30 or lfh[:4] != b"PK\x03\x04":
+                        return None
+                    l_nl = int.from_bytes(lfh[26:28], "little")
+                    l_el = int.from_bytes(lfh[28:30], "little")
+                    d_off = r["lhoff"] + 30 + l_nl + l_el
+                    if d_off + (r["comp_size"] if r["method"] == 8 else r["size"]) > raw_size:
+                        return None
+                    return {
+                        "base": r["base"],
+                        "ext": r["ext"],
+                        "data_offset": d_off,
+                        "size": r["size"],
+                        "method": r["method"],
+                        "comp_size": r["comp_size"],
+                    }
+
+            z_entries = [
+                ze for ze in await asyncio.gather(*(_resolve_lfh(r) for r in targets[:15]))
+                if ze is not None
+            ]
+        elif not is_pk:
+            magic = await _h_read(0, 4)
+            if magic.startswith(b"PK"):
+                z_entries = await _v_resolve_zip64_entries(_h_read, raw_size)
             else:
-                z_entries = []
+                iso_sig = await _h_read(0x8000, 6) if raw_size > 0x8006 else b""
+                if iso_sig[1:6] in (b"CD001", b"BEA01") or low.endswith(".iso.zip"):
+                    raw_iso = fname[:-4] if low.endswith(".zip") else f"{fname}.iso"
+                    z_entries = [{"base": raw_iso, "ext": "iso", "data_offset": 0, "size": raw_size, "method": 0}]
+                else:
+                    z_entries = []
         else:
             z_entries = await _v_resolve_zip64_entries(_h_read, raw_size)
 
@@ -1141,7 +1271,10 @@ async def _hi_finalize_entries(found: list, req_type: str = "movie", season_filt
 
     async def _safe_unwrap(it: dict) -> list:
         try:
-            return await asyncio.wait_for(_hi_unwrap_entry(it), timeout=8.5)
+            return await asyncio.wait_for(
+                _hi_unwrap_entry(it, req_type=req_type, season_filter=season_filter, ep_filter=ep_filter),
+                timeout=8.5,
+            )
         except Exception as exc:
             logger.warning(f"📀 [HttpIndex] Unwrap skipped for '{it.get('filename')}': {type(exc).__name__}")
             return [] if str(it.get("filename") or "").lower().endswith(".zip") else [it]
