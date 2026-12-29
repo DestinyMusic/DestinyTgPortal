@@ -5440,12 +5440,12 @@ async def _v_stream_handler(request):
                     preset=preset,
                     base_url=base,
                 ),
-                timeout=12.0,
+                timeout=15.0,
             )
             if hi_streams:
                 streams.extend(hi_streams)
         except Exception as exc:
-            logger.debug(f"[HttpIndex] Stream lookup skipped for {raw_id}: {exc}")
+            logger.warning(f"🌐 [HttpIndex] Stream lookup skipped for {raw_id}: {type(exc).__name__}: {exc}")
 
     return web.json_response({"streams": streams}, headers=_v_cors_headers({"Cache-Control": "no-cache"}))
 
