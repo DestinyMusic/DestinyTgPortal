@@ -1497,10 +1497,14 @@ async def http_index_lookup_streams(
             return []
 
         async def _safe_src(s):
-            return await asyncio.wait_for(
-                _hi_collect_source_files(s, req_type, norm_titles, year=year, season_filter=season_filter, ep_filter=ep_filter),
-                timeout=9.0,
-            )
+            try:
+                return await asyncio.wait_for(
+                    _hi_collect_source_files(s, req_type, norm_titles, year=year, season_filter=season_filter, ep_filter=ep_filter),
+                    timeout=13.5,
+                )
+            except Exception as exc:
+                logger.warning(f"🌐 [HttpIndex] Source '{s.get('name')}' failed for {base_id}: {type(exc).__name__}: {exc}")
+                return []
 
         raw_lists = await asyncio.gather(*(_safe_src(s) for s in sources), return_exceptions=True)
 
@@ -1513,7 +1517,8 @@ async def http_index_lookup_streams(
                     if dk not in seen_keys:
                         seen_keys.add(dk)
                         entries.append(item)
-        _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "entries": entries})
+        if entries:
+            _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "entries": entries})
         logger.info(f"🌐 [HttpIndex] {req_type} {base_id} ('{title}') -> {len(entries)} stream(s) in {time.monotonic() - t0:.2f}s")
 
     if not entries:
