@@ -3160,7 +3160,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                 cur_m += m_len
             if pm["extents"]:
                 first_poff, first_len = pm["extents"][0][1], pm["extents"][0][2]
-                fetch_len = min(first_len, 1024 * 1024)
+                fetch_len = min(first_len, 4 * 1024 * 1024)
                 if fetch_len > 0:
                     mb = await iso_read(first_poff, fetch_len)
                     if mb:
@@ -3241,17 +3241,53 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                             (fn, flbn, fpref)
                             for fn, fdir, flbn, fpref in await _udf_dir(dlbn, dpref)
                             if not fdir and fn.endswith(".M2TS")
-                        ][:80]
+                        ][:200]
                         sem = asyncio.Semaphore(10)
 
                         async def _read_m2ts(fn, flbn, fpref):
                             async with sem:
-                                fexts, _ = await _udf_fe(flbn, fpref)
-                                return fn, _coalesce_exts(fexts)
+                                fe_off = _udf_lbn_to_off(fpref, flbn)
+                                if fe_off is None:
+                                    return fn, 0, False, []
+                                blk = await _meta_read(fe_off, block_size)
+                                if len(blk) < 176:
+                                    return fn, 0, False, []
+                                info_len = int.from_bytes(blk[56:64], "little")
+                                tag = _v_u16(blk, 0)
+                                if tag == 261:
+                                    l_ea, l_ad, base_ad = _v_u32(blk, 168), _v_u32(blk, 172), 176
+                                elif tag == 266 and len(blk) >= 216:
+                                    l_ea, l_ad, base_ad = _v_u32(blk, 208), _v_u32(blk, 212), 216
+                                else:
+                                    return fn, info_len, False, []
+                                alloc_t = _v_u16(blk, 34) & 7
+                                ad = blk[base_ad + l_ea:base_ad + l_ea + l_ad]
+                                step = 8 if alloc_t == 0 else (16 if alloc_t == 1 else 0)
+                                has_cont = any(
+                                    ((_v_u32(ad, i) >> 30) & 3) == 3
+                                    for i in range(0, len(ad) - step + 1, step)
+                                ) if step else False
+                                fexts, _ = _parse_fe_ads(blk, fpref)
+                                return fn, info_len, has_cont, _coalesce_exts(fexts)
 
-                        for fn, merged in await asyncio.gather(*(_read_m2ts(*x) for x in m2ts_items)):
-                            for eo, el in merged:
-                                udf_files.append((f"BDMV/STREAM/{fn}", eo, el))
+                        m2ts_meta = await asyncio.gather(*(_read_m2ts(*x) for x in m2ts_items))
+                        if m2ts_meta:
+                            m2ts_meta.sort(key=lambda x: x[1], reverse=True)
+                            _top_fn, top_info, top_cont, top_merged = m2ts_meta[0]
+                            best_contig = max(
+                                (
+                                    (info, mrg[0][0], mrg[0][1])
+                                    for _fn, info, cont, mrg in m2ts_meta
+                                    if not cont and len(mrg) == 1
+                                ),
+                                default=None,
+                            )
+                            # Refuse to unwrap a small extra if the largest .M2TS is fragmented/3D-interleaved
+                            if best_contig and best_contig[2] >= int(top_info * 0.75):
+                                return {"offset": best_contig[1], "size": best_contig[2], "ext": "m2ts"}
+                            if not top_cont and len(top_merged) == 1:
+                                return {"offset": top_merged[0][0], "size": top_merged[0][1], "ext": "m2ts"}
+                            return None
         return _pick_disc_feature(udf_files)
     except Exception:
         return None
