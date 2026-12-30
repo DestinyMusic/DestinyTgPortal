@@ -1,602 +1,877 @@
-# -*- coding: utf-8 -*-
-"""
-Per-user Automated Telegram Saved Messages Backup & Restore Engine.
-Loaded via main.py _load_split_file() into the shared runtime namespace.
-"""
+# ==============================================================================
+# --- NEW ROBUSTNESS HELPERS ---
+# ==============================================================================
 
-import asyncio
-import base64
-import datetime
-import gzip
-import io
-import json
-import os
-import tempfile
-import time
-
-_BACKUP_USER_LOCKS = {}
-_BACKUP_LIVE_STATE = {}
-_BACKUP_TAG = "#DestinyBackup"
-_BACKUP_VALID_SCOPES = ("stremio", "music", "gdrive", "http_index", "watchers")
-
-
-def get_user_backup_live_state(user_id: int) -> dict:
-    st = _BACKUP_LIVE_STATE.get(int(user_id)) or {}
-    return {
-        "running": bool(st.get("running", False)),
-        "phase": str(st.get("phase") or ""),
-        "started_at": float(st.get("started_at") or 0.0),
-        "error": str(st.get("error") or ""),
-    }
-
-def _backup_lock(user_id: int) -> asyncio.Lock:
-    uid = int(user_id)
-    lock = _BACKUP_USER_LOCKS.get(uid)
-    if lock is None:
-        lock = asyncio.Lock()
-        _BACKUP_USER_LOCKS[uid] = lock
-    return lock
-
-
-def _backup_json_default(obj):
-    if isinstance(obj, (bytes, bytearray)):
-        return {"__b64__": base64.b64encode(bytes(obj)).decode("ascii")}
-    if isinstance(obj, datetime.datetime):
-        return {"__dt__": obj.isoformat()}
-    return str(obj)
-
-
-def _backup_json_hook(d: dict):
-    if len(d) == 1:
-        if "__b64__" in d:
-            try:
-                return base64.b64decode(d["__b64__"].encode("ascii"))
-            except Exception:
-                return b""
-        if "__dt__" in d:
-            try:
-                return datetime.datetime.fromisoformat(d["__dt__"])
-            except Exception:
-                return d["__dt__"]
-    return d
-
-
-async def build_user_backup_file(user_id: int, scopes=None) -> tuple:
-    """
-    Streams selected per-user collections directly into a temp .json.gz file on disk
-    (using local SQLite when synced, avoiding Atlas re-pulls and RAM spikes).
-    Returns (tmp_path, summary_dict). Caller must remove tmp_path.
-    """
-    uid = int(user_id)
-    req_scopes = [s for s in (scopes or _BACKUP_VALID_SCOPES) if s in _BACKUP_VALID_SCOPES]
-    if not req_scopes:
-        req_scopes = list(_BACKUP_VALID_SCOPES)
-
-    now_dt = datetime.datetime.now()
-    counts = {
-        "video_items": 0,
-        "video_subtitles": 0,
-        "video_meta_cache": 0,
-        "music_tracks": 0,
-        "gdrive_accounts": 0,
-        "http_index_sources": 0,
-        "watchers": 0,
-    }
-    store = sqlite_cache.get(uid) if "sqlite_cache" in globals() else None
-
-    v_cfg = await db.get_video_addon_config(user_id=uid) if "stremio" in req_scopes else None
-    v_meta = await db.get_all_video_meta_cache(user_id=uid) if "stremio" in req_scopes else []
-    m_cfg = await db.get_music_addon_config(user_id=uid) if "music" in req_scopes else None
-    gd_cfg = await db.get_gdrive_addon_config(user_id=uid) if "gdrive" in req_scopes else None
-    gd_accs = await db.get_all_gdrive_accounts(include_pickle=True, user_id=uid) if "gdrive" in req_scopes else []
-    hi_cfg = await db.get_http_index_config(user_id=uid) if "http_index" in req_scopes else None
-
-    watchers_list = []
-    if "watchers" in req_scopes:
-        cursor = await db.get_user_watchers(uid)
-        async for w in cursor:
-            watchers_list.append({k: v for k, v in w.items() if k != "_id"})
-
-    use_sql_v = bool(store and store.get_meta("video_synced") == "1")
-    use_sql_m = bool(store and store.get_meta("music_synced") == "1")
-
-    fallback_v_items, fallback_v_subs, fallback_m_tracks = None, None, None
-    _tok = set_tenant_uid(uid) if "set_tenant_uid" in globals() else None
+async def send_log(text):
+    if not LOG_CHANNEL:
+        return
     try:
-        if "stremio" in req_scopes and not use_sql_v:
-            fallback_v_items = await db.get_all_video_items(user_id=uid)
-            fallback_v_subs = await db.get_all_video_subtitles(user_id=uid)
-        if "music" in req_scopes and not use_sql_m:
-            fallback_m_tracks = await db.get_all_music_tracks(user_id=uid)
-    finally:
-        if _tok is not None and "reset_tenant_uid" in globals():
-            reset_tenant_uid(_tok)
+        chat_id, topic_id = parse_chat_topic(LOG_CHANNEL)
+        await app.send_message(chat_id, text, message_thread_id=topic_id, disable_web_page_preview=True)
+    except Exception as e:
+        print(f"❌ Failed to send log: {e}")
 
-    fd, tmp_path = tempfile.mkstemp(prefix=f"destiny_bk_{uid}_", suffix=".json.gz")
-    os.close(fd)
+# --- SMART LOG ROUTING ---
+USER_LOG_CACHE = {}
 
-    def _stream_gz_to_disk():
-        def _dumps(o) -> bytes:
-            return json.dumps(o, ensure_ascii=False, separators=(",", ":"), default=_backup_json_default).encode("utf-8")
-
-        def _write_sql_array(gz, table: str) -> int:
-            gz.write(b"[")
-            n = 0
-            for raw_j in store.iter_raw_json(table, batch_size=1000):
-                if n:
-                    gz.write(b",")
-                gz.write(raw_j.encode("utf-8"))
-                n += 1
-            gz.write(b"]")
-            return n
-
-        def _write_doc_array(gz, docs: list) -> int:
-            gz.write(b"[")
-            n = 0
-            for d in (docs or []):
-                if n:
-                    gz.write(b",")
-                clean = {k: v for k, v in d.items() if not k.startswith("_") and v is not None}
-                gz.write(_dumps(clean))
-                n += 1
-            gz.write(b"]")
-            return n
-
-        with gzip.open(tmp_path, "wb", compresslevel=3) as gz:
-            head = (
-                f'{{"schema_version":1,"user_id":{uid},'
-                f'"created_at":{json.dumps(now_dt.isoformat())},'
-                f'"created_ts":{time.time()},"scopes":{json.dumps(req_scopes)},"data":{{'
-            ).encode("utf-8")
-            gz.write(head)
-            first_scope = True
-
-            if "stremio" in req_scopes:
-                if not first_scope:
-                    gz.write(b",")
-                first_scope = False
-                gz.write(b'"stremio":{"config":')
-                gz.write(_dumps(v_cfg or {}))
-                gz.write(b',"video_items":')
-                counts["video_items"] = _write_sql_array(gz, "video_items") if use_sql_v else _write_doc_array(gz, fallback_v_items)
-                gz.write(b',"video_subtitles":')
-                counts["video_subtitles"] = _write_sql_array(gz, "video_subtitles") if use_sql_v else _write_doc_array(gz, fallback_v_subs)
-                gz.write(b',"video_meta_cache":')
-                counts["video_meta_cache"] = _write_doc_array(gz, v_meta)
-                gz.write(b"}")
-
-            if "music" in req_scopes:
-                if not first_scope:
-                    gz.write(b",")
-                first_scope = False
-                gz.write(b'"music":{"config":')
-                gz.write(_dumps(m_cfg or {}))
-                gz.write(b',"music_tracks":')
-                counts["music_tracks"] = _write_sql_array(gz, "music_tracks") if use_sql_m else _write_doc_array(gz, fallback_m_tracks)
-                gz.write(b"}")
-
-            if "gdrive" in req_scopes:
-                if not first_scope:
-                    gz.write(b",")
-                first_scope = False
-                gz.write(b'"gdrive":{"config":')
-                gz.write(_dumps(gd_cfg or {}))
-                gz.write(b',"accounts":')
-                gz.write(_dumps(gd_accs))
-                counts["gdrive_accounts"] = len(gd_accs)
-                gz.write(b"}")
-
-            if "http_index" in req_scopes:
-                if not first_scope:
-                    gz.write(b",")
-                first_scope = False
-                gz.write(b'"http_index":')
-                gz.write(_dumps(hi_cfg or {}))
-                counts["http_index_sources"] = len((hi_cfg or {}).get("sources") or [])
-
-            if "watchers" in req_scopes:
-                if not first_scope:
-                    gz.write(b",")
-                first_scope = False
-                gz.write(b'"watchers":')
-                gz.write(_dumps(watchers_list))
-                counts["watchers"] = len(watchers_list)
-
-            gz.write(b"}}")
-
-    try:
-        await asyncio.to_thread(_stream_gz_to_disk)
-    except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-        raise
-
-    summary = {
-        "counts": counts,
-        "size_bytes": os.path.getsize(tmp_path),
-        "created_at": now_dt.strftime("%Y-%m-%d %H:%M"),
-        "filename": f"destiny-backup-{uid}-{now_dt.strftime('%Y%m%d-%H%M')}.json.gz",
-    }
-    return tmp_path, summary
-
-
-async def build_user_backup_snapshot(user_id: int, scopes=None) -> tuple:
-    tmp_path, summary = await build_user_backup_file(user_id, scopes=scopes)
-    try:
-        with open(tmp_path, "rb") as fh:
-            return fh.read(), summary
-    finally:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
-
-async def _pick_backup_transport(user_id: int, cfg: dict):
-    """Returns (client, target_chat_id, target_label) preferring user Saved Messages."""
-    uid = int(user_id)
-    dest = str(cfg.get("destination") or "saved_messages").strip().lower()
-    custom_chat = cfg.get("custom_chat_id")
-
-    uclient = None
-    if "ensure_user_client" in globals():
-        try:
-            uclient = await ensure_user_client(uid)
-        except Exception:
-            uclient = USER_CLIENTS.get(uid)
+async def get_fallback_log_chat(client_to_use, client_identifier, bot_id=None):
+    """Finds the best available scratchpad chat. Tries LOG_CHANNEL -> ADMINS -> Bot's PM."""
+    if client_identifier in USER_LOG_CACHE:
+        return USER_LOG_CACHE[client_identifier]
+        
+    targets = []
+    if LOG_CHANNEL:
+        c_id, t_id = parse_chat_topic(LOG_CHANNEL)
+        targets.append((c_id, t_id))
+        
+    for admin in ADMINS:
+        targets.append((admin, None))
+        
+    # 🟢 If all else fails, use the DM between the User and the Bot!
+    if bot_id and client_to_use != app:
+        targets.append((bot_id, None))
     else:
-        uclient = USER_CLIENTS.get(uid)
-    u_ready = bool(uclient and getattr(uclient, "is_connected", False))
-
-    if dest == "saved_messages":
-        if u_ready:
-            return uclient, "me", "Saved Messages"
-        return app, uid, "Bot DM (fallback)"
-    if dest == "custom" and custom_chat:
+        targets.append(("me", None)) # Failsafe for bot itself
+    
+    for c_id, t_id in targets:
         try:
-            cid = int(custom_chat)
-        except (TypeError, ValueError):
-            cid = custom_chat
-        if u_ready:
-            return uclient, cid, str(cid)
-        return app, cid, str(cid)
-    return app, uid, "Bot DM"
-
-
-async def run_user_backup_now(user_id: int, scopes=None, trigger: str = "manual") -> dict:
-    """Streams a gzipped snapshot to disk and uploads it to the user's Saved Messages / destination."""
-    uid = int(user_id)
-    if not await db.has_permission(uid, "allow_auto_backup"):
-        raise PermissionError("Auto-Backup is disabled for this account by Administrator.")
-
-    async with _backup_lock(uid):
-        _BACKUP_LIVE_STATE[uid] = {
-            "running": True,
-            "phase": "Streaming snapshot to disk...",
-            "started_at": time.time(),
-            "error": "",
-        }
-        tmp_path = None
-        try:
-            cfg = await db.get_user_backup_config(uid)
-            use_scopes = scopes if scopes is not None else cfg.get("scopes")
-            tmp_path, summary = await build_user_backup_file(uid, scopes=use_scopes)
-            c = summary["counts"]
-            origin = cfg.get("origin_label") or "DestinyPortal"
-            _BACKUP_LIVE_STATE[uid]["phase"] = f"Uploading {summary['size_bytes'] / (1024 * 1024):.2f} MB to Telegram..."
-
-            caption = (
-                f"{_BACKUP_TAG}\n"
-                f"📦 Destiny True Sync Snapshot ({trigger})\n"
-                f"Movies/Videos: {c['video_items']} | Subs: {c['video_subtitles']} | Music: {c['music_tracks']}\n"
-                f"GDrive: {c['gdrive_accounts']} | Mirrors: {c['http_index_sources']} | Watchers: {c['watchers']}\n"
-                f"Origin: {origin}\n"
-                f"Date: {summary['created_at']}\n"
-                f"Restore: Portal → Storage & Backup → Restore from Telegram"
-            )
-
-            client, target_chat, target_label = await _pick_backup_transport(uid, cfg)
-            sent = await client.send_document(
-                chat_id=target_chat,
-                document=tmp_path,
-                file_name=summary["filename"],
-                caption=caption,
-            )
-
-            msg_id = int(getattr(sent, "id", 0) or 0)
-            msg_ids = list(cfg.get("backup_msg_ids") or [])
-            if msg_id > 0:
-                msg_ids.append({"msg_id": msg_id, "chat": str(target_chat), "ts": time.time()})
-
-            keep_last = int(cfg.get("keep_last", 5) or 0)
-            if keep_last > 0 and len(msg_ids) > keep_last:
-                to_delete = msg_ids[:-keep_last]
-                msg_ids = msg_ids[-keep_last:]
-                for old in to_delete:
-                    try:
-                        old_chat = "me" if old.get("chat") == "me" else int(old.get("chat"))
-                        await client.delete_messages(old_chat, int(old["msg_id"]))
-                    except Exception:
-                        pass
-
-            await db.set_user_backup_config(uid, {
-                "last_backup_at": time.time(),
-                "last_backup_status": f"OK ({target_label}, {round(summary['size_bytes'] / 1024, 1)} KB)",
-                "last_backup_size_bytes": summary["size_bytes"],
-                "last_backup_msg_id": msg_id,
-                "backup_msg_ids": msg_ids,
-            })
-            logger.info(
-                f"💾 [Backup] User {uid} snapshot sent to {target_label} "
-                f"({summary['filename']}, {summary['size_bytes'] / (1024 * 1024):.2f} MB)"
-            )
-            return {
-                "status": "success",
-                "filename": summary["filename"],
-                "size_bytes": summary["size_bytes"],
-                "destination": target_label,
-                "msg_id": msg_id,
-                "counts": c,
-                "created_at": summary["created_at"],
-            }
-        except Exception as exc:
-            _BACKUP_LIVE_STATE[uid] = {
-                "running": False,
-                "phase": "",
-                "started_at": 0.0,
-                "error": str(exc)[:200],
-            }
-            await db.set_user_backup_config(uid, {
-                "last_backup_at": time.time(),
-                "last_backup_status": f"Error: {str(exc)[:180]}",
-            })
-            raise
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            if _BACKUP_LIVE_STATE.get(uid, {}).get("running"):
-                _BACKUP_LIVE_STATE[uid] = {"running": False, "phase": "Done", "started_at": 0.0, "error": ""}
-
-
-def start_user_backup_background(user_id: int, scopes=None, trigger: str = "manual") -> bool:
-    """Starts a non-blocking backup task for the Web UI; returns False if one is already running."""
-    uid = int(user_id)
-    if _BACKUP_LIVE_STATE.get(uid, {}).get("running") or _backup_lock(uid).locked():
-        return False
-    _BACKUP_LIVE_STATE[uid] = {"running": True, "phase": "Starting backup...", "started_at": time.time(), "error": ""}
-
-    async def _runner():
-        try:
-            await run_user_backup_now(uid, scopes=scopes, trigger=trigger)
-        except Exception as exc:
-            logger.warning(f"💾 [Backup] Manual background backup failed for user {uid}: {exc}")
-
-    asyncio.create_task(_runner())
-    return True
-
-async def list_user_telegram_backups(user_id: int, limit: int = 15) -> list:
-    """Scans the user's Saved Messages for #DestinyBackup .json.gz snapshots."""
-    uid = int(user_id)
-    uclient = await ensure_user_client(uid) if "ensure_user_client" in globals() else USER_CLIENTS.get(uid)
-    if not uclient or not getattr(uclient, "is_connected", False):
-        raise RuntimeError("Telegram User Session is required to scan Saved Messages for backups.")
-
-    found = []
-    async for m in uclient.search_messages("me", query=_BACKUP_TAG, limit=max(1, min(50, int(limit)))):
-        doc = getattr(m, "document", None)
-        if not doc:
+            # 🟢 Pre-flight check to ensure write access BEFORE doing heavy uploads
+            msg = await client_to_use.send_message(chat_id=c_id, text="🔄", message_thread_id=t_id)
+            await msg.delete()
+            USER_LOG_CACHE[client_identifier] = (c_id, t_id)
+            return c_id, t_id
+        except Exception:
             continue
-        fname = str(getattr(doc, "file_name", "") or "")
-        if not fname.endswith(".json.gz"):
-            continue
-        found.append({
-            "msg_id": int(m.id),
-            "filename": fname,
-            "size_bytes": int(getattr(doc, "file_size", 0) or 0),
-            "date": m.date.strftime("%Y-%m-%d %H:%M") if getattr(m, "date", None) else "",
-            "caption": str(getattr(m, "caption", "") or ""),
+            
+    return "me", None
+
+async def check_disk_space():
+    try:
+        total, used, free = shutil.disk_usage(".")
+        free_mb = free / (1024 * 1024)
+        if free_mb < 500: 
+            return False
+        return True
+    except:
+        return True
+
+async def cleanup_watchdog():
+    while True:
+        await asyncio.sleep(600) 
+        try:
+            download_path = Path(f"./downloads_{INSTANCE_ID}")
+            if not download_path.exists(): continue
+            
+            current_time = time.time()
+            max_age = 2 * 60 * 60 
+            
+            for user_folder in download_path.iterdir():
+                if not user_folder.is_dir():
+                    continue
+
+                for task_folder in user_folder.iterdir():
+                    if not task_folder.is_dir():
+                        continue
+
+                    folder_time = task_folder.stat().st_mtime
+                    if (current_time - folder_time) > max_age:
+                        shutil.rmtree(task_folder, ignore_errors=True)
+                        await send_log(f"🧹 **Auto-Cleanup:** Deleted stuck folder `{user_folder.name}/{task_folder.name}` (Older than 2h)")
+        except Exception as e:
+            logger.error(f"Watchdog Error: {e}", exc_info=True)
+            
+async def start_task_final(client: Client, message_context: Message, task_data: dict, delay: int, user_id: int):
+    if not await db.has_permission(user_id, "allow_dl"):
+        msg = "⛔ **Downloads are restricted on your account by the Administrator.**"
+        if isinstance(message_context, Message):
+            try:
+                await message_context.reply(msg, quote=True)
+            except Exception:
+                pass
+        return
+
+    if not await check_disk_space():
+        msg = "⚠️ **Server Busy:** Disk is almost full. Please wait for other tasks to finish."
+        if isinstance(message_context, Message):
+             await message_context.reply(msg, quote=True)
+        await send_log("🚨 **Critical:** Disk Space Low (<500MB). Tasks rejected.")
+        return
+
+    perms = await db.get_user_permissions(user_id)
+    max_dl = int(perms.get("max_concurrent_dl", MAX_CONCURRENT_TASKS_PER_USER))
+    if not await db.is_user_admin(user_id) and batch_temp.ACTIVE_TASKS[user_id] >= max_dl:
+        queue_id = uuid.uuid4().hex[:10]
+        TASK_QUEUE[user_id].append({
+            "queue_id": queue_id,
+            "task_uuid": queue_id,
+            "link": task_data.get("link", ""),
+            "dest_title": task_data.get("dest_title", "Direct Message"),
+            "source_title": task_data.get("source_title", ""),
+            "queued_at": time.time(),
+            "client": client,
+            "message": message_context,
+            "data": dict(task_data),
+            "delay": delay,
         })
-    return found
+        position = len(TASK_QUEUE[user_id])
+        await message_context.reply(
+            f"⏳ **Added to Queue:** Position #{position}\n"
+            f"Task will start automatically when your current tasks finish (limit: {max_dl}). Use `/queue` to view or cancel queued tasks.",
+            quote=True
+        )
+        return
 
+    task_uuid = uuid.uuid4().hex
+    dest = task_data.get("dest_title", "Direct Message")
+    
+    batch_temp.ACTIVE_TASKS[user_id] += 1
+    batch_temp.IS_BATCH[user_id] = False
 
-async def restore_user_backup_bytes(user_id: int, gz_bytes: bytes, scopes=None, clear_existing: bool = False) -> dict:
-    """
-    Restores a .json.gz snapshot directly into the user's active Multi-MongoDB pools
-    (automatically overflowing into next shards if shard 1 hits buffer_mb).
-    """
-    uid = int(user_id)
+    # 🟢 FIX: Explicitly direct users to the Web UI upon registration
+    start_msg = f"✅ **Task Registered!**\nDestination: `{dest}`\nSpeed: `{delay}s` delay\nTask ID: `{task_uuid[:8]}`\n\n🌐 **Please open the Web Dashboard to track live progress.**"
+    try:
+        if isinstance(message_context, Message):
+            if message_context.from_user.is_bot:
+                await message_context.edit(start_msg)
+            else:
+                await message_context.reply(start_msg)
+    except: pass
 
-    def _decompress_sync(raw_gz: bytes) -> dict:
-        raw = gzip.decompress(raw_gz)
-        return json.loads(raw.decode("utf-8"), object_hook=_backup_json_hook)
+    if user_id not in ACTIVE_PROCESSES:
+        ACTIVE_PROCESSES[user_id] = {}
+    ACTIVE_PROCESSES[user_id][task_uuid] = {
+        "user": task_data.get("dest_title", f"User({user_id})"),
+        "dest_title_name": task_data.get("dest_title", "Direct Message"), 
+        "item": task_data.get("link", "Unknown"),
+        "started": time.time(),
+        "delay": delay,
+        "allowed_types": list(task_data.get("allowed_types", [])),
+        "include_keywords": list(task_data.get("include_keywords", [])),
+        "exclude_keywords": list(task_data.get("exclude_keywords", [])),
+        "cleanup_keywords": list(task_data.get("cleanup_keywords", [])),
+        "thumb_file_id": task_data.get("thumb_file_id"),
+        "thumb_b64": task_data.get("thumb_b64"),
+    }
+    
+    is_restricted = task_data.get("is_restricted", False)
+    task_snapshot = dict(task_data)
 
-    snap = await asyncio.to_thread(_decompress_sync, gz_bytes)
-    if not isinstance(snap, dict) or "data" not in snap:
-        raise ValueError("Invalid Destiny backup snapshot file.")
-
-    data = snap.get("data") or {}
-    req_scopes = [s for s in (scopes or snap.get("scopes") or _BACKUP_VALID_SCOPES) if s in _BACKUP_VALID_SCOPES]
-    restored = {}
-
-    if "stremio" in req_scopes and isinstance(data.get("stremio"), dict):
-        st = data["stremio"]
-        if clear_existing:
-            await db.clear_video_items(user_id=uid)
-            await db.clear_video_subtitles(user_id=uid)
-            await db.clear_video_meta_cache(user_id=uid)
-        await db.ensure_video_indexes(user_id=uid)
-        if isinstance(st.get("config"), dict) and st["config"]:
-            await db.set_video_addon_config(st["config"], user_id=uid)
-        v_items = st.get("video_items") or []
-        v_subs = st.get("video_subtitles") or []
-        v_meta = st.get("video_meta_cache") or []
-        if v_items:
-            await db.bulk_upsert_video_items(v_items, user_id=uid)
-        if v_subs:
-            await db.bulk_upsert_video_subtitles(v_subs, user_id=uid)
-        if v_meta:
-            await db.bulk_upsert_video_meta_cache(v_meta, user_id=uid)
-        restored["stremio"] = {"videos": len(v_items), "subtitles": len(v_subs), "meta_cache": len(v_meta)}
-
-    if "music" in req_scopes and isinstance(data.get("music"), dict):
-        mu = data["music"]
-        if clear_existing:
-            await db.clear_music_tracks(user_id=uid)
-        await db.ensure_music_indexes(user_id=uid)
-        if isinstance(mu.get("config"), dict) and mu["config"]:
-            await db.set_music_addon_config(mu["config"], user_id=uid)
-        m_tracks = mu.get("music_tracks") or []
-        if m_tracks:
-            await db.bulk_upsert_music_tracks(m_tracks, user_id=uid)
-        restored["music"] = {"tracks": len(m_tracks)}
-
-    if "gdrive" in req_scopes and isinstance(data.get("gdrive"), dict):
-        gd = data["gdrive"]
-        await db.ensure_gdrive_indexes(user_id=uid)
-        if isinstance(gd.get("config"), dict) and gd["config"]:
-            await db.set_gdrive_addon_config(gd["config"], user_id=uid)
-        accs = gd.get("accounts") or []
-        for acc in accs:
-            if isinstance(acc, dict):
-                await db.add_gdrive_account(acc, user_id=uid)
-        restored["gdrive"] = {"accounts": len(accs)}
-
-    if "http_index" in req_scopes and isinstance(data.get("http_index"), dict):
-        await db.set_http_index_config(data["http_index"], user_id=uid)
-        restored["http_index"] = {"sources": len(data["http_index"].get("sources") or [])}
-
-    if "watchers" in req_scopes and isinstance(data.get("watchers"), list):
-        if clear_existing:
-            await db.db.watchers.delete_many({"user_id": uid})
-        w_count = 0
-        for w in data["watchers"]:
-            if not isinstance(w, dict) or not w.get("source_id") or not w.get("dest_id"):
-                continue
-            await db.add_watcher(
-                user_id=uid,
-                source_id=w["source_id"],
-                dest_id=w["dest_id"],
-                source_thread=w.get("source_thread"),
-                dest_thread=w.get("dest_thread"),
-                delay=w.get("delay", 3),
-                is_restricted=w.get("is_restricted", False),
-                source_title=w.get("source_title"),
-                dest_title=w.get("dest_title"),
-                allowed_types=w.get("allowed_types"),
-                include_keywords=w.get("include_keywords"),
-                exclude_keywords=w.get("exclude_keywords"),
-                cleanup_keywords=w.get("cleanup_keywords"),
-                thumb_file_id=w.get("thumb_file_id"),
-                thumb_b64=w.get("thumb_b64"),
-                last_msg_id=int(w.get("last_msg_id", 0) or 0),
+    task_coro = asyncio.create_task(
+        process_links_logic(
+            client,
+            message_context,
+            task_snapshot["link"],
+            dest_chat_id=task_snapshot.get("dest_chat_id"),
+            dest_thread_id=task_snapshot.get("dest_thread_id"),
+            dest_title=dest,
+            delay=delay,
+            acc_user_id=user_id,
+            task_uuid=task_uuid,
+            is_restricted=is_restricted,
+            allowed_types=task_snapshot.get("allowed_types"),
+            include_keywords=task_snapshot.get("include_keywords"),
+            exclude_keywords=task_snapshot.get("exclude_keywords"),
+            cleanup_keywords=task_snapshot.get("cleanup_keywords"),
+            thumb_file_id=task_snapshot.get("thumb_file_id"),
+            thumb_b64=task_snapshot.get("thumb_b64"),
+        )
+    )
+    ACTIVE_TASK_OBJECTS[task_uuid] = task_coro
+    
+async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: int, dest_chat_id, dest_thread_id, user_id, task_uuid, filter_thread_id, allowed_types, delay=3, pre_fetched_msg=None, source_username=None):
+    """Fast-Path exclusively for Public Unrestricted links. Supports Albums."""
+    
+    msg = pre_fetched_msg
+    fetcher = acc if acc else client
+    
+    upload_client = client
+    worker_bots = USER_TASK_BOTS.get(user_id, [])
+    if worker_bots:
+        connected_workers = [wb for wb in worker_bots if getattr(wb, "is_connected", False)]
+        if connected_workers:
+            loads = globals().get("_HYPER_WORK_LOADS") or {}
+            rr = int(msgid) % len(connected_workers)
+            best_i = min(
+                range(len(connected_workers)),
+                key=lambda i: (loads.get(id(connected_workers[i]), 0), (i - rr) % len(connected_workers)),
             )
-            GLOBAL_WATCHER_SOURCES.add(int(w["source_id"]))
-            w_count += 1
-        restored["watchers"] = {"count": w_count}
+            upload_client = connected_workers[best_i]
 
-    # Mark local SQLite cache stale so post-restore reload re-hydrates cleanly
-    if "sqlite_cache" in globals():
+    # 🟢 THE SPEED UPGRADE: Only make network calls if the bot hasn't cached the ID yet!
+    if source_username and upload_client not in (client, acc):
         try:
-            st_cache = sqlite_cache.get(uid)
-            if "stremio" in req_scopes:
-                st_cache.set_meta("video_synced", "0")
-            if "music" in req_scopes:
-                st_cache.set_meta("music_synced", "0")
+            # Instantly succeeds in 0.001s if the bot already knows the channel
+            await upload_client.resolve_peer(chatid)
         except Exception:
-            pass
+            from pyrogram.raw.functions.contacts import ResolveUsername
+            clean_user = source_username.replace("@", "")
+            try: await upload_client.invoke(ResolveUsername(username=clean_user))
+            except Exception: pass
+            try: await upload_client.get_chat(source_username)
+            except Exception: pass
 
-    # Reload user's in-memory addon caches if Stage 3 hooks are mounted
-    for hook_name in ("reload_user_video_state", "reload_user_music_state", "reload_user_http_index_state"):
-        fn = globals().get(hook_name)
-        if callable(fn):
-            try:
-                await fn(uid)
-            except Exception as exc:
-                logger.warning(f"[Backup] Post-restore hook {hook_name} failed for {uid}: {exc}")
+    # 🟢 FIX: Inject UI Labels for Web Dashboard (Fast-Path bypasses router)
+    if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
+        def _lbl(c):
+            if not c: return "Unknown"
+            nm = getattr(c, "name", "Unknown")
+            if "User_" in nm or "temp_acc_" in nm: return "👤 User Session"
+            if "worker_bot_" in nm or "task_bot_" in nm: return f"🤖 Worker {nm.split('_')[-1]}"
+            if nm == "RestrictedBot": return "🤖 Main Bot"
+            return f"🤖 {nm}"
+        
+        if "fetcher" not in ACTIVE_PROCESSES[user_id][task_uuid]:
+            ACTIVE_PROCESSES[user_id][task_uuid]["fetcher"] = _lbl(fetcher)
+        ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _lbl(upload_client)
 
-    return {"status": "success", "restored": restored, "snapshot_date": snap.get("created_at", "")}
-
-
-async def restore_user_backup_from_telegram(user_id: int, msg_id: int = None, scopes=None, clear_existing: bool = False) -> dict:
-    """Downloads a #DestinyBackup snapshot from the user's Saved Messages and restores it."""
-    uid = int(user_id)
-    uclient = await ensure_user_client(uid) if "ensure_user_client" in globals() else USER_CLIENTS.get(uid)
-    if not uclient or not getattr(uclient, "is_connected", False):
-        raise RuntimeError("Telegram User Session is required to restore from Saved Messages.")
-
-    if not msg_id:
-        items = await list_user_telegram_backups(uid, limit=1)
-        if not items:
-            raise FileNotFoundError("No #DestinyBackup snapshot found in your Saved Messages.")
-        msg_id = items[0]["msg_id"]
-
-    msg = await uclient.get_messages("me", int(msg_id))
-    if not msg or not getattr(msg, "document", None):
-        raise FileNotFoundError(f"Backup message {msg_id} not found in Saved Messages.")
-
-    buf = await uclient.download_media(msg, in_memory=True)
-    if isinstance(buf, io.BytesIO):
-        gz_bytes = buf.getvalue()
-    elif isinstance(buf, (bytes, bytearray)):
-        gz_bytes = bytes(buf)
-    else:
-        with open(str(buf), "rb") as fh:
-            gz_bytes = fh.read()
+    if not msg:
         try:
-            os.remove(str(buf))
-        except Exception:
-            pass
+            msg = await fetcher.get_messages(chatid, msgid)
+        except Exception as e:
+            logger.error(f"Failed to fetch msg {msgid}: {e}")
+            _set_task_result_reason(user_id, task_uuid, f"source message fetch failed: {type(e).__name__}: {e}")
+            return "FAILED"
 
-    res = await restore_user_backup_bytes(uid, gz_bytes, scopes=scopes, clear_existing=clear_existing)
-    res["msg_id"] = int(msg_id)
-    return res
+    if not msg or msg.empty: 
+        _set_task_result_reason(user_id, task_uuid, "source message missing or inaccessible")
+        return "SKIPPED"
 
+    task_info = ACTIVE_PROCESSES.get(user_id, {}).get(task_uuid, {})
+    if not filename_matches_filters(
+        msg,
+        task_info.get("include_keywords"),
+        task_info.get("exclude_keywords"),
+    ):
+        _set_task_result_reason(user_id, task_uuid, "filename rejected by include/exclude keyword filters")
+        return "SKIPPED"
 
-async def run_user_backup_scheduler():
-    """Background loop checking every 60s for due per-user Saved Messages backups."""
-    logger.info("💾 [Backup] Per-user Saved Messages Auto-Backup Scheduler started.")
-    await asyncio.sleep(30)
-    while True:
+    # Strict Topic Filtering
+    if filter_thread_id is not None:
+        actual_thread = getattr(msg, "message_thread_id", None)
+        if actual_thread is None:
+            if filter_thread_id != 1 and getattr(msg, "reply_to_top_message_id", None) != filter_thread_id and getattr(msg, "reply_to_message_id", None) != filter_thread_id and msg.id != filter_thread_id:
+                _set_task_result_reason(user_id, task_uuid, f"topic filter mismatch: expected {filter_thread_id}, no topic ID found")
+                return "SKIPPED"
+        elif actual_thread != filter_thread_id:
+            _set_task_result_reason(user_id, task_uuid, f"topic filter mismatch: expected {filter_thread_id}, got {actual_thread}")
+            return "SKIPPED"
+
+    # Strict Type Filtering
+    msg_type = get_message_type(msg)
+    if not msg_type or (allowed_types and msg_type not in allowed_types):
+        _set_task_result_reason(user_id, task_uuid, f"media type excluded by task filter: {msg_type or 'unsupported'}")
+        return "SKIPPED"
+
+    # 🟢 Shield live watchers from global batch cancellations
+    is_w_task = False
+    if user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
+        is_w_task = ACTIVE_PROCESSES[user_id][task_uuid].get("is_watcher", False)
+
+    if (batch_temp.IS_BATCH.get(user_id) and not is_w_task) or (task_uuid and CANCEL_FLAGS.get(task_uuid)):
+        _set_task_result_reason(user_id, task_uuid, "task cancelled")
+        return "FAILED"
+
+    # 🟢 Mid-Batch Restriction Fallback Ejector
+    is_content_protected = getattr(msg, "has_protected_content", False) or getattr(msg.chat, "has_protected_content", False)
+    if is_content_protected:
+        return "FALLBACK_RESTRICTED"
+
+    # 🟢 Text Fast-Forward
+    if msg_type == "Text":
         try:
-            configs = await db.get_all_enabled_backup_configs()
-            now = time.time()
-            for cfg in configs:
-                uid = int(cfg["user_id"])
-                interval_sec = max(1800.0, float(cfg.get("interval_hours", 4.0)) * 3600.0)
-                last_at = float(cfg.get("last_backup_at", 0.0) or 0.0)
-                if (now - last_at) < interval_sec:
-                    continue
-                if not await db.is_user_approved(uid) or not await db.has_permission(uid, "allow_auto_backup"):
-                    continue
+            await upload_client.send_message(dest_chat_id, msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
+            return "SUCCESS"
+        except Exception as e:
+            # 🟢 KICKS TO DOWNLOAD MODE IF FORWARDS ARE RESTRICTED
+            if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e): return "FALLBACK_RESTRICTED"
+            if acc:
                 try:
-                    await run_user_backup_now(uid, trigger="auto")
-                except Exception as exc:
-                    logger.warning(f"💾 [Backup] Auto-backup failed for user {uid}: {exc}")
-                    await db.set_user_backup_config(uid, {
-                        "last_backup_at": time.time(),
-                        "last_backup_status": f"Error: {str(exc)[:180]}",
-                    })
-                await asyncio.sleep(2)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning(f"💾 [Backup] Scheduler loop error: {exc}")
-        await asyncio.sleep(60)
+                    await acc.send_message(dest_chat_id, msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
+                    return "SUCCESS"
+                except Exception as e2: 
+                    if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2): return "FALLBACK_RESTRICTED"
+                    _set_task_result_reason(user_id, task_uuid, f"text upload failed: {type(e2).__name__}: {e2}")
+                    return "FAILED"
+            _set_task_result_reason(user_id, task_uuid, f"text upload failed: {type(e).__name__}: {e}")
+            return "FAILED"
 
+    try:
+        await USER_FLOOD_LOCKS[user_id].wait_if_locked()
+        
+        # 🟢 ALBUM LOGIC RE-INTEGRATED
+        if msg.media_group_id:
+            try: m_group = await fetcher.get_media_group(chatid, msgid)
+            except: m_group = [msg]
+            
+            group_size = len(m_group)
+            if task_uuid:
+                for m in m_group: batch_temp.SKIP_IDS[task_uuid].add(m.id)
 
-async def run_storage_keepalive_loop():
-    """Pings all user MongoDB shards every 6 hours so read-only Atlas M0 shards never auto-pause."""
-    await asyncio.sleep(120)
-    while True:
+            try:
+                copy_res = await upload_client.copy_media_group(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+            except Exception as e:
+                if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e): return "FALLBACK_RESTRICTED"
+                if acc:
+                    try:
+                        copy_res = await acc.copy_media_group(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                    except Exception as e2:
+                        if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2): return "FALLBACK_RESTRICTED"
+                        copy_res = False
+                else: copy_res = False
+            
+            if copy_res:
+                if delay > 0 and group_size > 1: await asyncio.sleep(delay * (group_size - 1))
+                return "SUCCESS"
+            _set_task_result_reason(user_id, task_uuid, "media-group copy returned no result")
+            return "FAILED"
+
+        # 🟢 Single Media Copy
         try:
-            if "user_storage" in globals() and user_storage is not None:
-                await user_storage.keepalive_all()
+            copy_res = await upload_client.copy_message(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+            if not copy_res: raise ValueError("Bot copy failed")
+            return "SUCCESS"
+        except Exception as e:
+            if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e):
+                return "FALLBACK_RESTRICTED"
+            if acc:
+                try: 
+                    copy_res = await acc.copy_message(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                    return "SUCCESS" if copy_res else "FAILED"
+                except Exception as e2: 
+                    if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2):
+                        return "FALLBACK_RESTRICTED"
+                    _set_task_result_reason(user_id, task_uuid, f"copy failed: {type(e2).__name__}: {e2}")
+                    return "FAILED"
+            _set_task_result_reason(user_id, task_uuid, f"copy failed: {type(e).__name__}: {e}")
+            return "FAILED"
+
+    except FloodWait as e:
+        USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5)
+        await asyncio.sleep(e.value + 5)
+        return "FAILED" 
+    except Exception as e:
+        logger.error(f"Total copy failure for {msgid}: {e}")
+        _set_task_result_reason(user_id, task_uuid, f"copy failure: {type(e).__name__}: {e}")
+        return "FAILED"
+
+async def process_links_logic(client: Client, message: Message, text: str, dest_chat_id=None, dest_thread_id=None, dest_title="Direct Message", delay=3, acc_user_id=None, task_uuid=None, is_restricted=False, allowed_types=None, resume_from_id=None, saved_source_title=None, include_keywords=None, exclude_keywords=None, cleanup_keywords=None, thumb_file_id=None, thumb_b64=None):
+    user_id = acc_user_id or (message.from_user.id if message and message.from_user else 0)
+    if user_id and not await db.has_permission(user_id, "allow_dl"):
+        if task_uuid:
+            cleanup_task_memory(user_id, task_uuid)
+            try:
+                await db.remove_active_task(task_uuid)
+            except Exception:
+                pass
+        batch_temp.ACTIVE_TASKS[user_id] = max(0, batch_temp.ACTIVE_TASKS.get(user_id, 0) - 1)
+        return
+    
+    # 🟢 Resolve Real User Name (Not Bot Name)
+    real_user_name = None
+    if message and message.from_user and not message.from_user.is_bot:
+        real_user_name = message.from_user.first_name
+        if message.from_user.last_name:
+            real_user_name += f" {message.from_user.last_name}"
+            
+    if not real_user_name and user_id:
+        user_doc = await db.col.find_one({"id": int(user_id)})
+        if user_doc and user_doc.get("name") and not str(user_doc.get("name")).startswith("User "):
+            real_user_name = user_doc.get("name")
+            
+    if not real_user_name and user_id:
+        try:
+            tg_user = await client.get_users(user_id)
+            if tg_user:
+                real_user_name = tg_user.first_name or "User"
+                if tg_user.last_name:
+                    real_user_name += f" {tg_user.last_name}"
+                await db.col.update_one({"id": int(user_id)}, {"$set": {"name": real_user_name}})
+        except Exception:
+            real_user_name = "User"
+            
+    if not real_user_name:
+        real_user_name = "User"
+
+    user_mention = f"[{real_user_name}](tg://user?id={user_id})"
+    msg_chat_id = message.chat.id if message else user_id
+    msg_id = message.id if message else None
+    
+    if user_id not in ACTIVE_PROCESSES: ACTIVE_PROCESSES[user_id] = {}
+    if not task_uuid: task_uuid = uuid.uuid4().hex
+    
+    ACTIVE_PROCESSES[user_id][task_uuid] = {
+        "user": user_mention, 
+        "dest_title_name": dest_title,
+        "item": text[:50]+"...", 
+        "started": time.time(),
+        "delay": delay,
+        "allowed_types": list(allowed_types or []),
+        "include_keywords": list(include_keywords or []),
+        "exclude_keywords": list(exclude_keywords or []),
+        "cleanup_keywords": list(cleanup_keywords or []),
+        "thumb_file_id": thumb_file_id,
+        "thumb_b64": thumb_b64,
+    }
+
+    if dest_chat_id is None: dest_chat_id = msg_chat_id
+    if dest_thread_id is None: dest_thread_id = message.message_thread_id if message else None
+
+    if "t.me/" in text:
+        acc = None
+        success_count = 0
+        failed_count = 0
+        skipped_count = 0
+        total_count = 0
+        status_message = None
+
+        parsed_source = _parse_source_link(text)
+        filter_thread_id = parsed_source.get("topic_id")
+        msg_id_hint = parsed_source.get("msg_id")
+
+        start_time = time.time()
+        source_title = "Unknown Source"
+
+        try:
+            was_cancelled = False
+            range_match = re.search(r"(\d+)\s*-\s*(\d+)", text)
+            if range_match:
+                fromID, toID = int(range_match.group(1)), int(range_match.group(2))
+            elif msg_id_hint is not None:
+                fromID = toID = int(msg_id_hint)
+            else:
+                if message: return await message.reply("❌ Invalid link format. Send a valid Telegram post link with a message ID.")
+                return
+
+            if resume_from_id:
+                fromID = resume_from_id
+
+            total_count = max(1, toID - fromID + 1)
+
+            user_data = await db.get_session(user_id)
+            acc = None
+            is_temp_acc = False
+            
+            if user_data:
+                api_id = await db.get_api_id(user_id) or API_ID
+                api_hash = await db.get_api_hash(user_id) or API_HASH
+                
+                user_workers = 8
+                
+                acc = Client(
+                    name=f"temp_acc_{user_id}_{uuid.uuid4().hex}", 
+                    in_memory=True,
+                    session_string=user_data, 
+                    api_hash=api_hash, 
+                    api_id=api_id, 
+                    no_updates=True,
+                    workers=user_workers,
+                    sleep_threshold=120, # 🟢 Increased
+                    ipv6=False,
+                    **get_transmission_kwargs(workers=user_workers, is_bot=False) # 🟢 Force 1 concurrent
+                )
+                await acc.start()
+                is_temp_acc = True
+
+            # 🟢 THE FIX: Define the fetcher variable BEFORE we try to use it!
+            fetcher = acc if acc else client
+
+            try:
+                source_ref = parsed_source.get("chat_id")
+                
+                # 🟢 UNIVERSAL RESOLVER: Uses the clean helper from utils.py to safely cache Access Hashes!
+                ACTUAL_CHAT_ID, peer_kind = await resolve_and_cache_peer(fetcher, source_ref)
+                
+                # If the fetcher is a temporary session, cache it in the Main Bot too just in case
+                if fetcher != client and isinstance(source_ref, str) and not str(source_ref).lstrip('-').isdigit():
+                    await resolve_and_cache_peer(client, source_ref)
+
+                try:
+                    source_chat = await fetcher.get_chat(ACTUAL_CHAT_ID)
+                    source_title = source_chat.title or source_chat.first_name or str(source_ref)
+                    if getattr(source_chat, "last_name", None):
+                        source_title += f" {source_chat.last_name}"
+                except Exception as title_err:
+                    logger.warning(f"DEBUG Batch: Could not fetch title for {ACTUAL_CHAT_ID}: {title_err}")
+                    source_title = str(source_ref)
+
+            except Exception as e: 
+                if not acc:
+                    is_pub = isinstance(source_ref, str) and not str(source_ref).lstrip('-').isdigit()
+                    reason = "The public username might be incorrect/banned." if is_pub else "I am not inside this private chat."
+                    return await message.reply(
+                        f"❌ **Could not access Source.**\n\n"
+                        f"You are not logged in, and I cannot read this chat directly.\n"
+                        f"💡 **Reason:** {reason}\n"
+                        f"**Fix:** Please use `/login` to route through your own account, OR add me to the source chat (**as an Admin for Channels, or a normal Member for Groups**).\n\n"
+                        f"**Error:** `{e}`"
+                    )
+                logger.warning(f"Could not fetch chat title for {source_ref}: {e}")
+                ACTUAL_CHAT_ID = source_ref 
+
+            if saved_source_title and source_title == "Unknown Source":
+                source_title = saved_source_title
+
+            t_name = ""
+            if filter_thread_id:
+                fetcher = acc if acc else client
+                topic_addon = await get_topic_title(fetcher, ACTUAL_CHAT_ID, filter_thread_id)
+                source_title += topic_addon
+                t_name = topic_addon.strip(" ()")
+
+            # --- 🟢 DESTINATION METADATA RESOLVER ---
+            # If the destination is a raw ID, force the User Session to fetch the real Group/Topic name!
+            if str(dest_title).lstrip("-").isdigit() or dest_title == "Target Chat":
+                try:
+                    d_chat = await client.get_chat(dest_chat_id)
+                    dest_title = d_chat.title or d_chat.first_name or str(dest_chat_id)
+                except Exception:
+                    if acc:
+                        try:
+                            d_chat = await acc.get_chat(dest_chat_id)
+                            dest_title = d_chat.title or d_chat.first_name or str(dest_chat_id)
+                        except Exception:
+                            pass
+                
+                # Fetch the exact Topic Name using the User Session
+                if dest_thread_id:
+                    fetcher = acc if acc else client
+                    t_addon = await get_topic_title(fetcher, dest_chat_id, dest_thread_id)
+                    dest_title += t_addon
+                    
+                # Dynamically update the Web UI so it drops the ugly ID
+                if task_uuid in ACTIVE_PROCESSES.get(user_id, {}):
+                    ACTIVE_PROCESSES[user_id][task_uuid]["dest_title_name"] = dest_title
+            # ----------------------------------------
+            
+            ACTIVE_PROCESSES[user_id][task_uuid].update({"source_title": source_title, "total": total_count, "current": 0})
+            
+            # 🟢 [DB SAVE] Register task for Auto-Resume with the CORRECT fetched source title
+            await db.add_active_task(
+                task_uuid=task_uuid, user_id=user_id, link=text, dest_chat_id=dest_chat_id,
+                dest_thread_id=dest_thread_id, dest_title=dest_title, delay=delay,
+                is_restricted=is_restricted, allowed_types=allowed_types,
+                source_title=source_title, current_msg_id=fromID, to_id=toID,
+                include_keywords=include_keywords, exclude_keywords=exclude_keywords,
+                cleanup_keywords=cleanup_keywords, # 🟢 NEW
+                thumb_file_id=thumb_file_id, thumb_b64=thumb_b64
+            )
+
+            # 🟢 [DETAILED LOGGING] Cleaned up to prevent double Topic IDs!
+            log_user_link = f"[{real_user_name}](tg://user?id={user_id})"
+            log_dst_display = f"{dest_chat_id}" + (f"/{dest_thread_id}" if dest_thread_id else "")
+            
+            detailed_log = (
+                f"▶️ **Task Started**\n"
+                f"**User:** {log_user_link} (`{user_id}`)\n"
+                f"**Task:** {source_title} -> {dest_title}\n"
+                f"**Link:** {text} -> `{log_dst_display}`"
+            )
+            await send_log(detailed_log)
+            
+            status_text_header = f"**Batch Task Started!** 🚀\n"
+            inner_header = ""
+            if filter_thread_id:
+                status_text_header += f"**Filter:** `{t_name} Only` 🎯\n"
+                inner_header = f"Filter: {t_name} Only 🎯"
+
+            kwargs_status = {"chat_id": msg_chat_id}
+            if msg_id: 
+                kwargs_status["reply_to_message_id"] = msg_id
+            if message and message.message_thread_id:
+                kwargs_status["message_thread_id"] = message.message_thread_id
+
+            status_message = await client.send_message(
+                # 🟢 FIX: Update wording so users know no further TG updates will happen
+                text=f"🚀 **Batch Task Started!**\n{status_text_header}\n**Source:** {source_title}\n**Destination:** {dest_title}\n**Total Items:** {total_count}\n\n🌐 **All live progress, speed, and ETA will be shown EXCLUSIVELY in the Web Dashboard.**\n*(To prevent chat spam, no progress bars will be printed here)*",
+                **kwargs_status
+            )
+            last_update_time = time.time()
+            # 🟢 Deleted the old hardcoded inner_header line here!
+
+            all_ids = list(range(fromID, toID + 1))
+            chunk_size = 100
+            global_index = 1
+            
+            for chunk_start in range(0, len(all_ids), chunk_size):
+                chunk_ids = all_ids[chunk_start : chunk_start + chunk_size]
+                
+                if batch_temp.IS_BATCH.get(user_id) or (task_uuid and CANCEL_FLAGS.get(task_uuid)):
+                    was_cancelled = True
+                    break
+                
+                fetcher = acc if acc else client
+                chunk_messages = []
+                chunk_success = False
+                
+                try:
+                    # 🔥 THE MAGIC: Fetching 100 messages in one single API call!
+                    chunk_messages = await fetcher.get_messages(ACTUAL_CHAT_ID, chunk_ids)
+                    chunk_success = True
+                except FloodWait as e:
+                    if e.value > 300:
+                        try: await status_message.edit_text(f"❌ **Task Cancelled automatically**\nReason: FloodWait too long ({e.value}s).")
+                        except Exception: pass
+                        was_cancelled = True
+                        break
+                    
+                    try: 
+                        if not is_restricted: await status_message.edit_text(f"⏳ **Rate Limiting Detected**\nSleeping for {e.value} seconds to catch breath...")
+                    except Exception: pass
+                    
+                    USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5)
+                    await asyncio.sleep(e.value + 5)
+                    
+                    try: 
+                        chunk_messages = await fetcher.get_messages(ACTUAL_CHAT_ID, chunk_ids)
+                        chunk_success = True
+                    except Exception as inner_e:
+                        logger.error(f"Chunk fetch failed after FloodWait: {inner_e}")
+                except Exception as e:
+                    logger.error(f"Chunk fetch failed: {e}")
+
+                # Build dictionary of valid messages to match IDs instantly
+                msg_dict = {m.id: m for m in chunk_messages if m and not getattr(m, 'empty', True)}
+
+                for msgid in chunk_ids:
+                    index = global_index
+                    global_index += 1
+                    loop_start_time = time.time()
+                    
+                    # 🟢 [DB UPDATE] Tick progress so if server crashes, it resumes here
+                    await db.update_task_progress(task_uuid, msgid)
+
+                    if task_uuid in ACTIVE_PROCESSES.get(user_id, {}):
+                        ACTIVE_PROCESSES[user_id][task_uuid]["current"] = index
+
+                    if batch_temp.IS_BATCH.get(user_id) or (task_uuid and CANCEL_FLAGS.get(task_uuid)):
+                        was_cancelled = True
+                        break
+
+                    # --- ALBUM SKIP LOGIC ---
+                    if msgid in batch_temp.SKIP_IDS.get(task_uuid, set()):
+                        skipped_count += 1
+                        log_file_result(
+                            "batch", user_id, task_uuid, ACTUAL_CHAT_ID, msgid,
+                            media_filename(msg_dict.get(msgid), msgid), "SKIPPED",
+                            "duplicate member of an already processed media group",
+                        )
+                        continue 
+                    # ------------------------
+
+                    # ⚡ LIGHTNING-FAST SKIP: If chunk loaded but ID isn't in it, it's deleted.
+                    if chunk_success and msgid not in msg_dict:
+                        skipped_count += 1
+                        log_file_result(
+                            "batch", user_id, task_uuid, ACTUAL_CHAT_ID, msgid,
+                            media_filename(None, msgid), "SKIPPED", "source message missing or deleted",
+                        )
+                        if task_uuid in ACTIVE_PROCESSES.get(user_id, {}):
+                            ACTIVE_PROCESSES[user_id][task_uuid].update({
+                                "current": index, "success": success_count,
+                                "skipped": skipped_count, "failed": failed_count
+                            })
+                        continue
+
+                    # Grab the pre-loaded message
+                    pre_fetched_msg = msg_dict.get(msgid)
+                    
+                    is_success = False
+                    task_result = "FAILED"
+                    item_error = None
+                    task_info = ACTIVE_PROCESSES.get(user_id, {}).get(task_uuid, {})
+                    task_info.pop("last_result_reason", None)
+                    try:
+                        chatid = ACTUAL_CHAT_ID
+                        
+                        # Explicitly determine if it is a public string username
+                        is_pub = isinstance(parsed_source.get("chat_id"), str) and not str(parsed_source.get("chat_id")).lstrip('-').isdigit()
+                        original_username = parsed_source.get("chat_id") if is_pub else None
+                        
+                        # 🟢 FIX: Bot PMs and User PMs must NEVER use the public fast-path 
+                        is_bot_or_user_pm = False
+                        if "source_chat" in locals():
+                            chat_type_str = str(getattr(source_chat, "type", "")).upper()
+                            if "BOT" in chat_type_str or "PRIVATE" in chat_type_str:
+                                is_bot_or_user_pm = True
+
+                        task_info = ACTIVE_PROCESSES.get(user_id, {}).get(task_uuid, {})
+                        has_custom_thumb = bool(task_info.get("thumb_file_id") or task_info.get("thumb_b64"))
+                        has_cleanup_tags = bool(task_info.get("cleanup_keywords"))
+
+                        if is_pub and not is_restricted and not is_bot_or_user_pm and not has_custom_thumb and not has_cleanup_tags:
+                            task_result = await handle_public_unrestricted(
+                                client, acc, chatid, msgid, dest_chat_id, dest_thread_id, 
+                                user_id, task_uuid, filter_thread_id, allowed_types, delay, pre_fetched_msg=pre_fetched_msg,
+                                source_username=original_username
+                            )
+                            if task_result == "FALLBACK_RESTRICTED":
+                                task_result = await handle_private(
+                                    client, acc, message, chatid, msgid, index, total_count, 
+                                    None, dest_chat_id, dest_thread_id, delay, 
+                                    user_id, task_uuid, 
+                                    is_restricted=True, header_text=inner_header,
+                                    filter_thread_id=filter_thread_id, allowed_types=allowed_types, pre_fetched_msg=pre_fetched_msg,
+                                    is_public=is_pub, source_username=original_username
+                                )
+                        else:
+                            task_result = await handle_private(
+                                client, acc, message, chatid, msgid, index, total_count, 
+                                None, dest_chat_id, dest_thread_id, delay, 
+                                user_id, task_uuid, 
+                                is_restricted=is_restricted, header_text=inner_header,
+                                filter_thread_id=filter_thread_id, allowed_types=allowed_types, pre_fetched_msg=pre_fetched_msg,
+                                is_public=is_pub, source_username=original_username
+                            )
+                    
+                    except FloodWait as e:
+                        if e.value > 300:
+                            item_error = f"FloodWait {e.value}s exceeds the 300s retry limit"
+                            logger.error(f"FILE_RESULT scope=batch user_id={user_id} task_id={task_uuid} source_id={ACTUAL_CHAT_ID} message_id={msgid} file={media_filename(pre_fetched_msg, msgid)!r} result=FAILED reason={item_error!r}")
+                            try: await status_message.edit_text(f"❌ **Task Cancelled automatically**\nReason: FloodWait too long ({e.value}s).")
+                            except Exception: pass 
+                            was_cancelled = True
+                            break
+
+                        try: 
+                            if not is_restricted: await status_message.edit_text(f"⏳ **Rate Limiting Detected**\nSleeping for {e.value} seconds...")
+                        except Exception: pass
+                        
+                        USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5) 
+                        await asyncio.sleep(e.value + 5)
+                        
+                    except Exception as e: 
+                        item_error = f"{type(e).__name__}: {e}"
+                        logger.error(f"Error processing {msgid} for user {user_id}", exc_info=True)
+                        await send_log(f"❌ **Task Error:** Message `{msgid}` failed.\nUser: `{user_id}`\nError: `{e}`")
+
+                    # Accurately map results to Skipped vs Failed
+                    if task_result == "SUCCESS" or task_result is True: 
+                        success_count += 1
+                        is_success = True
+                    elif task_result == "SKIPPED": 
+                        skipped_count += 1
+                        is_success = False
+                    else: 
+                        failed_count += 1
+                        is_success = False
+
+                    result_label = "SUCCESS" if is_success else "SKIPPED" if task_result == "SKIPPED" else "FAILED"
+                    result_reason = item_error or task_info.get("last_result_reason")
+                    if result_label == "FAILED" and not result_reason:
+                        result_reason = f"processor returned {task_result!r}; see preceding task logs"
+                    source_filename = media_filename(pre_fetched_msg, msgid)
+                    output_filename = task_info.get("current_file")
+                    logged_filename = (
+                        f"{source_filename} -> {output_filename}"
+                        if output_filename and output_filename != source_filename
+                        else output_filename or source_filename
+                    )
+                    log_file_result(
+                        "batch", user_id, task_uuid, ACTUAL_CHAT_ID, msgid,
+                        logged_filename, result_label, result_reason,
+                    )
+
+                    # 🟢 [NEW] Feed live stats to Web UI!
+                    if task_uuid in ACTIVE_PROCESSES.get(user_id, {}):
+                        ACTIVE_PROCESSES[user_id][task_uuid].update({
+                            "current": index,
+                            "success": success_count,
+                            "skipped": skipped_count,
+                            "failed": failed_count
+                        })
+
+                    if index < total_count:
+                        if is_success:
+                            elapsed_time = time.time() - loop_start_time
+                            actual_sleep = max(0, delay - elapsed_time)
+                            await asyncio.sleep(actual_sleep)
+                        else:
+                            # 🟢 SPEED FIX: Zero artificial delay per skipped message!
+                            await asyncio.sleep(0)
+
+                    if not is_restricted:
+                        pass # Web UI handles progress, no Telegram edits needed
+                
+                # 🟢 API RATE LIMITER: Tiny 0.3s pause between chunks of 100 to prevent FloodWaits
+                await asyncio.sleep(0.3)
+                
+                # Break the outer chunk loop if cancelled from inside the inner loop
+                if 'was_cancelled' in locals() and was_cancelled:
+                    break
+                    
         except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug(f"[MultiMongo] Keepalive warning: {exc}")
-        await asyncio.sleep(21600)
+            was_cancelled = True
+        except Exception as e:
+            await send_log(f"❌ **Task Crashed**\nUser: `{user_id}`\nError: `{e}`")
+
+        finally:
+            # 🟢 [DB DELETE] Task completed successfully or was explicitly cancelled by user/admin
+            try:
+                await db.remove_active_task(task_uuid)
+            except Exception:
+                pass
+
+            cleanup_task_memory(user_id, task_uuid)
+            batch_temp.SKIP_IDS.pop(task_uuid, None)
+
+            # Wipe any leftover files in this user's isolated task temp directory
+            try:
+                task_tmp = Path(f"./downloads_{INSTANCE_ID}/{user_id}/{task_uuid}")
+                if task_tmp.exists():
+                    shutil.rmtree(task_tmp, ignore_errors=True)
+            except Exception:
+                pass
+
+            batch_temp.ACTIVE_TASKS[user_id] = max(0, batch_temp.ACTIVE_TASKS.get(user_id, 0) - 1)
+
+            if TASK_QUEUE[user_id]:
+                if await db.has_permission(user_id, "allow_dl"):
+                    next_item = TASK_QUEUE[user_id].pop(0)
+                    asyncio.create_task(
+                        start_task_final(
+                            next_item["client"],
+                            next_item["message"],
+                            dict(next_item["data"]),
+                            next_item["delay"],
+                            user_id
+                        )
+                    )
+                else:
+                    TASK_QUEUE.pop(user_id, None)
+
+            if acc and is_temp_acc:
+                try: await acc.stop()
+                except: pass
+
+            duration = time.time() - start_time
+            time_taken_str = get_readable_time(int(duration))
+            
+            if 'was_cancelled' in locals() and was_cancelled:
+                header = f"Batch was Cancelled! 🛑 {user_mention} ✨"
+            else:
+                header = f"Batch was Completed! ✅ {user_mention} ✨"
+
+            final_text = (
+                f"{header}\n"
+                f"📝 **Task :** {source_title} → {dest_title}\n"
+                f"⏱ **Time Taken:** `{time_taken_str}`\n"
+                f"📊 **Statistics:**\n"
+                f"├ 📥 **Total Requested:** `{total_count}`\n"
+                f"├ ✅ **Successful:** `{success_count}`\n"
+                f"├ ⏭ **Skipped:** `{skipped_count}`\n"
+                f"└ ❌ **Failed:** `{failed_count}`"
+            )
+            
+            # 🟢 FIX: Edit the initial static message with the final completion statistics
+            try: 
+                kwargs_final = {"text": final_text}
+                await status_message.edit_text(**kwargs_final)
+            except: 
+                try:
+                    kwargs_final = {"chat_id": msg_chat_id, "text": final_text}
+                    if msg_id: kwargs_final["reply_to_message_id"] = msg_id
+                    await client.send_message(**kwargs_final)
+                except: pass
+            # The status message is kept as a permanent log, so delete() is removed
+
+# ==============================================================================
