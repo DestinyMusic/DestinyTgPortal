@@ -3,6 +3,17 @@
 # ==============================================================================
 
 from pymongo import ReadPreference
+from database.multi_mongo import (
+    AllShardsFullError,
+    NoUserDatabaseError,
+    UserStorageManager,
+    encrypt_mongo_uri,
+    decrypt_mongo_uri,
+    mask_mongo_uri,
+    test_mongo_uri,
+)
+
+_EMPTY_POOL = object()
 
 class Database:
     def __init__(self, uri, database_name):
@@ -31,6 +42,31 @@ class Database:
         self.col = self.db.users
         self._access_cache = None
         self._access_cache_time = 0
+        self._perm_cache = {}
+        self._storage = None
+
+    def attach_storage_manager(self, manager: UserStorageManager):
+        self._storage = manager
+
+    async def _resolve_pool(self, user_id, pool_type: str, for_write: bool = False):
+        """Returns MultiMongoPool for user, None for legacy Core DB fallback, or _EMPTY_POOL."""
+        if user_id is None and "get_current_tenant_uid" in globals():
+            user_id = get_current_tenant_uid()
+        if user_id is None:
+            return None
+        uid = int(user_id)
+        if self._storage is not None:
+            pool = await self._storage.get_pool(uid, pool_type)
+            if pool is not None and pool.shards:
+                return pool
+        perms = await self.get_user_permissions(uid)
+        if perms.get("allow_core_db_fallback", False):
+            return None
+        if for_write:
+            raise NoUserDatabaseError(
+                f"No MongoDB database configured for '{pool_type}'. Add a MongoDB URI in Storage settings first."
+            )
+        return _EMPTY_POOL
 
     async def ensure_connected(self, retries=5, delay=3):
         """Waits for replica-set discovery/failover before startup queries run."""
@@ -276,9 +312,45 @@ class Database:
     async def get_all_active_tasks(self):
         return self.db.active_tasks.find({})
 
+    DEFAULT_USER_PERMISSIONS = {
+        "suspended": False,
+        "allow_dl": True,
+        "allow_watch": True,
+        "allow_stremio": True,
+        "allow_music": True,
+        "allow_gdrive": True,
+        "allow_http_index": True,
+        "allow_cloud_hosters": True,
+        "allow_auto_backup": True,
+        "allow_shared_workers": False,
+        "allow_core_db_fallback": False,
+        "max_concurrent_dl": 3,
+        "max_watchers": 10,
+        "max_db_shards": 10,
+    }
+
+    DEFAULT_BACKUP_CONFIG = {
+        "enabled": False,
+        "interval_hours": 4.0,
+        "destination": "saved_messages",  # saved_messages | bot_dm | custom chat_id
+        "custom_chat_id": None,
+        "scopes": ["stremio", "music", "gdrive", "http_index", "watchers"],
+        "keep_last": 5,
+        "origin_label": "DestinyPortal",
+        "last_backup_at": 0.0,
+        "last_backup_status": "",
+        "last_backup_size_bytes": 0,
+        "last_backup_msg_id": 0,
+        "backup_msg_ids": [],
+    }
+
+    def invalidate_access_cache(self):
+        self._access_cache = None
+        self._access_cache_time = 0
+        self._perm_cache = {}
+
     async def get_access_control(self):
         now = time.time()
-        # 🟢 Return memory cache if less than 60 seconds old
         if self._access_cache and (now - self._access_cache_time) < 60:
             return self._access_cache
 
@@ -287,64 +359,95 @@ class Database:
         except Exception as e:
             logger.warning(f"⚠️ MongoDB access_control refresh failed ({e}); using fallback cache.")
             if self._access_cache:
-                self._access_cache_time = now - 45  # Retry in 15s instead of stalling every message
+                self._access_cache_time = now - 45
                 return self._access_cache
             return (list(ADMINS), list(SUDOS), [], [])
 
-        revoked = doc.get("revoked_users", [])
-        approved = doc.get("approved_users", [])
-        dyn_admins = doc.get("dynamic_admins", [])
-        dyn_sudos = doc.get("dynamic_sudos", [])
-        
-        # Calculate effective roles (combining .env hardcoded + MongoDB dynamic, filtering revoked)
-        effective_admins = list(set([x for x in ADMINS if x not in revoked] + [x for x in dyn_admins if x not in revoked]))
-        effective_sudos = list(set([x for x in SUDOS if x not in revoked] + [x for x in dyn_sudos if x not in revoked]))
-        
-        # 🟢 Save to Cache before returning
+        revoked = [int(x) for x in doc.get("revoked_users", []) if int(x) not in ADMINS]
+        approved = [int(x) for x in doc.get("approved_users", []) if int(x) not in revoked]
+        dyn_admins = [int(x) for x in doc.get("dynamic_admins", []) if int(x) not in revoked]
+        dyn_sudos = [int(x) for x in doc.get("dynamic_sudos", []) if int(x) not in revoked]
+
+        # Hardcoded ADMINS from config.env are immutable Owners
+        effective_admins = list(set(list(ADMINS) + dyn_admins))
+        effective_sudos = list(
+            set([int(x) for x in SUDOS if int(x) not in revoked] + dyn_sudos) - set(effective_admins)
+        )
+
         self._access_cache = (effective_admins, effective_sudos, approved, revoked)
         self._access_cache_time = now
-        
         return self._access_cache
 
-    async def is_user_approved(self, user_id):
-        user_id = int(user_id)
-        effective_admins, effective_sudos, approved, _ = await self.get_access_control()
-        if user_id in effective_admins or user_id in effective_sudos:
-            return True
-        return user_id in approved
+    def is_owner(self, user_id) -> bool:
+        return int(user_id) in ADMINS
 
-    async def is_user_admin(self, user_id):
+    async def is_user_admin(self, user_id) -> bool:
+        """STRICT Admin check: Owner + dynamic_admins ONLY (excludes Sudo)."""
+        user_id = int(user_id)
+        if user_id in ADMINS:
+            return True
+        effective_admins, _, _, _ = await self.get_access_control()
+        return user_id in effective_admins
+
+    async def is_user_sudo(self, user_id) -> bool:
+        """Returns True for Sudo or Admin (used for non-destructive ops/status only)."""
         user_id = int(user_id)
         effective_admins, effective_sudos, _, _ = await self.get_access_control()
         return user_id in effective_admins or user_id in effective_sudos
 
+    async def get_user_role(self, user_id) -> str:
+        user_id = int(user_id)
+        if user_id in ADMINS:
+            return "Owner"
+        effective_admins, effective_sudos, approved, _ = await self.get_access_control()
+        if user_id in effective_admins:
+            return "Admin"
+        if user_id in effective_sudos:
+            return "Sudo"
+        if user_id in approved:
+            return "User"
+        return "Guest"
+
+    async def is_user_approved(self, user_id) -> bool:
+        user_id = int(user_id)
+        effective_admins, effective_sudos, approved, _ = await self.get_access_control()
+        if user_id in effective_admins:
+            return True
+        if user_id in effective_sudos or user_id in approved:
+            perms = await self.get_user_permissions(user_id)
+            return not bool(perms.get("suspended", False))
+        return False
+
     async def add_approved_user(self, user_id, role="User"):
         user_id = int(user_id)
-        # 1. Safely remove user from ALL groups to prevent overlapping roles
+        if user_id in ADMINS and role != "Admin":
+            raise PermissionError("Cannot demote a hardcoded Owner from config.env ADMINS.")
         await self.db.config.update_one(
             {"_id": "access_control"},
             {"$pull": {
                 "revoked_users": user_id,
                 "approved_users": user_id,
                 "dynamic_admins": user_id,
-                "dynamic_sudos": user_id
+                "dynamic_sudos": user_id,
             }},
-            upsert=True
+            upsert=True,
         )
-        
-        # 2. Add them to the specifically requested role array
         target_array = "approved_users"
-        if role == "Admin": target_array = "dynamic_admins"
-        elif role == "Sudo": target_array = "dynamic_sudos"
-        
+        if role == "Admin":
+            target_array = "dynamic_admins"
+        elif role == "Sudo":
+            target_array = "dynamic_sudos"
         await self.db.config.update_one(
             {"_id": "access_control"},
             {"$addToSet": {target_array: user_id}},
-            upsert=True
+            upsert=True,
         )
+        self.invalidate_access_cache()
 
     async def remove_user_access(self, user_id):
         user_id = int(user_id)
+        if user_id in ADMINS:
+            raise PermissionError("Cannot revoke a hardcoded Owner from config.env ADMINS.")
         await self.db.config.update_one(
             {"_id": "access_control"},
             {
@@ -352,11 +455,268 @@ class Database:
                 "$pull": {
                     "approved_users": user_id,
                     "dynamic_admins": user_id,
-                    "dynamic_sudos": user_id
-                }
+                    "dynamic_sudos": user_id,
+                },
             },
-            upsert=True
+            upsert=True,
         )
+        await self.col.update_one(
+            {"id": user_id},
+            {"$set": {"web_tokens": [], "web_token": "", "web_token_expiries": {}}},
+        )
+        if self._storage is not None:
+            await self._storage.invalidate_user(user_id)
+        self.invalidate_access_cache()
+
+    # ==========================================
+    # --- PER-USER RESTRICTIONS & QUOTAS ---
+    # ==========================================
+    async def get_user_permissions(self, user_id) -> dict:
+        user_id = int(user_id)
+        if await self.is_user_admin(user_id):
+            return {
+                **self.DEFAULT_USER_PERMISSIONS,
+                "suspended": False,
+                "allow_shared_workers": True,
+                "allow_core_db_fallback": True,
+                "max_concurrent_dl": 999,
+                "max_watchers": 999,
+                "max_db_shards": 999,
+            }
+        hit = self._perm_cache.get(user_id)
+        if hit and (time.time() - hit["ts"]) < 60:
+            return dict(hit["perms"])
+
+        doc = await self.db.user_permissions.find_one({"_id": user_id}) or {}
+        perms = dict(self.DEFAULT_USER_PERMISSIONS)
+        for k in perms:
+            if k in doc:
+                perms[k] = doc[k]
+        self._perm_cache[user_id] = {"ts": time.time(), "perms": perms}
+        return dict(perms)
+
+    async def set_user_permissions(self, user_id, updates: dict) -> dict:
+        user_id = int(user_id)
+        if user_id in ADMINS:
+            raise PermissionError("Cannot restrict a hardcoded Owner.")
+        allowed = {k: v for k, v in (updates or {}).items() if k in self.DEFAULT_USER_PERMISSIONS}
+        if allowed:
+            await self.db.user_permissions.update_one(
+                {"_id": user_id},
+                {"$set": allowed},
+                upsert=True,
+            )
+            if allowed.get("suspended"):
+                await self.col.update_one(
+                    {"id": user_id},
+                    {"$set": {"web_tokens": [], "web_token": "", "web_token_expiries": {}}},
+                )
+        self.invalidate_access_cache()
+        return await self.get_user_permissions(user_id)
+
+    async def has_permission(self, user_id, perm_key: str) -> bool:
+        user_id = int(user_id)
+        if await self.is_user_admin(user_id):
+            return True
+        if not await self.is_user_approved(user_id):
+            return False
+        perms = await self.get_user_permissions(user_id)
+        if perms.get("suspended"):
+            return False
+        return bool(perms.get(perm_key, False))
+
+    # ==========================================
+    # --- PER-USER ADDON SECRET TOKENS ---
+    # ==========================================
+    async def set_user_addon_token(self, user_id, kind: str, token: str):
+        user_id = int(user_id)
+        field = "stremio_token" if kind == "stremio" else "music_token"
+        await self.db.user_addon_tokens.update_one(
+            {"_id": user_id},
+            {"$set": {field: str(token).strip(), "updated_at": time.time()}},
+            upsert=True,
+        )
+
+    async def get_user_addon_tokens(self, user_id) -> dict:
+        doc = await self.db.user_addon_tokens.find_one({"_id": int(user_id)}) or {}
+        return {
+            "stremio_token": str(doc.get("stremio_token") or ""),
+            "music_token": str(doc.get("music_token") or ""),
+        }
+
+    async def resolve_user_by_addon_token(self, kind: str, token: str):
+        field = "stremio_token" if kind == "stremio" else "music_token"
+        doc = await self.db.user_addon_tokens.find_one({field: str(token).strip()})
+        return int(doc["_id"]) if doc else None
+
+    async def set_user_addon_auth_user(self, user_id, kind: str, username: str):
+        user_id = int(user_id)
+        field = "stremio_auth_user" if kind == "stremio" else "music_auth_user"
+        clean = str(username or "").strip().lower()
+        if clean:
+            await self.db.user_addon_tokens.update_one(
+                {"_id": user_id}, {"$set": {field: clean, "updated_at": time.time()}}, upsert=True
+            )
+        else:
+            await self.db.user_addon_tokens.update_one({"_id": user_id}, {"$unset": {field: ""}})
+
+    async def resolve_user_by_addon_auth_user(self, kind: str, username: str):
+        field = "stremio_auth_user" if kind == "stremio" else "music_auth_user"
+        clean = str(username or "").strip().lower()
+        if not clean:
+            return None
+        doc = await self.db.user_addon_tokens.find_one({field: clean})
+        return int(doc["_id"]) if doc else None
+
+    async def get_all_tenant_boot_uids(self) -> list:
+        uids = set(int(x) for x in ADMINS)
+        async for doc in self.db.user_storage_pools.find({}, {"_id": 1}):
+            uids.add(int(doc["_id"]))
+        async for doc in self.db.user_addon_tokens.find({}, {"_id": 1}):
+            uids.add(int(doc["_id"]))
+        return sorted(uids)
+
+    # ==========================================
+    # --- PER-USER MULTI-MONGODB STORAGE POOLS ---
+    # ==========================================
+    async def get_user_storage_config(self, user_id) -> dict:
+        user_id = int(user_id)
+        doc = await self.db.user_storage_pools.find_one({"_id": user_id}) or {}
+        pools = doc.get("pools") or {}
+        return {
+            "user_id": user_id,
+            "shared_mode": bool(doc.get("shared_mode", False)),
+            "pools": {
+                "stremio": list(pools.get("stremio") or []),
+                "music": list(pools.get("music") or []),
+                "tasks": list(pools.get("tasks") or []),
+                "shared": list(pools.get("shared") or []),
+            },
+        }
+
+    async def get_all_user_storage_configs(self) -> list:
+        out = []
+        async for doc in self.db.user_storage_pools.find({}):
+            out.append(doc)
+        return out
+
+    async def set_user_storage_shared_mode(self, user_id, shared_mode: bool):
+        user_id = int(user_id)
+        await self.db.user_storage_pools.update_one(
+            {"_id": user_id},
+            {"$set": {"shared_mode": bool(shared_mode)}},
+            upsert=True,
+        )
+        if self._storage is not None:
+            await self._storage.invalidate_user(user_id)
+
+    async def add_user_mongo_shard(
+        self,
+        user_id,
+        pool_type: str,
+        uri_enc: str,
+        db_name: str,
+        label: str = "",
+        limit_mb: float = 512.0,
+        buffer_mb: float = 440.0,
+        used_mb: float = 0.0,
+    ) -> dict:
+        import secrets as _sec
+        user_id = int(user_id)
+        if pool_type not in ("stremio", "music", "tasks", "shared"):
+            raise ValueError("Invalid pool_type (must be stremio, music, tasks, or shared).")
+        shard_id = _sec.token_hex(6)
+        lim = max(64.0, float(limit_mb or 512.0))
+        buf = max(32.0, min(float(buffer_mb or 440.0), lim - 10.0))
+        shard = {
+            "shard_id": shard_id,
+            "label": (label or f"{pool_type.title()} DB {shard_id[:4]}").strip()[:60],
+            "uri_enc": uri_enc,
+            "db_name": (db_name or f"destiny_{pool_type}_{user_id}").strip(),
+            "limit_mb": lim,
+            "buffer_mb": buf,
+            "used_mb": float(used_mb or 0.0),
+            "status": "full" if float(used_mb or 0.0) >= buf else "active",
+            "last_stats_ts": time.time(),
+            "added_at": time.time(),
+        }
+        await self.db.user_storage_pools.update_one(
+            {"_id": user_id},
+            {"$push": {f"pools.{pool_type}": shard}},
+            upsert=True,
+        )
+        if self._storage is not None:
+            await self._storage.invalidate_user(user_id, pool_type)
+        return shard
+
+    async def remove_user_mongo_shard(self, user_id, pool_type: str, shard_id: str) -> bool:
+        user_id = int(user_id)
+        res = await self.db.user_storage_pools.update_one(
+            {"_id": user_id},
+            {"$pull": {f"pools.{pool_type}": {"shard_id": str(shard_id)}}},
+        )
+        if self._storage is not None:
+            await self._storage.invalidate_user(user_id, pool_type)
+        return res.modified_count > 0
+
+    async def update_user_mongo_shard_state(self, user_id, pool_type: str, shard_id: str, updates: dict):
+        user_id = int(user_id)
+        set_fields = {f"pools.{pool_type}.$.{k}": v for k, v in (updates or {}).items()}
+        if not set_fields:
+            return
+        await self.db.user_storage_pools.update_one(
+            {"_id": user_id, f"pools.{pool_type}.shard_id": str(shard_id)},
+            {"$set": set_fields},
+        )
+
+    # ==========================================
+    # --- PER-USER SAVED MESSAGES AUTO-BACKUP ---
+    # ==========================================
+    async def get_user_backup_config(self, user_id) -> dict:
+        user_id = int(user_id)
+        doc = await self.db.user_backup_configs.find_one({"_id": user_id}) or {}
+        cfg = dict(self.DEFAULT_BACKUP_CONFIG)
+        for k in cfg:
+            if k in doc:
+                cfg[k] = doc[k]
+        cfg["user_id"] = user_id
+        return cfg
+
+    async def set_user_backup_config(self, user_id, updates: dict) -> dict:
+        user_id = int(user_id)
+        clean = {}
+        for k, v in (updates or {}).items():
+            if k not in self.DEFAULT_BACKUP_CONFIG:
+                continue
+            if k == "interval_hours":
+                clean[k] = max(0.5, min(720.0, float(v)))
+            elif k == "keep_last":
+                clean[k] = max(0, min(50, int(v)))
+            elif k == "enabled":
+                clean[k] = bool(v)
+            elif k == "origin_label":
+                clean[k] = str(v or "DestinyPortal").strip()[:48]
+            else:
+                clean[k] = v
+        if clean:
+            await self.db.user_backup_configs.update_one(
+                {"_id": user_id},
+                {"$set": clean},
+                upsert=True,
+            )
+        return await self.get_user_backup_config(user_id)
+
+    async def get_all_enabled_backup_configs(self) -> list:
+        out = []
+        async for doc in self.db.user_backup_configs.find({"enabled": True}):
+            uid = int(doc["_id"])
+            cfg = dict(self.DEFAULT_BACKUP_CONFIG)
+            for k in cfg:
+                if k in doc:
+                    cfg[k] = doc[k]
+            cfg["user_id"] = uid
+            out.append(cfg)
+        return out
 
     async def save_cookie_file(self, site_name: str, cookie_text: str):
         """Persists uploaded Netscape cookie content across server reboots."""
@@ -401,15 +761,49 @@ class Database:
             upsert=True,
         )
 
-    # --- MUSIC ADDON & CHECKPOINT PERSISTENCE ---
-    async def get_music_addon_config(self):
+    # --- MUSIC ADDON & CHECKPOINT PERSISTENCE (MULTI-TENANT + AUTO-OVERFLOW) ---
+    async def get_music_addon_config(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return {}
+        if pool is not None:
+            return await pool.get_config_doc("music_addon_config")
         doc = await self.db.config.find_one({"_id": "music_addon_config"}) or {}
         doc.pop("_id", None)
         return doc
 
-    async def set_music_addon_config(self, cfg: dict):
+    async def set_music_addon_config(self, cfg: dict, user_id=None):
         clean = {k: v for k, v in cfg.items() if k != "_id"}
-        await self.db.config.replace_one({"_id": "music_addon_config"}, {"_id": "music_addon_config", **clean}, upsert=True)
+        eff_uid = user_id if user_id is not None else (get_current_tenant_uid() if "get_current_tenant_uid" in globals() else None)
+        pool = await self._resolve_pool(eff_uid, "music", for_write=True)
+        if pool is not None:
+            await pool.set_config_doc("music_addon_config", clean)
+        else:
+            await self.db.config.replace_one({"_id": "music_addon_config"}, {"_id": "music_addon_config", **clean}, upsert=True)
+        if eff_uid is not None:
+            tok = clean.get("url_secret") or clean.get("secret_token")
+            if tok:
+                await self.set_user_addon_token(eff_uid, "music", tok)
+            await self.set_user_addon_auth_user(eff_uid, "music", clean.get("auth_username", ""))
+
+    async def get_music_storage_stats(self, user_id=None) -> int:
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return 0
+        if pool is not None:
+            total = 0
+            for sh in pool.shards:
+                try:
+                    st = await sh.db.command("collStats", "music_tracks")
+                    total += int(st.get("size", 0)) + int(st.get("totalIndexSize", 0))
+                except Exception:
+                    pass
+            return total
+        try:
+            st = await self.db.command("collStats", "music_tracks")
+            return int(st.get("size", 0)) + int(st.get("totalIndexSize", 0))
+        except Exception:
+            return 0
 
     async def _find_all_paginated(self, collection, page_size=4000, retries=4):
         docs = []
@@ -440,17 +834,32 @@ class Database:
                 docs.append(doc)
             if len(batch) < page_size:
                 break
-            await asyncio.sleep(0)  # Yield to asyncio so Pyrogram sockets never starve
+            await asyncio.sleep(0)
         return docs
 
-    async def get_all_music_tracks(self):
+    async def get_all_music_tracks(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return []
+        if pool is not None:
+            return await pool.find_all("music_tracks", id_field="id")
         return await self._find_all_paginated(self.db.music_tracks)
 
-    async def upsert_music_track(self, track: dict):
+    async def upsert_music_track(self, track: dict, user_id=None):
         clean = {k: v for k, v in track.items() if k != "_id"}
+        pool = await self._resolve_pool(user_id, "music", for_write=True)
+        if pool is not None:
+            await pool.upsert_doc("music_tracks", clean, id_field="id", replace=False)
+            return
         await self.db.music_tracks.update_one({"id": str(clean["id"])}, {"$set": clean}, upsert=True)
 
-    async def bulk_upsert_music_tracks(self, tracks: list):
+    async def bulk_upsert_music_tracks(self, tracks: list, user_id=None):
+        if not tracks:
+            return
+        pool = await self._resolve_pool(user_id, "music", for_write=True)
+        if pool is not None:
+            await pool.bulk_upsert("music_tracks", tracks, id_field="id", replace=False)
+            return
         from pymongo import UpdateOne
         ops = [
             UpdateOne({"id": str(t["id"])}, {"$set": {k: v for k, v in t.items() if k != "_id"}}, upsert=True)
@@ -459,7 +868,13 @@ class Database:
         if ops:
             await self.db.music_tracks.bulk_write(ops, ordered=False)
 
-    async def ensure_music_indexes(self):
+    async def ensure_music_indexes(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.ensure_indexes("music_tracks", [("id", True), ("source_key", False), ("tagged", False)])
+            return
         try:
             await self.db.music_tracks.create_index("id", unique=True, background=True)
             await self.db.music_tracks.create_index("source_key", background=True)
@@ -467,35 +882,86 @@ class Database:
         except Exception as exc:
             logger.warning(f"[MusicAddon] Index creation warning: {exc}")
 
-    async def delete_music_tracks(self, ids: list):
-        if ids:
-            await self.db.music_tracks.delete_many({"id": {"$in": [str(x) for x in ids]}})
+    async def delete_music_tracks(self, ids: list, user_id=None):
+        if not ids:
+            return
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        q = {"id": {"$in": [str(x) for x in ids]}}
+        if pool is not None:
+            await pool.delete_many("music_tracks", q)
+            return
+        await self.db.music_tracks.delete_many(q)
 
-    async def delete_music_tracks_by_source(self, source_key: str):
-        if source_key:
-            await self.db.music_tracks.delete_many({"source_key": str(source_key)})
+    async def delete_music_tracks_by_source(self, source_key: str, user_id=None):
+        if not source_key:
+            return
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("music_tracks", {"source_key": str(source_key)})
+            return
+        await self.db.music_tracks.delete_many({"source_key": str(source_key)})
 
-    async def clear_music_tracks(self):
+    async def clear_music_tracks(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("music_tracks", {})
+            return
         await self.db.music_tracks.delete_many({})
 
-    # --- VIDEO / STREMIO ADDON PERSISTENCE ---
-    async def get_video_addon_config(self):
+    # --- VIDEO / STREMIO ADDON PERSISTENCE (MULTI-TENANT + AUTO-OVERFLOW) ---
+    async def get_video_addon_config(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return {}
+        if pool is not None:
+            return await pool.get_config_doc("video_addon_config")
         doc = await self.db.config.find_one({"_id": "video_addon_config"}) or {}
         doc.pop("_id", None)
         return doc
 
-    async def set_video_addon_config(self, cfg: dict):
+    async def set_video_addon_config(self, cfg: dict, user_id=None):
         clean = {k: v for k, v in cfg.items() if k != "_id"}
-        await self.db.config.replace_one({"_id": "video_addon_config"}, {"_id": "video_addon_config", **clean}, upsert=True)
+        eff_uid = user_id if user_id is not None else (get_current_tenant_uid() if "get_current_tenant_uid" in globals() else None)
+        pool = await self._resolve_pool(eff_uid, "stremio", for_write=True)
+        if pool is not None:
+            await pool.set_config_doc("video_addon_config", clean)
+        else:
+            await self.db.config.replace_one({"_id": "video_addon_config"}, {"_id": "video_addon_config", **clean}, upsert=True)
+        if eff_uid is not None:
+            tok = clean.get("url_secret") or clean.get("secret_token")
+            if tok:
+                await self.set_user_addon_token(eff_uid, "stremio", tok)
+            await self.set_user_addon_auth_user(eff_uid, "stremio", clean.get("auth_username", ""))
 
-    async def get_all_video_items(self):
+    async def get_all_video_items(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return []
+        if pool is not None:
+            return await pool.find_all("video_items", id_field="id")
         return await self._find_all_paginated(self.db.video_items)
 
-    async def upsert_video_item(self, item: dict):
+    async def upsert_video_item(self, item: dict, user_id=None):
         clean = {k: v for k, v in item.items() if k != "_id"}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.upsert_doc("video_items", clean, id_field="id", replace=True)
+            return
         await self.db.video_items.replace_one({"id": str(clean["id"])}, clean, upsert=True)
 
-    async def bulk_upsert_video_items(self, items: list):
+    async def bulk_upsert_video_items(self, items: list, user_id=None):
+        if not items:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.bulk_upsert("video_items", items, id_field="id", replace=True)
+            return
         from pymongo import ReplaceOne
         ops = [
             ReplaceOne({"id": str(it["id"])}, {k: v for k, v in it.items() if k != "_id"}, upsert=True)
@@ -504,7 +970,15 @@ class Database:
         if ops:
             await self.db.video_items.bulk_write(ops, ordered=False)
 
-    async def ensure_video_indexes(self):
+    async def ensure_video_indexes(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.ensure_indexes("video_items", [("id", True), ("source_key", False), ("canonical_id", False)])
+            await pool.ensure_indexes("video_meta_cache", [("key", True)])
+            await pool.ensure_indexes("video_subtitles", [("id", True), ("canonical_id", False), ("source_key", False)])
+            return
         try:
             await self.db.video_items.create_index("id", unique=True, background=True)
             await self.db.video_items.create_index("source_key", background=True)
@@ -516,39 +990,84 @@ class Database:
         except Exception as exc:
             logger.warning(f"[VideoAddon] Index creation warning: {exc}")
 
-    async def delete_video_items(self, ids: list):
-        if ids:
-            await self.db.video_items.delete_many({"id": {"$in": [str(x) for x in ids]}})
+    async def delete_video_items(self, ids: list, user_id=None):
+        if not ids:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        q = {"id": {"$in": [str(x) for x in ids]}}
+        if pool is not None:
+            await pool.delete_many("video_items", q)
+            return
+        await self.db.video_items.delete_many(q)
 
-    async def delete_video_items_by_source(self, source_key: str):
-        if source_key:
-            await self.db.video_items.delete_many({"source_key": str(source_key)})
+    async def delete_video_items_by_source(self, source_key: str, user_id=None):
+        if not source_key:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("video_items", {"source_key": str(source_key)})
+            return
+        await self.db.video_items.delete_many({"source_key": str(source_key)})
 
-    async def clear_video_items(self):
+    async def clear_video_items(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("video_items", {})
+            return
         await self.db.video_items.delete_many({})
 
-    async def get_video_meta_cache(self, key: str):
+    async def get_video_meta_cache(self, key: str, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return None
+        if pool is not None:
+            doc = await pool.find_one("video_meta_cache", {"key": str(key)})
+            return doc.get("meta") if doc else None
         doc = await self.db.video_meta_cache.find_one({"key": str(key)})
         return doc.get("meta") if doc else None
 
-    async def set_video_meta_cache(self, key: str, meta: dict):
-        await self.db.video_meta_cache.update_one(
-            {"key": str(key)},
-            {"$set": {"key": str(key), "meta": meta, "updated_at": int(time.time())}},
-            upsert=True,
-        )
+    async def set_video_meta_cache(self, key: str, meta: dict, user_id=None):
+        doc = {"key": str(key), "meta": meta, "updated_at": int(time.time())}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.upsert_doc("video_meta_cache", doc, id_field="key", replace=False)
+            return
+        await self.db.video_meta_cache.update_one({"key": str(key)}, {"$set": doc}, upsert=True)
 
-    async def clear_video_meta_cache(self):
+    async def clear_video_meta_cache(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("video_meta_cache", {})
+            return
         await self.db.video_meta_cache.delete_many({})
 
-    async def get_all_video_meta_cache(self):
+    async def get_all_video_meta_cache(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return []
+        if pool is not None:
+            return await pool.find_all("video_meta_cache", id_field="key")
         docs = []
         async for doc in self.db.video_meta_cache.find({}):
             doc.pop("_id", None)
             docs.append(doc)
         return docs
 
-    async def bulk_upsert_video_meta_cache(self, docs: list):
+    async def bulk_upsert_video_meta_cache(self, docs: list, user_id=None):
+        if not docs:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.bulk_upsert("video_meta_cache", docs, id_field="key", replace=False)
+            return
         from pymongo import UpdateOne
         ops = [
             UpdateOne({"key": str(d["key"])}, {"$set": {k: v for k, v in d.items() if k != "_id"}}, upsert=True)
@@ -557,18 +1076,33 @@ class Database:
         if ops:
             await self.db.video_meta_cache.bulk_write(ops, ordered=False)
 
-    async def get_all_video_subtitles(self):
+    async def get_all_video_subtitles(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return []
+        if pool is not None:
+            return await pool.find_all("video_subtitles", id_field="id")
         subs = []
         async for doc in self.db.video_subtitles.find({}):
             doc.pop("_id", None)
             subs.append(doc)
         return subs
 
-    async def upsert_video_subtitle(self, sub: dict):
+    async def upsert_video_subtitle(self, sub: dict, user_id=None):
         clean = {k: v for k, v in sub.items() if k != "_id"}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.upsert_doc("video_subtitles", clean, id_field="id", replace=False)
+            return
         await self.db.video_subtitles.update_one({"id": str(clean["id"])}, {"$set": clean}, upsert=True)
 
-    async def bulk_upsert_video_subtitles(self, subs: list):
+    async def bulk_upsert_video_subtitles(self, subs: list, user_id=None):
+        if not subs:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.bulk_upsert("video_subtitles", subs, id_field="id", replace=False)
+            return
         from pymongo import UpdateOne
         ops = [
             UpdateOne({"id": str(s["id"])}, {"$set": {k: v for k, v in s.items() if k != "_id"}}, upsert=True)
@@ -577,23 +1111,60 @@ class Database:
         if ops:
             await self.db.video_subtitles.bulk_write(ops, ordered=False)
 
-    async def delete_video_subtitles_by_source(self, source_key: str):
-        if source_key:
-            await self.db.video_subtitles.delete_many({"source_key": str(source_key)})
+    async def delete_video_subtitles(self, ids: list, user_id=None):
+        if not ids:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        q = {"id": {"$in": [str(x) for x in ids]}}
+        if pool is not None:
+            await pool.delete_many("video_subtitles", q)
+            return
+        await self.db.video_subtitles.delete_many(q)
 
-    async def clear_video_subtitles(self):
+    async def delete_video_subtitles_by_source(self, source_key: str, user_id=None):
+        if not source_key:
+            return
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("video_subtitles", {"source_key": str(source_key)})
+            return
+        await self.db.video_subtitles.delete_many({"source_key": str(source_key)})
+
+    async def clear_video_subtitles(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.delete_many("video_subtitles", {})
+            return
         await self.db.video_subtitles.delete_many({})
 
     # --- GOOGLE DRIVE MULTI-ACCOUNT & CATALOG PERSISTENCE ---
-    async def ensure_gdrive_indexes(self):
+    async def ensure_gdrive_indexes(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            await pool.ensure_indexes("gdrive_accounts", [("id", True)])
+            return
         try:
             await self.db.gdrive_accounts.create_index("id", unique=True, background=True)
         except Exception as exc:
             logger.warning(f"[GDrive] Index creation warning: {exc}")
 
-    async def get_gdrive_addon_config(self):
-        doc = await self.db.config.find_one({"_id": "gdrive_addon_config"}) or {}
-        doc.pop("_id", None)
+    async def get_gdrive_addon_config(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            doc = {}
+        elif pool is not None:
+            doc = await pool.get_config_doc("gdrive_addon_config")
+        else:
+            doc = await self.db.config.find_one({"_id": "gdrive_addon_config"}) or {}
+            doc.pop("_id", None)
         return {
             "enabled": bool(doc.get("enabled", True)),
             "show_separate_catalogs": bool(doc.get("show_separate_catalogs", True)),
@@ -603,15 +1174,20 @@ class Database:
             "catalog_prefix": (doc.get("catalog_prefix") or "GDrive").strip(),
         }
 
-    async def set_gdrive_addon_config(self, cfg: dict):
+    async def set_gdrive_addon_config(self, cfg: dict, user_id=None):
         clean = {k: v for k, v in cfg.items() if k != "_id"}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            cur = await pool.get_config_doc("gdrive_addon_config")
+            await pool.set_config_doc("gdrive_addon_config", {**cur, **clean})
+            return
         await self.db.config.update_one(
             {"_id": "gdrive_addon_config"},
             {"$set": clean},
             upsert=True,
         )
 
-    async def add_gdrive_account(self, account: dict) -> dict:
+    async def add_gdrive_account(self, account: dict, user_id=None) -> dict:
         import uuid
         from bson.binary import Binary
 
@@ -637,19 +1213,23 @@ class Database:
             "include_starred": bool(account.get("include_starred", False)),
             "folder_ids": list(account.get("folder_ids") or []),
             "shared_drive_ids": list(account.get("shared_drive_ids") or []),
-            "proxied_playback": account.get("proxied_playback", None),  # None = inherit global
+            "proxied_playback": account.get("proxied_playback", None),
             "item_count": int(account.get("item_count", 0)),
             "last_sync_at": int(account.get("last_sync_at", 0)),
             "last_error": str(account.get("last_error") or ""),
             "created_at": int(account.get("created_at") or time.time()),
         }
-        await self.db.gdrive_accounts.replace_one({"id": acc_id}, doc, upsert=True)
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.upsert_doc("gdrive_accounts", doc, id_field="id", replace=True)
+        else:
+            await self.db.gdrive_accounts.replace_one({"id": acc_id}, doc, upsert=True)
         out = dict(doc)
         out.pop("pickle_data", None)
         out["has_pickle"] = raw_pickle is not None
         return out
 
-    async def update_gdrive_account(self, account_id: str, updates: dict) -> bool:
+    async def update_gdrive_account(self, account_id: str, updates: dict, user_id=None) -> bool:
         from bson.binary import Binary
 
         clean = {k: v for k, v in updates.items() if k not in ("_id", "id")}
@@ -657,15 +1237,21 @@ class Database:
             clean["pickle_data"] = Binary(bytes(clean["pickle_data"]))
         if not clean:
             return False
-        res = await self.db.gdrive_accounts.update_one(
-            {"id": str(account_id)},
-            {"$set": clean},
-        )
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            return await pool.update_existing("gdrive_accounts", {"id": str(account_id)}, clean)
+        res = await self.db.gdrive_accounts.update_one({"id": str(account_id)}, {"$set": clean})
         return res.matched_count > 0
 
-    async def get_gdrive_account(self, account_id: str, include_pickle: bool = False):
+    async def get_gdrive_account(self, account_id: str, include_pickle: bool = False, user_id=None):
         proj = None if include_pickle else {"pickle_data": 0}
-        doc = await self.db.gdrive_accounts.find_one({"id": str(account_id)}, proj)
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return None
+        if pool is not None:
+            doc = await pool.find_one("gdrive_accounts", {"id": str(account_id)}, projection=proj)
+        else:
+            doc = await self.db.gdrive_accounts.find_one({"id": str(account_id)}, proj)
         if not doc:
             return None
         doc.pop("_id", None)
@@ -673,8 +1259,19 @@ class Database:
             doc["pickle_data"] = bytes(doc["pickle_data"])
         return doc
 
-    async def get_all_gdrive_accounts(self, include_pickle: bool = False):
+    async def get_all_gdrive_accounts(self, include_pickle: bool = False, user_id=None):
         proj = None if include_pickle else {"pickle_data": 0}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return []
+        if pool is not None:
+            accounts = await pool.find_all("gdrive_accounts", id_field="id", projection=proj)
+            accounts.sort(key=lambda d: int(d.get("created_at") or 0))
+            if include_pickle:
+                for doc in accounts:
+                    if doc.get("pickle_data") is not None:
+                        doc["pickle_data"] = bytes(doc["pickle_data"])
+            return accounts
         accounts = []
         cursor = self.db.gdrive_accounts.find({}, proj).sort("created_at", 1)
         async for doc in cursor:
@@ -684,11 +1281,15 @@ class Database:
             accounts.append(doc)
         return accounts
 
-    async def get_gdrive_account_pickle(self, account_id: str):
-        doc = await self.db.gdrive_accounts.find_one(
-            {"id": str(account_id)},
-            {"original_filename": 1, "label": 1, "pickle_data": 1},
-        )
+    async def get_gdrive_account_pickle(self, account_id: str, user_id=None):
+        proj = {"original_filename": 1, "label": 1, "pickle_data": 1}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return None, None
+        if pool is not None:
+            doc = await pool.find_one("gdrive_accounts", {"id": str(account_id)}, projection=proj)
+        else:
+            doc = await self.db.gdrive_accounts.find_one({"id": str(account_id)}, proj)
         if not doc or not doc.get("pickle_data"):
             return None, None
         fname = (doc.get("original_filename") or f"{doc.get('label') or account_id}.pickle").strip()
@@ -696,18 +1297,31 @@ class Database:
             fname += ".pickle"
         return fname, bytes(doc["pickle_data"])
 
-    async def delete_gdrive_account(self, account_id: str) -> bool:
+    async def delete_gdrive_account(self, account_id: str, user_id=None) -> bool:
         acc_id = str(account_id)
-        res = await self.db.gdrive_accounts.delete_one({"id": acc_id})
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return False
+        if pool is not None:
+            deleted = await pool.delete_many("gdrive_accounts", {"id": acc_id})
+        else:
+            res = await self.db.gdrive_accounts.delete_one({"id": acc_id})
+            deleted = res.deleted_count
         source_key = f"gdrive:{acc_id}"
-        await self.delete_video_items_by_source(source_key)
-        await self.delete_video_subtitles_by_source(source_key)
-        return res.deleted_count > 0
+        await self.delete_video_items_by_source(source_key, user_id=user_id)
+        await self.delete_video_subtitles_by_source(source_key, user_id=user_id)
+        return deleted > 0
 
     # --- HTTP OPEN-DIRECTORY INDEX ENGINE PERSISTENCE ---
-    async def get_http_index_config(self):
-        doc = await self.db.config.find_one({"_id": "http_index_config"}) or {}
-        doc.pop("_id", None)
+    async def get_http_index_config(self, user_id=None):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            doc = {}
+        elif pool is not None:
+            doc = await pool.get_config_doc("http_index_config")
+        else:
+            doc = await self.db.config.find_one({"_id": "http_index_config"}) or {}
+            doc.pop("_id", None)
         sources = doc.get("sources")
         if not isinstance(sources, list):
             sources = []
@@ -719,12 +1333,19 @@ class Database:
             "sources": sources,
         }
 
-    async def set_http_index_config(self, cfg: dict):
+    async def set_http_index_config(self, cfg: dict, user_id=None):
         clean = {k: v for k, v in cfg.items() if k != "_id"}
+        pool = await self._resolve_pool(user_id, "stremio", for_write=True)
+        if pool is not None:
+            await pool.set_config_doc("http_index_config", clean)
+            return
         await self.db.config.replace_one(
             {"_id": "http_index_config"},
             {"_id": "http_index_config", **clean},
             upsert=True,
         )
 
+
 db = Database(DB_URI, DB_NAME)
+user_storage = UserStorageManager(db)
+db.attach_storage_manager(user_storage)
