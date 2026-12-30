@@ -69,7 +69,7 @@ class TenantSQLiteStore:
             elif tier == "medium":
                 cache_kb, mmap_b = -16000, 33554432    # 16 MB cache, 32 MB OS mmap
             else:
-                cache_kb, mmap_b = -1500, 0            # 1.5 MB cache, 0 mmap (pure SSD)
+                cache_kb, mmap_b = -4000, 0            # 4 MB cache, 0 mmap (pure SSD)
 
             c.execute("PRAGMA journal_mode=WAL;")
             c.execute("PRAGMA synchronous=NORMAL;")
