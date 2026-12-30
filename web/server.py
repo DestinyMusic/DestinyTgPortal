@@ -50,6 +50,11 @@ API_SUCCESS_LOG_PATHS = {
     "/api/gdrive/sync",
     "/api/http-index/config", "/api/http-index/sources/add",
     "/api/http-index/refresh", "/api/http-index/test",
+    "/api/admin/users/permissions", "/api/admin/users/kill",
+    "/api/admin/tasks/cancel", "/api/admin/tasks/cancel-all",
+    "/api/admin/watchers/cancel", "/api/admin/watchers/cancel-all",
+    "/api/storage/add", "/api/storage/remove", "/api/storage/mode", "/api/storage/refresh",
+    "/api/backup/config", "/api/backup/run", "/api/backup/restore",
 }
 
 # 🟢 CRITICAL IMPORTS ADDED HERE TO PREVENT CRASHES
@@ -386,14 +391,28 @@ async def _web_auth_middleware(request, handler):
         except (TypeError, ValueError):
             return web.json_response({"status": "error", "message": "Invalid user ID."}, status=400)
 
+    # 1. Strict Owner/Admin-ONLY routes (Sudo is explicitly blocked)
     if (
         request.path.startswith("/api/admin/")
-        or request.path.startswith("/api/gdrive/")
-        or request.path.startswith("/api/http-index/")
         or request.path == "/api/logs/download"
+        or (request.path == "/api/settings/branding" and request.method == "POST")
     ):
         if not await db.is_user_admin(user_id):
             return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+
+    # 2. Per-user module restriction gates (Admins always pass via has_permission)
+    _perm_route_gates = (
+        ("/api/task/", "allow_dl", "Downloads are restricted on your account."),
+        ("/api/watcher/", "allow_watch", "Watchers are restricted on your account."),
+        ("/api/gdrive/", "allow_gdrive", "Google Drive addon is restricted on your account."),
+        ("/api/http-index/", "allow_http_index", "HTTP Index addon is restricted on your account."),
+        ("/api/backup/", "allow_auto_backup", "Backup & Restore is restricted on your account."),
+    )
+    for _prefix, _pkey, _pmsg in _perm_route_gates:
+        if request.path.startswith(_prefix):
+            if not await db.has_permission(user_id, _pkey):
+                return web.json_response({"status": "error", "message": _pmsg}, status=403)
+            break
 
     request["authenticated_user_id"] = user_id
     request["web_auth_token"] = token
@@ -743,15 +762,33 @@ async def _api_stats_handler(request):
     user_doc = await db.col.find_one({"id": user_id})
     tg_session_active = bool(user_doc and user_doc.get("session"))
     user_name = user_doc.get("name", "User") if user_doc else "User"
+    is_owner = db.is_owner(user_id)
     is_admin = await db.is_user_admin(user_id)
+    is_sudo = await db.is_user_sudo(user_id)
+    role = await db.get_user_role(user_id)
+    permissions = await db.get_user_permissions(user_id)
+    queued_tasks = [
+        {
+            "id": str(q.get("task_uuid", "")),
+            "name": str(q.get("source_title") or q.get("link") or "Queued Task")[:90],
+            "dest": str(q.get("dest_title") or "DM"),
+            "phase": "Queued",
+        }
+        for q in TASK_QUEUE.get(user_id, [])
+    ]
 
     return web.json_response({
         "uptime": uptime_str,
         "user_name": user_name,
+        "role": role,
+        "is_owner": is_owner,
         "is_admin": is_admin,
+        "is_sudo": is_sudo,
+        "permissions": permissions,
         "ram": psutil.virtual_memory().percent,
         "cpu": psutil.cpu_percent(),
         "active_tasks": len(user_tasks),
+        "queued_tasks": queued_tasks,
         "active_watchers": total_watchers,
         "tg_session_active": tg_session_active,
         "tasks": task_details,
@@ -814,8 +851,10 @@ async def _api_add_task(request):
         if not await check_disk_space():
             return web.json_response({"status": "error", "message": "Server disk is almost full (<500MB). Please wait."})
 
-        if user_id not in ADMINS and batch_temp.ACTIVE_TASKS[user_id] >= MAX_CONCURRENT_TASKS_PER_USER:
-            return web.json_response({"status": "error", "message": f"Task limit reached ({MAX_CONCURRENT_TASKS_PER_USER} max). Wait for existing tasks to finish."})
+        perms = await db.get_user_permissions(user_id)
+        max_dl = int(perms.get("max_concurrent_dl", MAX_CONCURRENT_TASKS_PER_USER))
+        if not await db.is_user_admin(user_id) and batch_temp.ACTIVE_TASKS[user_id] >= max_dl:
+            return web.json_response({"status": "error", "message": f"Task limit reached ({max_dl} max). Wait for existing tasks to finish."})
 
         is_restricted, err_msg = await check_link_restriction(user_id, link)
         if is_restricted is None: 
@@ -878,20 +917,14 @@ async def _api_add_task(request):
 
 async def _api_cancel_task(request):
     try:
-        data = await request.json()
-        task_id = data.get("task_id")
+        data = request.get("json_payload") or await request.json()
+        task_id = str(data.get("task_id") or "").strip()
         user_id = request["authenticated_user_id"]
-        if task_id and task_id in ACTIVE_PROCESSES.get(user_id, {}):
-            CANCEL_FLAGS[task_id] = True
-            task_obj = ACTIVE_TASK_OBJECTS.pop(task_id, None)
-            if task_obj and not task_obj.done():
-                task_obj.cancel() # 🟢 Kill socket/task immediately
-            cleanup_task_memory(user_id, task_id) # 🟢 Instant memory cleanup
-            try: await db.remove_active_task(task_id)
-            except: pass
+        if task_id and await force_cancel_user_task(user_id, task_id):
             return web.json_response({"status": "success"})
-    except: pass
-    return web.json_response({"status": "error"}, status=400)
+    except Exception:
+        pass
+    return web.json_response({"status": "error", "message": "Task not found"}, status=400)
 
 async def _api_add_watcher(request):
     try:
@@ -911,6 +944,16 @@ async def _api_add_watcher(request):
             thumb_b64 = _normalize_task_thumb_data(data.get("thumb_b64"))
         except ValueError as exc:
             return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+        if not await db.is_user_admin(user_id):
+            perms = await db.get_user_permissions(user_id)
+            max_w = int(perms.get("max_watchers", 10))
+            cur_w = await db.db.watchers.count_documents({"user_id": user_id})
+            if cur_w >= max_w:
+                return web.json_response(
+                    {"status": "error", "message": f"Watcher limit reached ({max_w} max). Delete an existing watcher first."},
+                    status=400,
+                )
 
         dest_chat_id = user_id
         dest_thread_id = None
@@ -1062,14 +1105,14 @@ async def _api_add_watcher(request):
 
 async def _api_cancel_watcher(request):
     try:
-        data = await request.json()
-        watcher_id = data.get("watcher_id")
+        data = request.get("json_payload") or await request.json()
+        watcher_id = str(data.get("watcher_id") or "").strip()
         user_id = request["authenticated_user_id"]
-        if watcher_id:
-            await db.db.watchers.delete_one({"_id": ObjectId(watcher_id), "user_id": user_id})
+        if watcher_id and await force_stop_user_watcher(user_id, watcher_id):
             return web.json_response({"status": "success"})
-    except: pass
-    return web.json_response({"status": "error"}, status=400)
+    except Exception:
+        pass
+    return web.json_response({"status": "error", "message": "Watcher not found"}, status=400)
 
 from collections import deque
 
@@ -1669,8 +1712,8 @@ def _get_sos_sync():
 
 async def _api_sos_handler(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Unauthorized"})
+    if not await db.is_user_sudo(uid):
+        return web.json_response({"status": "error", "message": "Unauthorized"}, status=403)
 
     os_name, mem, disk, net = await asyncio.to_thread(_get_sos_sync)
     bytes_recv_total = net.bytes_recv
@@ -5091,56 +5134,314 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
     app_web.router.add_get("/api/proxy/wiki", _api_proxy_wiki)
     app_web.router.add_get("/api/chat_details", _api_chat_details_handler)
     
-    # Admin Controls API
+    # Admin Controls API (STRICT Owner/Admin ONLY — Sudo hard-blocked by middleware & checks)
     async def _api_admin_get_users(request):
         uid = request["authenticated_user_id"]
         if not await db.is_user_admin(uid):
-            return web.json_response({"status": "error", "message": "Unauthorized"})
-        
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+
         effective_admins, effective_sudos, approved, _ = await db.get_access_control()
-        
-        # Consolidate users lowest-to-highest so highest privilege overwrites the dictionary
         users_dict = {}
-        for x in approved: users_dict[x] = "User"
-        for x in effective_sudos: users_dict[x] = "Sudo"
-        for x in effective_admins: users_dict[x] = "Admin"
-            
+        for x in approved:
+            users_dict[int(x)] = "User"
+        for x in effective_sudos:
+            users_dict[int(x)] = "Sudo"
+        for x in effective_admins:
+            users_dict[int(x)] = "Owner" if db.is_owner(x) else "Admin"
+
         user_data_list = []
         for a_id, role in users_dict.items():
-            user_doc = await db.col.find_one({"id": a_id})
-            name = user_doc.get("name", "Unknown User") if user_doc else "Unknown User"
+            user_doc = await db.col.find_one({"id": a_id}) or {}
+            perms = await db.get_user_permissions(a_id)
+            st_cfg = await db.get_user_storage_config(a_id)
+            bk_cfg = await db.get_user_backup_config(a_id)
+            pools = st_cfg.get("pools") or {}
+            all_shards = [sh for plist in pools.values() for sh in plist]
+            w_count = await db.db.watchers.count_documents({"user_id": a_id})
+            ed_count = sum(1 for t in EDITOR_ACTIVE_TASKS.values() if int(t.get("user_id", 0)) == a_id)
+
             user_data_list.append({
                 "id": a_id,
-                "name": name,
-                "role": role
+                "name": user_doc.get("name", "Unknown User"),
+                "role": role,
+                "is_owner": db.is_owner(a_id),
+                "suspended": bool(perms.get("suspended", False)),
+                "permissions": perms,
+                "tg_session_active": bool(user_doc.get("session")),
+                "active_tasks": len(ACTIVE_PROCESSES.get(a_id, {})),
+                "queued_tasks": len(TASK_QUEUE.get(a_id, [])),
+                "editor_tasks": ed_count,
+                "watchers_count": w_count,
+                "storage": {
+                    "shared_mode": bool(st_cfg.get("shared_mode", False)),
+                    "shard_count": len(all_shards),
+                    "used_mb": round(sum(float(s.get("used_mb", 0.0)) for s in all_shards), 1),
+                    "full_shards": sum(1 for s in all_shards if s.get("status") == "full"),
+                },
+                "backup_enabled": bool(bk_cfg.get("enabled", False)),
+                "backup_interval_hours": float(bk_cfg.get("interval_hours", 4.0)),
             })
-            
-        return web.json_response({"status": "success", "users": user_data_list})
+
+        return web.json_response({"status": "success", "users": user_data_list, "caller_is_owner": db.is_owner(uid)})
 
     async def _api_admin_add_user(request):
-        data = await request.json()
-        uid = int(data.get("user_id", 0))
+        uid = request["authenticated_user_id"]
         if not await db.is_user_admin(uid):
-            return web.json_response({"status": "error", "message": "Unauthorized"})
-        
-        target = int(data.get("target_id", 0))
-        role = data.get("role", "User")
-        
-        await db.add_approved_user(target, role)
-        return web.json_response({"status": "success", "message": f"User {target} successfully assigned as {role}!"})
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        try:
+            target = int(data.get("target_id", 0))
+        except (TypeError, ValueError):
+            return web.json_response({"status": "error", "message": "Invalid target user ID."}, status=400)
+        if target <= 0:
+            return web.json_response({"status": "error", "message": "Invalid target user ID."}, status=400)
+
+        role = str(data.get("role", "User")).strip()
+        if role not in ("User", "Sudo", "Admin"):
+            return web.json_response({"status": "error", "message": "Role must be User, Sudo, or Admin."}, status=400)
+        if role == "Admin" and not db.is_owner(uid):
+            return web.json_response({"status": "error", "message": "Only a Root Owner can assign the Admin role."}, status=403)
+
+        try:
+            await db.add_approved_user(target, role)
+        except PermissionError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=403)
+        return web.json_response({"status": "success", "message": f"User {target} assigned as {role}."})
 
     async def _api_admin_remove_user(request):
-        data = await request.json()
-        uid = int(data.get("user_id", 0))
+        uid = request["authenticated_user_id"]
         if not await db.is_user_admin(uid):
-            return web.json_response({"status": "error", "message": "Unauthorized"})
-        target = int(data.get("target_id", 0))
-        
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        try:
+            target = int(data.get("target_id", 0))
+        except (TypeError, ValueError):
+            return web.json_response({"status": "error", "message": "Invalid target user ID."}, status=400)
+
         if target == uid:
-            return web.json_response({"status": "error", "message": "You cannot remove yourself!"})
-            
-        await db.remove_user_access(target)
-        return web.json_response({"status": "success", "message": f"User {target} removed!"})
+            return web.json_response({"status": "error", "message": "You cannot remove yourself."}, status=400)
+        if db.is_owner(target):
+            return web.json_response({"status": "error", "message": "Cannot remove a Root Owner."}, status=403)
+
+        try:
+            await db.remove_user_access(target)
+        except PermissionError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=403)
+
+        purge_session = bool(data.get("purge_session", False))
+        summary = await force_disconnect_user_runtime(target, stop_watchers=True, purge_sessions=purge_session)
+        return web.json_response({
+            "status": "success",
+            "message": f"User {target} removed and disconnected.",
+            "disconnected": summary,
+        })
+
+    async def _api_admin_set_user_permissions(request):
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        try:
+            target = int(data.get("target_id", 0))
+        except (TypeError, ValueError):
+            return web.json_response({"status": "error", "message": "Invalid target_id."}, status=400)
+        if target <= 0 or db.is_owner(target):
+            return web.json_response({"status": "error", "message": "Cannot restrict a Root Owner."}, status=403)
+
+        updates = data.get("permissions") if isinstance(data.get("permissions"), dict) else data
+        try:
+            perms = await db.set_user_permissions(target, updates)
+        except PermissionError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=403)
+
+        # Enforce restrictions immediately on running jobs/sessions
+        killed = {}
+        if perms.get("suspended"):
+            killed = await force_disconnect_user_runtime(target, stop_watchers=True, purge_sessions=False)
+        else:
+            if not perms.get("allow_dl", True):
+                killed["tasks"] = await force_cancel_all_user_tasks(target)
+            if not perms.get("allow_watch", True):
+                killed["watchers_stopped"] = await force_stop_all_user_watchers(target)
+
+        return web.json_response({
+            "status": "success",
+            "target_id": target,
+            "permissions": perms,
+            "enforced": killed,
+        })
+
+    async def _api_admin_kill_user(request):
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        target = int(data.get("target_id", 0))
+        if target <= 0:
+            return web.json_response({"status": "error", "message": "Invalid target_id."}, status=400)
+        summary = await force_disconnect_user_runtime(
+            target,
+            stop_watchers=bool(data.get("stop_watchers", True)),
+            purge_sessions=bool(data.get("purge_session", False)),
+        )
+        return web.json_response({"status": "success", "target_id": target, "killed": summary})
+
+    async def _api_admin_all_tasks(request):
+        """Global Admin overview of ALL users' active DL, queued DL, Editor tasks, and Watchers."""
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+
+        name_cache = {}
+        async def _uname(u_id: int) -> str:
+            if u_id not in name_cache:
+                doc = await db.col.find_one({"id": u_id}, {"name": 1}) or {}
+                name_cache[u_id] = doc.get("name") or str(u_id)
+            return name_cache[u_id]
+
+        active_tasks = []
+        for u_id, tasks_map in list(ACTIVE_PROCESSES.items()):
+            uname = await _uname(int(u_id))
+            for tid, info in list(tasks_map.items()):
+                prog_up = PROGRESS.get(f"{tid}:up")
+                prog_dn = PROGRESS.get(f"{tid}:down")
+                prog = prog_up if (prog_up and prog_up.get("current", 0) > 0) else prog_dn
+                active_tasks.append({
+                    "task_id": tid,
+                    "user_id": int(u_id),
+                    "user_name": uname,
+                    "name": info.get("source_title") or info.get("item") or "Task",
+                    "dest": info.get("dest_title_name", "DM"),
+                    "is_watcher": bool(info.get("is_watcher", False)),
+                    "batch_current": info.get("current", 0),
+                    "batch_total": info.get("total", 0),
+                    "percent": prog.get("percent", 0.0) if prog else 0.0,
+                    "speed": prog.get("speed", 0) if prog else 0,
+                    "current_file": info.get("current_file", ""),
+                    "fetcher": info.get("fetcher", ""),
+                    "uploader": info.get("uploader", ""),
+                })
+
+        queued_tasks = []
+        for u_id, qlist in list(TASK_QUEUE.items()):
+            uname = await _uname(int(u_id))
+            for idx, q in enumerate(list(qlist), start=1):
+                queued_tasks.append({
+                    "task_id": str(q.get("task_uuid", "")),
+                    "user_id": int(u_id),
+                    "user_name": uname,
+                    "position": idx,
+                    "name": str(q.get("source_title") or q.get("link") or "Queued Task")[:100],
+                    "dest": str(q.get("dest_title") or "DM"),
+                })
+
+        editor_tasks = []
+        for tid, tinfo in list(EDITOR_ACTIVE_TASKS.items()):
+            u_id = int(tinfo.get("user_id", 0))
+            st = EDITOR_UI_STATE.get(tid, {})
+            editor_tasks.append({
+                "task_id": tid,
+                "user_id": u_id,
+                "user_name": await _uname(u_id),
+                "file_name": st.get("file_name", "Media Task"),
+                "phase": st.get("phase", "Running"),
+            })
+
+        watchers = []
+        async for w in db.db.watchers.find({}):
+            u_id = int(w.get("user_id", 0))
+            stats = w.get("stats") or {}
+            watchers.append({
+                "watcher_id": str(w["_id"]),
+                "user_id": u_id,
+                "user_name": await _uname(u_id),
+                "source_id": w.get("source_id"),
+                "source": w.get("source_title", str(w.get("source_id"))),
+                "dest": w.get("dest_title", str(w.get("dest_id"))),
+                "delay": w.get("delay", 3),
+                "detected": stats.get("detected", 0),
+                "success": stats.get("success", 0),
+                "failed": stats.get("failed", 0),
+            })
+
+        return web.json_response({
+            "status": "success",
+            "active_tasks": active_tasks,
+            "queued_tasks": queued_tasks,
+            "editor_tasks": editor_tasks,
+            "watchers": watchers,
+        })
+
+    async def _api_admin_cancel_task(request):
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        target_uid = int(data.get("target_user_id", 0))
+        task_id = str(data.get("task_id") or "").strip()
+        kind = str(data.get("kind") or "dl").strip().lower()
+        if not task_id:
+            return web.json_response({"status": "error", "message": "Missing task_id."}, status=400)
+
+        if kind == "editor":
+            tinfo = EDITOR_ACTIVE_TASKS.get(task_id)
+            if tinfo:
+                t = tinfo.get("task")
+                if t and not t.done():
+                    t.cancel()
+                return web.json_response({"status": "success", "message": f"Editor task {task_id} cancelled."})
+            return web.json_response({"status": "error", "message": "Editor task not found."}, status=404)
+
+        if target_uid <= 0:
+            for cand_uid, tmap in list(ACTIVE_PROCESSES.items()):
+                if task_id in tmap:
+                    target_uid = int(cand_uid)
+                    break
+        if target_uid > 0 and await force_cancel_user_task(target_uid, task_id):
+            return web.json_response({"status": "success", "message": f"Cancelled task {task_id} for user {target_uid}."})
+        return web.json_response({"status": "error", "message": "Task not found."}, status=404)
+
+    async def _api_admin_cancel_all_tasks(request):
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        target_uid = int(data.get("target_user_id", 0))
+        if target_uid <= 0:
+            return web.json_response({"status": "error", "message": "Invalid target_user_id."}, status=400)
+        res = await force_cancel_all_user_tasks(target_uid)
+        return web.json_response({"status": "success", "target_user_id": target_uid, **res})
+
+    async def _api_admin_cancel_watcher(request):
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        target_uid = int(data.get("target_user_id", 0))
+        watcher_id = str(data.get("watcher_id") or "").strip()
+        if not watcher_id:
+            return web.json_response({"status": "error", "message": "Missing watcher_id."}, status=400)
+        if target_uid <= 0:
+            try:
+                wdoc = await db.db.watchers.find_one({"_id": ObjectId(watcher_id)}, {"user_id": 1})
+                if wdoc:
+                    target_uid = int(wdoc["user_id"])
+            except Exception:
+                pass
+        if target_uid > 0 and await force_stop_user_watcher(target_uid, watcher_id):
+            return web.json_response({"status": "success", "message": f"Watcher {watcher_id} stopped for user {target_uid}."})
+        return web.json_response({"status": "error", "message": "Watcher not found."}, status=404)
+
+    async def _api_admin_cancel_all_watchers(request):
+        uid = request["authenticated_user_id"]
+        if not await db.is_user_admin(uid):
+            return web.json_response({"status": "error", "message": "Administrator access required."}, status=403)
+        data = request.get("json_payload") or await request.json()
+        target_uid = int(data.get("target_user_id", 0))
+        if target_uid <= 0:
+            return web.json_response({"status": "error", "message": "Invalid target_user_id."}, status=400)
+        stopped = await force_stop_all_user_watchers(target_uid)
+        return web.json_response({"status": "success", "target_user_id": target_uid, "watchers_stopped": stopped})
 
     _update_lock = asyncio.Lock()
 
@@ -5363,6 +5664,229 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
     app_web.router.add_get("/api/admin/users", _api_admin_get_users)
     app_web.router.add_post("/api/admin/users/add", _api_admin_add_user)
     app_web.router.add_post("/api/admin/users/remove", _api_admin_remove_user)
+    app_web.router.add_post("/api/admin/users/permissions", _api_admin_set_user_permissions)
+    app_web.router.add_post("/api/admin/users/kill", _api_admin_kill_user)
+    app_web.router.add_get("/api/admin/tasks/all", _api_admin_all_tasks)
+    app_web.router.add_post("/api/admin/tasks/cancel", _api_admin_cancel_task)
+    app_web.router.add_post("/api/admin/tasks/cancel-all", _api_admin_cancel_all_tasks)
+    app_web.router.add_post("/api/admin/watchers/cancel", _api_admin_cancel_watcher)
+    app_web.router.add_post("/api/admin/watchers/cancel-all", _api_admin_cancel_all_watchers)
+
+    # ==========================================================================
+    # --- PER-USER MULTI-MONGODB STORAGE POOLS API ---
+    # ==========================================================================
+    def _public_storage_payload(cfg: dict, perms: dict) -> dict:
+        out_pools = {}
+        for ptype, shards in (cfg.get("pools") or {}).items():
+            items = []
+            for s in shards:
+                lim = float(s.get("limit_mb") or 512.0)
+                used = float(s.get("used_mb") or 0.0)
+                items.append({
+                    "shard_id": s.get("shard_id"),
+                    "label": s.get("label"),
+                    "uri_masked": mask_mongo_uri(str(s.get("uri_enc") or "")),
+                    "db_name": s.get("db_name"),
+                    "limit_mb": lim,
+                    "buffer_mb": float(s.get("buffer_mb") or 440.0),
+                    "used_mb": round(used, 2),
+                    "pct": round(min(100.0, (used / max(1.0, lim)) * 100.0), 1),
+                    "status": s.get("status", "active"),
+                    "last_stats_ts": s.get("last_stats_ts", 0),
+                })
+            out_pools[ptype] = items
+        return {
+            "shared_mode": bool(cfg.get("shared_mode", False)),
+            "max_db_shards": int(perms.get("max_db_shards", 10)),
+            "allow_core_db_fallback": bool(perms.get("allow_core_db_fallback", False)),
+            "pools": out_pools,
+        }
+
+    async def _api_storage_get_pools(request):
+        uid = request["authenticated_user_id"]
+        cfg = await db.get_user_storage_config(uid)
+        perms = await db.get_user_permissions(uid)
+        return web.json_response({"status": "success", **_public_storage_payload(cfg, perms)})
+
+    async def _api_storage_test_uri(request):
+        data = request.get("json_payload") or await request.json()
+        uri = str(data.get("uri") or "").strip()
+        db_name = str(data.get("db_name") or "").strip()
+        res = await test_mongo_uri(uri, db_name=db_name)
+        if not res.get("ok"):
+            return web.json_response({"status": "error", "message": res.get("error", "Connection failed.")}, status=400)
+        return web.json_response({"status": "success", **res})
+
+    async def _api_storage_add_shard(request):
+        uid = request["authenticated_user_id"]
+        data = request.get("json_payload") or await request.json()
+        pool_type = str(data.get("pool_type") or "stremio").strip().lower()
+        uri = str(data.get("uri") or "").strip()
+        db_name = str(data.get("db_name") or "").strip()
+        label = str(data.get("label") or "").strip()
+        limit_mb = float(data.get("limit_mb") or 512.0)
+        buffer_mb = float(data.get("buffer_mb") or 440.0)
+
+        if pool_type not in ("stremio", "music", "tasks", "shared"):
+            return web.json_response({"status": "error", "message": "Invalid pool_type."}, status=400)
+
+        perms = await db.get_user_permissions(uid)
+        cfg = await db.get_user_storage_config(uid)
+        total_shards = sum(len(v) for v in (cfg.get("pools") or {}).values())
+        if not await db.is_user_admin(uid) and total_shards >= int(perms.get("max_db_shards", 10)):
+            return web.json_response(
+                {"status": "error", "message": f"Maximum MongoDB shard limit ({perms.get('max_db_shards', 10)}) reached."},
+                status=400,
+            )
+
+        probe = await test_mongo_uri(uri, db_name=db_name or f"destiny_{pool_type}_{uid}")
+        if not probe.get("ok"):
+            return web.json_response({"status": "error", "message": f"MongoDB test failed: {probe.get('error')}"}, status=400)
+
+        uri_enc = encrypt_mongo_uri(uri)
+        shard = await db.add_user_mongo_shard(
+            user_id=uid,
+            pool_type=pool_type,
+            uri_enc=uri_enc,
+            db_name=probe["db_name"],
+            label=label,
+            limit_mb=limit_mb,
+            buffer_mb=buffer_mb,
+            used_mb=probe["used_mb"],
+        )
+        # Ensure indexes on the new shard immediately
+        if pool_type in ("stremio", "shared"):
+            asyncio.create_task(db.ensure_video_indexes(user_id=uid))
+            asyncio.create_task(db.ensure_gdrive_indexes(user_id=uid))
+        if pool_type in ("music", "shared"):
+            asyncio.create_task(db.ensure_music_indexes(user_id=uid))
+
+        new_cfg = await db.get_user_storage_config(uid)
+        return web.json_response({
+            "status": "success",
+            "message": f"Added '{shard['label']}' ({probe['used_mb']} MB / {limit_mb:.0f} MB).",
+            "shard_id": shard["shard_id"],
+            **_public_storage_payload(new_cfg, perms),
+        })
+
+    async def _api_storage_remove_shard(request):
+        uid = request["authenticated_user_id"]
+        data = request.get("json_payload") or await request.json()
+        pool_type = str(data.get("pool_type") or "").strip().lower()
+        shard_id = str(data.get("shard_id") or "").strip()
+        if not pool_type or not shard_id:
+            return web.json_response({"status": "error", "message": "Missing pool_type or shard_id."}, status=400)
+        ok = await db.remove_user_mongo_shard(uid, pool_type, shard_id)
+        if not ok:
+            return web.json_response({"status": "error", "message": "Shard not found."}, status=404)
+        new_cfg = await db.get_user_storage_config(uid)
+        perms = await db.get_user_permissions(uid)
+        return web.json_response({"status": "success", "message": "Shard removed.", **_public_storage_payload(new_cfg, perms)})
+
+    async def _api_storage_set_mode(request):
+        uid = request["authenticated_user_id"]
+        data = request.get("json_payload") or await request.json()
+        await db.set_user_storage_shared_mode(uid, bool(data.get("shared_mode", False)))
+        new_cfg = await db.get_user_storage_config(uid)
+        perms = await db.get_user_permissions(uid)
+        return web.json_response({"status": "success", **_public_storage_payload(new_cfg, perms)})
+
+    async def _api_storage_refresh(request):
+        uid = request["authenticated_user_id"]
+        cfg = await db.get_user_storage_config(uid)
+        for ptype, shards in (cfg.get("pools") or {}).items():
+            if not shards:
+                continue
+            pool = await user_storage.get_pool(uid, ptype)
+            if pool is not None:
+                await pool.refresh_all_stats()
+        new_cfg = await db.get_user_storage_config(uid)
+        perms = await db.get_user_permissions(uid)
+        return web.json_response({"status": "success", "message": "Storage stats refreshed.", **_public_storage_payload(new_cfg, perms)})
+
+    app_web.router.add_get("/api/storage/pools", _api_storage_get_pools)
+    app_web.router.add_post("/api/storage/test", _api_storage_test_uri)
+    app_web.router.add_post("/api/storage/add", _api_storage_add_shard)
+    app_web.router.add_post("/api/storage/remove", _api_storage_remove_shard)
+    app_web.router.add_post("/api/storage/mode", _api_storage_set_mode)
+    app_web.router.add_post("/api/storage/refresh", _api_storage_refresh)
+
+    # ==========================================================================
+    # --- PER-USER SAVED MESSAGES AUTO-BACKUP & RESTORE API ---
+    # ==========================================================================
+    async def _api_backup_get_config(request):
+        uid = request["authenticated_user_id"]
+        cfg = await db.get_user_backup_config(uid)
+        return web.json_response({"status": "success", "backup": cfg})
+
+    async def _api_backup_set_config(request):
+        uid = request["authenticated_user_id"]
+        data = request.get("json_payload") or await request.json()
+        cfg = await db.set_user_backup_config(uid, data)
+        return web.json_response({"status": "success", "message": "Backup schedule saved.", "backup": cfg})
+
+    async def _api_backup_run_now(request):
+        uid = request["authenticated_user_id"]
+        data = request.get("json_payload") or (await request.json() if request.body_exists else {})
+        scopes = data.get("scopes") if isinstance(data, dict) else None
+        try:
+            res = await run_user_backup_now(uid, scopes=scopes, trigger="manual")
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+    async def _api_backup_download(request):
+        uid = request["authenticated_user_id"]
+        raw_scopes = (request.query.get("scopes") or "").strip()
+        scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()] or None
+        try:
+            gz_bytes, summary = await build_user_backup_snapshot(uid, scopes=scopes)
+            return web.Response(
+                body=gz_bytes,
+                content_type="application/gzip",
+                headers={"Content-Disposition": f'attachment; filename="{summary["filename"]}"'},
+            )
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def _api_backup_telegram_list(request):
+        uid = request["authenticated_user_id"]
+        try:
+            items = await list_user_telegram_backups(uid, limit=20)
+            return web.json_response({"status": "success", "backups": items})
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+    async def _api_backup_restore(request):
+        uid = request["authenticated_user_id"]
+        try:
+            if request.content_type.startswith("multipart/"):
+                form = await request.post()
+                file_field = form.get("file")
+                if not file_field:
+                    return web.json_response({"status": "error", "message": "Missing backup .json.gz file."}, status=400)
+                gz_bytes = file_field.file.read()
+                clear_existing = str(form.get("clear_existing", "false")).lower() == "true"
+                raw_scopes = str(form.get("scopes") or "").strip()
+                scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()] or None
+                res = await restore_user_backup_bytes(uid, gz_bytes, scopes=scopes, clear_existing=clear_existing)
+                return web.json_response(res)
+
+            data = request.get("json_payload") or await request.json()
+            msg_id = data.get("msg_id")
+            scopes = data.get("scopes")
+            clear_existing = bool(data.get("clear_existing", False))
+            res = await restore_user_backup_from_telegram(uid, msg_id=msg_id, scopes=scopes, clear_existing=clear_existing)
+            return web.json_response(res)
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+    app_web.router.add_get("/api/backup/config", _api_backup_get_config)
+    app_web.router.add_post("/api/backup/config", _api_backup_set_config)
+    app_web.router.add_post("/api/backup/run", _api_backup_run_now)
+    app_web.router.add_get("/api/backup/download", _api_backup_download)
+    app_web.router.add_get("/api/backup/telegram/list", _api_backup_telegram_list)
+    app_web.router.add_post("/api/backup/restore", _api_backup_restore)
     app_web.router.add_get("/api/admin/update/status", _api_admin_update_status)
     app_web.router.add_post("/api/admin/update/branches", _api_admin_update_branches)
     app_web.router.add_post("/api/admin/update/config", _api_admin_update_config)
