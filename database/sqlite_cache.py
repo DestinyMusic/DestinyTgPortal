@@ -63,13 +63,21 @@ class TenantSQLiteStore:
     def _init_schema(self):
         with self.lock:
             c = self.conn
+            tier = globals().get("DESTINY_RAM_TIER", "low")
+            if tier == "high":
+                cache_kb, mmap_b = -64000, 268435456   # 64 MB cache, 256 MB OS mmap
+            elif tier == "medium":
+                cache_kb, mmap_b = -16000, 33554432    # 16 MB cache, 32 MB OS mmap
+            else:
+                cache_kb, mmap_b = -1500, 0            # 1.5 MB cache, 0 mmap (pure SSD)
+
             c.execute("PRAGMA journal_mode=WAL;")
             c.execute("PRAGMA synchronous=NORMAL;")
             c.execute("PRAGMA temp_store=MEMORY;")
-            c.execute("PRAGMA cache_size=-4000;")   # ~4 MB page cache cap
-            c.execute("PRAGMA mmap_size=33554432;")  # 32 MB OS mmap
+            c.execute(f"PRAGMA cache_size={cache_kb};")
+            c.execute(f"PRAGMA mmap_size={mmap_b};")
 
-            # Auto-upgrade Phase 1 music_tracks schema if new indexed columns are absent
+            # Auto-upgrade music_tracks schema if new indexed columns are absent
             existing_cols = {
                 r[1] for r in c.execute("PRAGMA table_info(music_tracks)").fetchall()
             }
@@ -80,6 +88,17 @@ class TenantSQLiteStore:
                     DROP TABLE IF EXISTS music_msg_refs;
                 """)
                 c.execute("DELETE FROM sync_meta WHERE key = 'music_synced'")
+
+            # Auto-upgrade video_items schema if WebDAV columns are absent
+            existing_vcols = {
+                r[1] for r in c.execute("PRAGMA table_info(video_items)").fetchall()
+            }
+            if existing_vcols and "dav_p0" not in existing_vcols:
+                c.executescript("""
+                    DROP TABLE IF EXISTS video_items;
+                    DROP TABLE IF EXISTS video_msg_refs;
+                """)
+                c.execute("DELETE FROM sync_meta WHERE key = 'video_synced'")
 
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -158,8 +177,17 @@ class TenantSQLiteStore:
                     title TEXT NOT NULL DEFAULT '',
                     year INTEGER NOT NULL DEFAULT 0,
                     added_at INTEGER NOT NULL DEFAULT 0,
-                    dav_full_norm TEXT NOT NULL DEFAULT '',
+                    dav_p0 TEXT NOT NULL DEFAULT '',
+                    dav_p0_l TEXT NOT NULL DEFAULT '',
+                    dav_p1 TEXT NOT NULL DEFAULT '',
+                    dav_p1_l TEXT NOT NULL DEFAULT '',
+                    dav_p2 TEXT NOT NULL DEFAULT '',
+                    dav_p2_l TEXT NOT NULL DEFAULT '',
+                    dav_p3 TEXT NOT NULL DEFAULT '',
+                    dav_p3_l TEXT NOT NULL DEFAULT '',
+                    dav_fname_disp TEXT NOT NULL DEFAULT '',
                     dav_fname TEXT NOT NULL DEFAULT '',
+                    dav_full_norm TEXT NOT NULL DEFAULT '',
                     doc_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_vi_canon ON video_items(canonical_id);
@@ -168,8 +196,21 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_vi_kitsu ON video_items(kitsu_id) WHERE kitsu_id != '';
                 CREATE INDEX IF NOT EXISTS idx_vi_anilist ON video_items(anilist_id) WHERE anilist_id != '';
                 CREATE INDEX IF NOT EXISTS idx_vi_source ON video_items(source_key);
+                CREATE INDEX IF NOT EXISTS idx_vi_chat_msg ON video_items(chat_id, msg_id);
                 CREATE INDEX IF NOT EXISTS idx_vi_prov_type ON video_items(provider, media_type, added_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_vi_matched ON video_items(matched);
+                CREATE INDEX IF NOT EXISTS idx_vi_dav_tree ON video_items(dav_p0_l, dav_p1_l, dav_p2_l, dav_p3_l);
                 CREATE INDEX IF NOT EXISTS idx_vi_dav_full ON video_items(dav_full_norm);
+                CREATE INDEX IF NOT EXISTS idx_vi_dav_fn ON video_items(dav_fname);
+
+                CREATE TABLE IF NOT EXISTS video_msg_refs (
+                    chat_id INTEGER NOT NULL,
+                    msg_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    item_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (chat_id, msg_id, kind)
+                );
+                CREATE INDEX IF NOT EXISTS idx_vmr_item ON video_msg_refs(item_id);
 
                 CREATE TABLE IF NOT EXISTS video_subtitles (
                     id TEXT PRIMARY KEY,
@@ -709,63 +750,420 @@ class TenantSQLiteStore:
                 self.conn.execute("DELETE FROM music_fts")
             self.conn.commit()
 
-    # ---------- VIDEO (READY FOR PHASE 3) ----------
-    def upsert_video_items(self, docs: list):
+    # ---------- VIDEO & SUBTITLES ----------
+    def _decorate_video_doc(self, raw_json: str, row=None) -> dict:
+        d = json.loads(raw_json)
+        if row is not None:
+            d["_dav_parts"] = (row["dav_p0"], row["dav_p1"], row["dav_p2"], row["dav_p3"])
+            d["_dav_filename"] = row["dav_fname_disp"]
+        return d
+
+    def upsert_video_items(self, docs: list, source_maps: tuple = None):
         if not docs:
             return
+        by_key, by_cid, src_cats = source_maps if source_maps else ({}, {}, {})
+        refine_fn = globals().get("_v_refine_media_type")
+        norm_id_fn = globals().get("_v_normalize_lookup_id")
+        q_bucket_fn = globals().get("_v_quality_bucket")
+        seen_full = {}
         rows = []
-        for d in docs:
-            iid = str(d.get("id") or "")
-            if not iid:
-                continue
-            clean = {k: v for k, v in d.items() if not k.startswith("_") and v is not None}
-            dav_parts = d.get("_dav_parts") or ()
-            dav_fname = str(d.get("_dav_filename") or clean.get("fileName") or f"{iid}.mkv")
-            dav_full = ("/".join(str(p).lower() for p in dav_parts) + "/" + dav_fname.lower()) if dav_parts else dav_fname.lower()
-            rows.append((
-                iid,
-                str(clean.get("canonical_id") or "").lower(),
-                str(clean.get("imdb_id") or "").lower(),
-                str(clean.get("tmdb_id") or ""),
-                str(clean.get("kitsu_id") or ""),
-                str(clean.get("anilist_id") or ""),
-                str(clean.get("provider") or "telegram"),
-                str(clean.get("source_key") or ""),
-                int(clean.get("chat_id") or 0),
-                int(clean.get("msg_id") or 0),
-                str(clean.get("media_type") or "movie"),
-                1 if clean.get("is_anime_movie") else 0,
-                1 if clean.get("matched") else 0,
-                str(clean.get("title") or clean.get("clean_title") or ""),
-                int(clean.get("year") or 0),
-                int(clean.get("added_at") or clean.get("msg_id") or 0),
-                dav_full,
-                dav_fname.lower(),
-                json.dumps(clean, ensure_ascii=False, separators=(",", ":")),
-            ))
+        ref_rows = []
+
         with self.lock:
+            for d in docs:
+                iid = str(d.get("id") or "")
+                if not iid:
+                    continue
+                clean = {k: v for k, v in d.items() if not k.startswith("_") and v is not None}
+                clean["id"] = iid
+                for _fld in ("title", "clean_title", "fileName", "sourceFolder"):
+                    if clean.get(_fld) and _SQL_PCT_RE.search(str(clean[_fld])):
+                        clean[_fld] = _sql_decode_pct(clean[_fld])
+                skey = str(clean.get("source_key") or "")
+                if callable(refine_fn) and source_maps is not None:
+                    refine_fn(clean, src_cats.get(skey, "auto"))
+
+                cid_raw = clean.get("canonical_id") or f"destiny_m_{iid}"
+                cid = norm_id_fn(cid_raw) if callable(norm_id_fn) else str(cid_raw).lower()
+                clean["canonical_id"] = cid
+                imdb_id = norm_id_fn(clean["imdb_id"]) if (clean.get("imdb_id") and callable(norm_id_fn)) else str(clean.get("imdb_id") or "").lower()
+                tmdb_id = str(clean.get("tmdb_id") or "")
+                kitsu_id = str(clean.get("kitsu_id") or "")
+                anilist_id = str(clean.get("anilist_id") or "")
+
+                chat_i = int(clean.get("chat_id") or 0)
+                msg_i = int(clean.get("msg_id") or 0)
+                cid_s = str(chat_i) if chat_i else ""
+                mtype = str(clean.get("media_type") or "movie").lower()
+                is_ani_mov = 1 if clean.get("is_anime_movie") else 0
+
+                src_dir = (
+                    by_key.get(skey)
+                    or by_cid.get(cid_s)
+                    or _sql_sanitize_dav(clean.get("sourceFolder") or "")
+                    or _sql_sanitize_dav(f"Chat {cid_s}" if cid_s else "Cinema")
+                )
+                title = _sql_sanitize_dav(clean.get("title") or clean.get("clean_title") or "Untitled") or "Untitled"
+                yr = int(clean.get("year") or 0)
+                title_dir = f"{title} ({yr})" if yr else title
+
+                raw_fname = _sql_sanitize_dav(clean.get("fileName") or f"{title}.mkv")
+                seg_p = int(clean["segment_part"]) if clean.get("segment_part") else 0
+                if seg_p:
+                    if "." in raw_fname:
+                        _stem, _ext = raw_fname.rsplit(".", 1)
+                        _stem_clean = re.sub(r"(?i)[\s._-]*(?:part|cd|disc|disk)[\s._-]*0*\d{1,3}$", "", _stem).strip(" .-_")
+                        if _stem_clean != _stem or not re.search(rf"(?i)\b(?:part|cd|disc|disk)[\s._-]*0*{seg_p}\b", _stem):
+                            raw_fname = f"{_stem_clean or _stem} - Part {seg_p}.{_ext}"
+                    elif not re.search(rf"(?i)\b(?:part|cd|disc|disk)[\s._-]*0*{seg_p}\b", raw_fname):
+                        raw_fname = f"{raw_fname} - Part {seg_p}"
+
+                if mtype == "movie" or is_ani_mov:
+                    p1 = "03 - Anime Movies" if is_ani_mov else "01 - Movies"
+                    p2 = q_bucket_fn(clean) if callable(q_bucket_fn) else "04 - SD & Other"
+                    p3 = title_dir
+                else:
+                    p1 = "03 - Anime" if mtype == "anime" else ("04 - Asian Dramas" if mtype == "asian_drama" else "02 - Series")
+                    p2 = title_dir
+                    p3 = f"Season {int(clean.get('season') or 1):02d}"
+                p0 = src_dir
+
+                dir_norm = f"{p0.lower()}/{p1.lower()}/{p2.lower()}/{p3.lower()}"
+                fn_disp = raw_fname
+                full_norm = f"{dir_norm}/{fn_disp.lower()}"
+                clash = (full_norm in seen_full and seen_full[full_norm] != iid)
+                if not clash:
+                    row_c = self.conn.execute(
+                        "SELECT id FROM video_items WHERE dav_full_norm = ? AND id != ? LIMIT 1",
+                        (full_norm, iid),
+                    ).fetchone()
+                    clash = row_c is not None
+                if clash:
+                    if "." in fn_disp:
+                        st_n, ex_n = fn_disp.rsplit(".", 1)
+                        fn_disp = f"{st_n} ({iid[-5:]}).{ex_n}"
+                    else:
+                        fn_disp = f"{fn_disp} ({iid[-5:]})"
+                    full_norm = f"{dir_norm}/{fn_disp.lower()}"
+                seen_full[full_norm] = iid
+
+                rows.append((
+                    iid, cid.lower(), imdb_id, tmdb_id, kitsu_id, anilist_id,
+                    str(clean.get("provider") or "telegram"), skey, chat_i, msg_i,
+                    mtype, is_ani_mov, 1 if clean.get("matched") else 0,
+                    str(clean.get("title") or clean.get("clean_title") or ""),
+                    yr, int(clean.get("added_at") or msg_i or 0),
+                    p0, p0.lower(), p1, p1.lower(), p2, p2.lower(), p3, p3.lower(),
+                    fn_disp, fn_disp.lower(), full_norm,
+                    json.dumps(clean, ensure_ascii=False, separators=(",", ":")),
+                ))
+
+                if clean.get("is_zip_entry") and chat_i and msg_i:
+                    ref_rows.append((chat_i, msg_i, "zip", iid))
+                for p in (clean.get("zip_parts") or []):
+                    if chat_i and p.get("msg_id"):
+                        ref_rows.append((chat_i, int(p["msg_id"]), "split", iid))
+
             self.conn.executemany("""
                 INSERT OR REPLACE INTO video_items (
                     id, canonical_id, imdb_id, tmdb_id, kitsu_id, anilist_id,
                     provider, source_key, chat_id, msg_id, media_type, is_anime_movie,
-                    matched, title, year, added_at, dav_full_norm, dav_fname, doc_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    matched, title, year, added_at,
+                    dav_p0, dav_p0_l, dav_p1, dav_p1_l, dav_p2, dav_p2_l, dav_p3, dav_p3_l,
+                    dav_fname_disp, dav_fname, dav_full_norm, doc_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, rows)
+            if ref_rows:
+                self.conn.executemany(
+                    "INSERT OR REPLACE INTO video_msg_refs(chat_id, msg_id, kind, item_id) VALUES (?,?,?,?)",
+                    ref_rows,
+                )
             self.conn.commit()
 
+    def get_video_item(self, iid: str):
+        with self.lock:
+            row = self.conn.execute(
+                "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE id = ?",
+                (str(iid),),
+            ).fetchone()
+            return self._decorate_video_doc(row["doc_json"], row) if row else None
+
+    def has_video_item(self, iid: str) -> bool:
+        with self.lock:
+            return self.conn.execute("SELECT 1 FROM video_items WHERE id = ? LIMIT 1", (str(iid),)).fetchone() is not None
+
+    def find_videos_by_canonical(self, lookup_id: str) -> list:
+        k = str(lookup_id or "").strip().lower()
+        if not k:
+            return []
+        with self.lock:
+            if k.startswith("tmdb:"):
+                val = k.split(":", 1)[1]
+                rows = self.conn.execute(
+                    "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE tmdb_id = ? OR canonical_id = ?",
+                    (val, k),
+                ).fetchall()
+            elif k.startswith("kitsu:"):
+                val = k.split(":", 1)[1]
+                rows = self.conn.execute(
+                    "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE kitsu_id = ? OR canonical_id = ?",
+                    (val, k),
+                ).fetchall()
+            elif k.startswith("anilist:"):
+                val = k.split(":", 1)[1]
+                rows = self.conn.execute(
+                    "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE anilist_id = ? OR canonical_id = ?",
+                    (val, k),
+                ).fetchall()
+            elif k.startswith("tt"):
+                rows = self.conn.execute(
+                    "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE imdb_id = ? OR canonical_id = ?",
+                    (k, k),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE canonical_id = ?",
+                    (k,),
+                ).fetchall()
+            return [self._decorate_video_doc(r["doc_json"], r) for r in rows]
+
+    def add_video_msg_ref(self, chat_id: int, msg_id: int, kind: str, item_id: str = ""):
+        with self.lock:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO video_msg_refs(chat_id, msg_id, kind, item_id) VALUES (?,?,?,?)",
+                (int(chat_id), int(msg_id), str(kind), str(item_id)),
+            )
+            self.conn.commit()
+
+    def has_video_msg_ref(self, chat_id: int, msg_id: int, kind: str = None) -> bool:
+        with self.lock:
+            if kind:
+                r = self.conn.execute(
+                    "SELECT 1 FROM video_msg_refs WHERE chat_id = ? AND msg_id = ? AND kind = ? LIMIT 1",
+                    (int(chat_id), int(msg_id), str(kind)),
+                ).fetchone()
+            else:
+                r = self.conn.execute(
+                    "SELECT 1 FROM video_msg_refs WHERE chat_id = ? AND msg_id = ? LIMIT 1",
+                    (int(chat_id), int(msg_id)),
+                ).fetchone()
+            return r is not None
+
+    def clear_video_msg_refs_for_chat(self, chat_id: int):
+        with self.lock:
+            self.conn.execute("DELETE FROM video_msg_refs WHERE chat_id = ?", (int(chat_id),))
+            self.conn.commit()
+
+    def find_stale_zip_video_ids(self, chat_id: int, anchor_ids: set, keep_ids: set) -> list:
+        if not anchor_ids:
+            return []
+        placeholders = ",".join("?" for _ in anchor_ids)
+        with self.lock:
+            rows = self.conn.execute(
+                f"SELECT id FROM video_items WHERE chat_id = ? AND msg_id IN ({placeholders})",
+                [int(chat_id), *[int(x) for x in anchor_ids]],
+            ).fetchall()
+            return [r[0] for r in rows if r[0] not in keep_ids and "_z" in r[0]]
+
+    def list_video_items_by_source(self, source_key: str) -> list:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE source_key = ?",
+                (str(source_key),),
+            ).fetchall()
+            return [self._decorate_video_doc(r["doc_json"], r) for r in rows]
+
+    def list_unmatched_videos(self) -> list:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json FROM video_items WHERE matched = 0"
+            ).fetchall()
+            return [self._decorate_video_doc(r["doc_json"], r) for r in rows]
+
+    def iter_video_items(self, batch_size: int = 1000):
+        last_rowid = 0
+        while True:
+            with self.lock:
+                rows = self.conn.execute("""
+                    SELECT rowid, dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json
+                    FROM video_items
+                    WHERE rowid > ?
+                    ORDER BY rowid ASC
+                    LIMIT ?
+                """, (last_rowid, int(batch_size))).fetchall()
+            if not rows:
+                break
+            last_rowid = rows[-1][0]
+            for r in rows:
+                yield self._decorate_video_doc(r["doc_json"], r)
+
+    def iter_video_items_m3u(self, batch_size: int = 1000):
+        offset = 0
+        while True:
+            with self.lock:
+                rows = self.conn.execute("""
+                    SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json
+                    FROM video_items
+                    ORDER BY dav_p0_l, media_type, LOWER(title), msg_id
+                    LIMIT ? OFFSET ?
+                """, (int(batch_size), int(offset))).fetchall()
+            if not rows:
+                break
+            offset += len(rows)
+            for r in rows:
+                yield self._decorate_video_doc(r["doc_json"], r)
+
+    def sample_video_items(self, limit: int = 25) -> list:
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT doc_json FROM video_items WHERE provider != 'gdrive' LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [json.loads(r[0]) for r in rows]
+
+    def count_video(self, source_key: str = None) -> tuple:
+        with self.lock:
+            if source_key:
+                row = self.conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(matched), 0) FROM video_items WHERE source_key = ?",
+                    (str(source_key),),
+                ).fetchone()
+            else:
+                row = self.conn.execute("SELECT COUNT(*), COALESCE(SUM(matched), 0) FROM video_items").fetchone()
+            tot = int(row[0] or 0)
+            m = int(row[1] or 0)
+            return tot, m, max(0, tot - m)
+
+    def video_dashboard_stats(self) -> dict:
+        with self.lock:
+            r = self.conn.execute("""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN provider = 'gdrive' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'movie' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'series' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'anime' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'asian_drama' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(matched), 0)
+                FROM video_items
+            """).fetchone()
+            tot = int(r[0] or 0)
+            m = int(r[6] or 0)
+            return {
+                "total": tot,
+                "gdrive": int(r[1] or 0),
+                "movies": int(r[2] or 0),
+                "series": int(r[3] or 0),
+                "anime": int(r[4] or 0),
+                "asian_dramas": int(r[5] or 0),
+                "matched": m,
+                "unmatched": max(0, tot - m),
+            }
+
+    def gdrive_video_stats(self) -> dict:
+        with self.lock:
+            r = self.conn.execute("""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN media_type = 'movie' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'series' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'anime' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN media_type = 'asian_drama' THEN 1 ELSE 0 END), 0)
+                FROM video_items WHERE provider = 'gdrive'
+            """).fetchone()
+            return {
+                "total": int(r[0] or 0),
+                "movies": int(r[1] or 0),
+                "series": int(r[2] or 0),
+                "anime": int(r[3] or 0),
+                "asian_dramas": int(r[4] or 0),
+            }
+
+    # ---------- VIDEO WEBDAV QUERIES (ZERO RAM TREE) ----------
+    def video_dav_list_dir(self, segs_lower: list):
+        """Returns (canonical_dir_tuple, child_dir_names_or_None, leaf_items_or_None)."""
+        n = len(segs_lower)
+        with self.lock:
+            if n == 0:
+                dirs = [r[0] for r in self.conn.execute(
+                    "SELECT DISTINCT dav_p0 FROM video_items ORDER BY dav_p0_l"
+                ).fetchall() if r[0]]
+                return (), dirs, None
+            if n == 1:
+                chk = self.conn.execute("SELECT dav_p0 FROM video_items WHERE dav_p0_l = ? LIMIT 1", (segs_lower[0],)).fetchone()
+                if not chk:
+                    return None, None, None
+                dirs = [r[0] for r in self.conn.execute(
+                    "SELECT DISTINCT dav_p1 FROM video_items WHERE dav_p0_l = ? ORDER BY dav_p1_l",
+                    (segs_lower[0],),
+                ).fetchall() if r[0]]
+                return (chk[0],), dirs, None
+            if n == 2:
+                chk = self.conn.execute(
+                    "SELECT dav_p0, dav_p1 FROM video_items WHERE dav_p0_l = ? AND dav_p1_l = ? LIMIT 1",
+                    (segs_lower[0], segs_lower[1]),
+                ).fetchone()
+                if not chk:
+                    return None, None, None
+                dirs = [r[0] for r in self.conn.execute(
+                    "SELECT DISTINCT dav_p2 FROM video_items WHERE dav_p0_l = ? AND dav_p1_l = ? ORDER BY dav_p2_l",
+                    (segs_lower[0], segs_lower[1]),
+                ).fetchall() if r[0]]
+                return (chk[0], chk[1]), dirs, None
+            if n == 3:
+                chk = self.conn.execute(
+                    "SELECT dav_p0, dav_p1, dav_p2 FROM video_items WHERE dav_p0_l = ? AND dav_p1_l = ? AND dav_p2_l = ? LIMIT 1",
+                    (segs_lower[0], segs_lower[1], segs_lower[2]),
+                ).fetchone()
+                if not chk:
+                    return None, None, None
+                dirs = [r[0] for r in self.conn.execute(
+                    "SELECT DISTINCT dav_p3 FROM video_items WHERE dav_p0_l = ? AND dav_p1_l = ? AND dav_p2_l = ? ORDER BY dav_p3_l",
+                    (segs_lower[0], segs_lower[1], segs_lower[2]),
+                ).fetchall() if r[0]]
+                return (chk[0], chk[1], chk[2]), dirs, None
+            if n == 4:
+                rows = self.conn.execute("""
+                    SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json
+                    FROM video_items
+                    WHERE dav_p0_l = ? AND dav_p1_l = ? AND dav_p2_l = ? AND dav_p3_l = ?
+                    ORDER BY dav_fname
+                """, (segs_lower[0], segs_lower[1], segs_lower[2], segs_lower[3])).fetchall()
+                if not rows:
+                    return None, None, None
+                r0 = rows[0]
+                return (r0["dav_p0"], r0["dav_p1"], r0["dav_p2"], r0["dav_p3"]), None, [self._decorate_video_doc(r["doc_json"], r) for r in rows]
+        return None, None, None
+
+    def video_dav_resolve_item_id(self, segs_lower: list):
+        if not segs_lower:
+            return None
+        with self.lock:
+            full_norm = "/".join(segs_lower)
+            r = self.conn.execute("SELECT id FROM video_items WHERE dav_full_norm = ? LIMIT 1", (full_norm,)).fetchone()
+            if r:
+                return r[0]
+            r = self.conn.execute("SELECT id FROM video_items WHERE dav_fname = ? LIMIT 1", (segs_lower[-1],)).fetchone()
+            return r[0] if r else None
+
+    # ---------- VIDEO SUBTITLES ----------
     def upsert_video_subtitles(self, docs: list):
         if not docs:
             return
+        norm_id_fn = globals().get("_v_normalize_lookup_id")
         rows = []
         for d in docs:
             sid = str(d.get("id") or "")
             if not sid:
                 continue
             clean = {k: v for k, v in d.items() if not k.startswith("_") and v is not None}
+            clean["id"] = sid
+            if clean.get("fileName") and _SQL_PCT_RE.search(str(clean["fileName"])):
+                clean["fileName"] = _sql_decode_pct(clean["fileName"])
+            cid = norm_id_fn(clean["canonical_id"]) if (clean.get("canonical_id") and callable(norm_id_fn)) else str(clean.get("canonical_id") or "").lower()
+            imdb = norm_id_fn(clean["imdb_id"]) if (clean.get("imdb_id") and callable(norm_id_fn)) else str(clean.get("imdb_id") or "").lower()
             rows.append((
-                sid,
-                str(clean.get("canonical_id") or "").lower(),
-                str(clean.get("imdb_id") or "").lower(),
+                sid, cid.lower(), imdb.lower(),
                 str(clean.get("tmdb_id") or ""),
                 str(clean.get("kitsu_id") or ""),
                 str(clean.get("anilist_id") or ""),
@@ -780,22 +1178,77 @@ class TenantSQLiteStore:
             """, rows)
             self.conn.commit()
 
+    def get_video_subtitle(self, sid: str):
+        with self.lock:
+            r = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE id = ?", (str(sid),)).fetchone()
+            return json.loads(r[0]) if r else None
+
+    def has_video_subtitle(self, sid: str) -> bool:
+        with self.lock:
+            return self.conn.execute("SELECT 1 FROM video_subtitles WHERE id = ? LIMIT 1", (str(sid),)).fetchone() is not None
+
+    def find_subtitles_by_canonical(self, lookup_id: str) -> list:
+        k = str(lookup_id or "").strip().lower()
+        if not k:
+            return []
+        with self.lock:
+            if k.startswith("tmdb:"):
+                val = k.split(":", 1)[1]
+                rows = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE tmdb_id = ? OR canonical_id = ?", (val, k)).fetchall()
+            elif k.startswith("kitsu:"):
+                val = k.split(":", 1)[1]
+                rows = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE kitsu_id = ? OR canonical_id = ?", (val, k)).fetchall()
+            elif k.startswith("anilist:"):
+                val = k.split(":", 1)[1]
+                rows = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE anilist_id = ? OR canonical_id = ?", (val, k)).fetchall()
+            elif k.startswith("tt"):
+                rows = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE imdb_id = ? OR canonical_id = ?", (k, k)).fetchall()
+            else:
+                rows = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE canonical_id = ?", (k,)).fetchall()
+            return [json.loads(r[0]) for r in rows]
+
+    def list_video_subtitles_by_source(self, source_key: str) -> list:
+        with self.lock:
+            rows = self.conn.execute("SELECT doc_json FROM video_subtitles WHERE source_key = ?", (str(source_key),)).fetchall()
+            return [json.loads(r[0]) for r in rows]
+
+    def count_video_subtitles(self) -> int:
+        return self.count_table("video_subtitles")
+
     def delete_video_ids(self, ids: list):
         if not ids:
             return
+        params = [(str(x),) for x in ids]
         with self.lock:
-            self.conn.executemany("DELETE FROM video_items WHERE id = ?", [(str(x),) for x in ids])
+            self.conn.executemany("DELETE FROM video_items WHERE id = ?", params)
+            self.conn.executemany("DELETE FROM video_msg_refs WHERE item_id = ?", params)
             self.conn.commit()
 
-    def delete_video_by_source(self, source_key: str):
+    def delete_video_items_by_source(self, source_key: str):
         with self.lock:
+            self.conn.execute(
+                "DELETE FROM video_msg_refs WHERE item_id IN (SELECT id FROM video_items WHERE source_key = ?)",
+                (str(source_key),),
+            )
             self.conn.execute("DELETE FROM video_items WHERE source_key = ?", (str(source_key),))
+            self.conn.commit()
+
+    def delete_video_subtitles(self, ids: list):
+        if not ids:
+            return
+        with self.lock:
+            self.conn.executemany("DELETE FROM video_subtitles WHERE id = ?", [(str(x),) for x in ids])
+            self.conn.commit()
+
+    def delete_video_subtitles_by_source(self, source_key: str):
+        with self.lock:
             self.conn.execute("DELETE FROM video_subtitles WHERE source_key = ?", (str(source_key),))
             self.conn.commit()
 
     def clear_video(self):
         with self.lock:
             self.conn.execute("DELETE FROM video_items")
+            self.conn.execute("DELETE FROM video_msg_refs")
             self.conn.commit()
 
     def clear_video_subtitles(self):
