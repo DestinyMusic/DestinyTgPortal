@@ -39,7 +39,7 @@ def _load_optional_env_file(path: str = "config.env") -> None:
 for _ef in (".env", os.getenv("CONFIG_FILE", "config.env")):
     _load_optional_env_file(_ef)
 
-def _auto_read_ahead() -> str:
+def _detect_container_ram_gb() -> float:
     ram_b = psutil.virtual_memory().total
     for cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
         try:
@@ -49,7 +49,21 @@ def _auto_read_ahead() -> str:
                 break
         except Exception:
             pass
-    gb = ram_b / (1024 ** 3)
+    return ram_b / (1024 ** 3)
+
+_DETECTED_RAM_GB = _detect_container_ram_gb()
+_env_tier = os.environ.get("DESTINY_RAM_TIER", "").strip().lower()
+if _env_tier in ("low", "medium", "high"):
+    DESTINY_RAM_TIER = _env_tier
+elif _DETECTED_RAM_GB <= 1.0:
+    DESTINY_RAM_TIER = "low"
+elif _DETECTED_RAM_GB <= 2.5:
+    DESTINY_RAM_TIER = "medium"
+else:
+    DESTINY_RAM_TIER = "high"
+
+def _auto_read_ahead() -> str:
+    gb = _DETECTED_RAM_GB
     if gb <= 0.6:
         return "32"
     if gb <= 1.2:
@@ -205,18 +219,9 @@ from logging.handlers import RotatingFileHandler
 from telegraph import Telegraph
 from bson.objectid import ObjectId      # <-- REQUIRED FOR UNIQUE ROUTING
 import speedtest                        # <-- REQUIRED FOR SPEEDTEST
-import numpy as np
-from scipy.io import wavfile
-from scipy.signal import welch, stft
 from PIL import Image, ImageDraw, ImageFont
 from mutagen import File as MutagenFile
 import base64
-
-try:
-    import pyloudnorm as pyln
-    HAS_PYLN = True
-except ImportError:
-    HAS_PYLN = False
 
 # --- MASTER LOGGING SETUP ---
 logging.basicConfig(
@@ -230,10 +235,12 @@ logging.basicConfig(
 )
 logger = logging.getLogger("BotLogger")
 logger.info(
-    "⚡ [WZGRAM] Active env: %s | read_ahead=%s | tg_max_wz_per_bot=%s",
-    {k: v for k, v in sorted(os.environ.items()) if k.startswith("WZGRAM_")},
+    "⚡ [WZGRAM] RAM=%.2f GB (tier=%s) | read_ahead=%s | tg_max_wz_per_bot=%s | env=%s",
+    _DETECTED_RAM_GB,
+    DESTINY_RAM_TIER,
     Client.MAX_READ_AHEAD_CHUNKS,
     os.environ.get("TG_MAX_WZ_PER_BOT", "2"),
+    {k: v for k, v in sorted(os.environ.items()) if k.startswith("WZGRAM_")},
 )
 
 # 🟢 FIX: Completely silence ALL Pyrogram internal connection, auth, and session spam!
@@ -285,6 +292,7 @@ def _load_split_file(relative_path):
     exec(compile(source, str(path), "exec"), globals(), globals())
 
 _load_split_file("config.py")
+_load_split_file("database/sqlite_cache.py")
 _load_split_file("database/mongo.py")
 
 # ==============================================================================
@@ -848,9 +856,11 @@ async def force_disconnect_user_runtime(target_user_id: int, stop_watchers: bool
                 except Exception:
                     pass
 
-    # Close Multi-MongoDB clients & unload per-user addon caches (Stage 3 hooks)
+    # Close Multi-MongoDB clients, SQLite cache & unload per-user addon caches (Stage 3 hooks)
     if "user_storage" in globals() and user_storage is not None:
         await user_storage.invalidate_user(uid)
+    if "sqlite_cache" in globals() and sqlite_cache is not None:
+        sqlite_cache.close_user(uid)
     for hook_name in ("unload_user_video_state", "unload_user_music_state", "unload_user_http_index_state"):
         fn = globals().get(hook_name)
         if callable(fn):
@@ -1293,6 +1303,12 @@ async def main():
     for t in bg_tasks:
         if not t.done():
             t.cancel()
+    try:
+        if "sqlite_cache" in globals() and sqlite_cache is not None:
+            for uid_k in list(sqlite_cache._stores.keys()):
+                sqlite_cache.close_user(uid_k)
+    except Exception:
+        pass
     try:
         if "user_storage" in globals() and user_storage is not None:
             for pool in list(user_storage._pools.values()):
