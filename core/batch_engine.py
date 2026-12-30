@@ -75,12 +75,21 @@ async def cleanup_watchdog():
 
                     folder_time = task_folder.stat().st_mtime
                     if (current_time - folder_time) > max_age:
-                        shutil.rmtree(task_folder)
-                        await send_log(f"🧹 **Auto-Cleanup:** Deleted stuck folder `{task_folder.name}` (Older than 2h)")
+                        shutil.rmtree(task_folder, ignore_errors=True)
+                        await send_log(f"🧹 **Auto-Cleanup:** Deleted stuck folder `{user_folder.name}/{task_folder.name}` (Older than 2h)")
         except Exception as e:
             logger.error(f"Watchdog Error: {e}", exc_info=True)
             
 async def start_task_final(client: Client, message_context: Message, task_data: dict, delay: int, user_id: int):
+    if not await db.has_permission(user_id, "allow_dl"):
+        msg = "⛔ **Downloads are restricted on your account by the Administrator.**"
+        if isinstance(message_context, Message):
+            try:
+                await message_context.reply(msg, quote=True)
+            except Exception:
+                pass
+        return
+
     if not await check_disk_space():
         msg = "⚠️ **Server Busy:** Disk is almost full. Please wait for other tasks to finish."
         if isinstance(message_context, Message):
@@ -88,20 +97,26 @@ async def start_task_final(client: Client, message_context: Message, task_data: 
         await send_log("🚨 **Critical:** Disk Space Low (<500MB). Tasks rejected.")
         return
 
-    if user_id not in ADMINS and batch_temp.ACTIVE_TASKS[user_id] >= MAX_CONCURRENT_TASKS_PER_USER:
+    perms = await db.get_user_permissions(user_id)
+    max_dl = int(perms.get("max_concurrent_dl", MAX_CONCURRENT_TASKS_PER_USER))
+    if not await db.is_user_admin(user_id) and batch_temp.ACTIVE_TASKS[user_id] >= max_dl:
         queue_id = uuid.uuid4().hex[:10]
         TASK_QUEUE[user_id].append({
             "queue_id": queue_id,
+            "task_uuid": queue_id,
+            "link": task_data.get("link", ""),
+            "dest_title": task_data.get("dest_title", "Direct Message"),
+            "source_title": task_data.get("source_title", ""),
             "queued_at": time.time(),
             "client": client,
             "message": message_context,
-            "data": dict(task_data), 
-            "delay": delay
+            "data": dict(task_data),
+            "delay": delay,
         })
         position = len(TASK_QUEUE[user_id])
         await message_context.reply(
             f"⏳ **Added to Queue:** Position #{position}\n"
-            f"Task will start automatically when your current tasks finish. Use `/queue` to view or cancel queued tasks.",
+            f"Task will start automatically when your current tasks finish (limit: {max_dl}). Use `/queue` to view or cancel queued tasks.",
             quote=True
         )
         return
@@ -141,7 +156,7 @@ async def start_task_final(client: Client, message_context: Message, task_data: 
     is_restricted = task_data.get("is_restricted", False)
     task_snapshot = dict(task_data)
 
-    asyncio.create_task(
+    task_coro = asyncio.create_task(
         process_links_logic(
             client,
             message_context,
@@ -156,11 +171,12 @@ async def start_task_final(client: Client, message_context: Message, task_data: 
             allowed_types=task_snapshot.get("allowed_types"),
             include_keywords=task_snapshot.get("include_keywords"),
             exclude_keywords=task_snapshot.get("exclude_keywords"),
-            cleanup_keywords=task_snapshot.get("cleanup_keywords"), # 🟢 ADDED THIS
+            cleanup_keywords=task_snapshot.get("cleanup_keywords"),
             thumb_file_id=task_snapshot.get("thumb_file_id"),
             thumb_b64=task_snapshot.get("thumb_b64"),
         )
-    )   
+    )
+    ACTIVE_TASK_OBJECTS[task_uuid] = task_coro
     
 async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: int, dest_chat_id, dest_thread_id, user_id, task_uuid, filter_thread_id, allowed_types, delay=3, pre_fetched_msg=None, source_username=None):
     """Fast-Path exclusively for Public Unrestricted links. Supports Albums."""
@@ -340,6 +356,15 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
 
 async def process_links_logic(client: Client, message: Message, text: str, dest_chat_id=None, dest_thread_id=None, dest_title="Direct Message", delay=3, acc_user_id=None, task_uuid=None, is_restricted=False, allowed_types=None, resume_from_id=None, saved_source_title=None, include_keywords=None, exclude_keywords=None, cleanup_keywords=None, thumb_file_id=None, thumb_b64=None):
     user_id = acc_user_id or (message.from_user.id if message and message.from_user else 0)
+    if user_id and not await db.has_permission(user_id, "allow_dl"):
+        if task_uuid:
+            cleanup_task_memory(user_id, task_uuid)
+            try:
+                await db.remove_active_task(task_uuid)
+            except Exception:
+                pass
+        batch_temp.ACTIVE_TASKS[user_id] = max(0, batch_temp.ACTIVE_TASKS.get(user_id, 0) - 1)
+        return
     
     # 🟢 Resolve Real User Name (Not Bot Name)
     real_user_name = None
@@ -774,29 +799,45 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                 if 'was_cancelled' in locals() and was_cancelled:
                     break
                     
+        except asyncio.CancelledError:
+            was_cancelled = True
         except Exception as e:
             await send_log(f"❌ **Task Crashed**\nUser: `{user_id}`\nError: `{e}`")
 
         finally:
-            # 🟢 [DB DELETE] Task completed successfully or was explicitly cancelled by user
-            await db.remove_active_task(task_uuid)
-            
+            # 🟢 [DB DELETE] Task completed successfully or was explicitly cancelled by user/admin
+            try:
+                await db.remove_active_task(task_uuid)
+            except Exception:
+                pass
+
             cleanup_task_memory(user_id, task_uuid)
-            batch_temp.SKIP_IDS.pop(task_uuid, None) # Clear RAM
-            
+            batch_temp.SKIP_IDS.pop(task_uuid, None)
+
+            # Wipe any leftover files in this user's isolated task temp directory
+            try:
+                task_tmp = Path(f"./downloads_{INSTANCE_ID}/{user_id}/{task_uuid}")
+                if task_tmp.exists():
+                    shutil.rmtree(task_tmp, ignore_errors=True)
+            except Exception:
+                pass
+
             batch_temp.ACTIVE_TASKS[user_id] = max(0, batch_temp.ACTIVE_TASKS.get(user_id, 0) - 1)
 
             if TASK_QUEUE[user_id]:
-                next_item = TASK_QUEUE[user_id].pop(0)
-                asyncio.create_task(
-                    start_task_final(
-                        next_item["client"],
-                        next_item["message"],
-                        dict(next_item["data"]),
-                        next_item["delay"],
-                        user_id
+                if await db.has_permission(user_id, "allow_dl"):
+                    next_item = TASK_QUEUE[user_id].pop(0)
+                    asyncio.create_task(
+                        start_task_final(
+                            next_item["client"],
+                            next_item["message"],
+                            dict(next_item["data"]),
+                            next_item["delay"],
+                            user_id
+                        )
                     )
-                )
+                else:
+                    TASK_QUEUE.pop(user_id, None)
 
             if acc and is_temp_acc:
                 try: await acc.stop()
