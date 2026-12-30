@@ -11,8 +11,8 @@ ENV PYTHONUNBUFFERED=1 \
     MALLOC_ARENA_MAX=2 \
     MALLOC_TRIM_THRESHOLD_=65536
 
-# Create non-root user & writable app directory up front
-RUN useradd -m -u 1000 user && mkdir -p /app && chown user:user /app
+# Create non-root user & writable app + SQLite cache directory up front
+RUN useradd -m -u 1000 user && mkdir -p /app /app/data && chown user:user /app /app/data
 
 WORKDIR /app
 
