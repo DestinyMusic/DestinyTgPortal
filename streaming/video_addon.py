@@ -36,7 +36,11 @@ from pyrogram.errors import FloodWait, AuthKeyUnregistered, UserDeactivated
 from pyrogram.handlers import MessageHandler
 
 VIDEO_ADDON_VERSION = "1.0.0"
-VIDEO_FAST_START_BYTES = 2 * 1024 * 1024 if ("_total_ram_gb" in globals() and _total_ram_gb <= 1.5) else 4 * 1024 * 1024
+_V_RAM_TIER = globals().get("DESTINY_RAM_TIER", "low" if ("_total_ram_gb" in globals() and _total_ram_gb <= 1.0) else "medium")
+VIDEO_FAST_START_BYTES = (
+    1 * 1024 * 1024 if _V_RAM_TIER == "low"
+    else (2 * 1024 * 1024 if _V_RAM_TIER == "medium" else 4 * 1024 * 1024)
+)
 VIDEO_HEAD_SLICE_BYTES = 256 * 1024        # 256 KB header probe cache
 VIDEO_TAIL_SLICE_BYTES = 512 * 1024        # 512 KB tail cache (MP4 moov / MKV Cues)
 
@@ -57,8 +61,7 @@ VIDEO_EXT_TO_MIME = {
     "vob": "video/mpeg", "iso": "application/octet-stream",
 }
 
-_V_LOW_RAM = ("_total_ram_gb" in globals() and _total_ram_gb <= 0.8)
-
+_V_LOW_RAM = (_V_RAM_TIER == "low")
 
 class _VideoLRU:
     def __init__(self, max_size=4):
@@ -119,16 +122,77 @@ def _video_new_state() -> dict:
 
 VIDEO_STATE = TenantDictProxy(_video_new_state, group="stremio")
 VIDEO_SOURCE_CHAT_IDS = set()     # Global union of all tenants' monitored chat_ids
-VIDEO_INDEX = TenantListProxy(list, group="stremio")
-VIDEO_BY_ID = TenantDictProxy(dict, group="stremio")
-VIDEO_BY_CANONICAL = TenantDictProxy(dict, group="stremio")
-VIDEO_INDEXED_ZIP_MSGS = TenantSetProxy(set, group="stremio")
-VIDEO_INDEXED_SPLIT_MSGS = TenantSetProxy(set, group="stremio")
-VIDEO_SUBTITLES = TenantListProxy(list, group="stremio")
-VIDEO_SUB_BY_ID = TenantDictProxy(dict, group="stremio")
-VIDEO_SUBS_BY_CANONICAL = TenantDictProxy(dict, group="stremio")
-VIDEO_SUB_BYTES_CACHE = TenantLRUProxy(lambda: _VideoLRU(12 if _V_LOW_RAM else 30), group="stremio")
-VIDEO_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(200 if _V_LOW_RAM else 500), group="stremio")
+
+
+def _video_store(uid=None):
+    eff = int(uid) if uid is not None else (get_current_tenant_uid() or int(VIDEO_STATE.get("owner_user_id") or 0) or (db.primary_owner_id() if "db" in globals() else 0))
+    return sqlite_cache.get(eff)
+
+
+def _video_source_maps(cfg=None):
+    sources = (cfg if cfg is not None else (VIDEO_STATE.get("config") or {})).get("sources", [])
+    by_key = {str(s.get("key") or ""): _v_sanitize_dav(s.get("title") or s.get("key") or "Cinema") for s in sources}
+    by_cid = {str(s.get("chat_id") or ""): _v_sanitize_dav(s.get("title") or str(s.get("chat_id"))) for s in sources}
+    src_cats = {str(s.get("key") or ""): (s.get("category") or "auto") for s in sources}
+    return by_key, by_cid, src_cats
+
+
+class _SQLiteVideoItemMap:
+    """Zero-RAM dict-compatible adapter backed directly by per-user SQLite."""
+    def get(self, iid, default=None):
+        it = _video_store().get_video_item(str(iid))
+        return it if it is not None else default
+    def __contains__(self, iid):
+        return _video_store().has_video_item(str(iid))
+    def __getitem__(self, iid):
+        it = _video_store().get_video_item(str(iid))
+        if it is None:
+            raise KeyError(iid)
+        return it
+    def __setitem__(self, iid, val):
+        pass
+    def pop(self, iid, default=None):
+        return default
+    def clear(self):
+        pass
+    def __len__(self):
+        return _video_store().count_video()[0]
+
+
+class _SQLiteVideoCanonicalMap:
+    """Zero-RAM canonical/IMDb/TMDB/Kitsu/AniList lookup backed by SQLite indexes."""
+    def get(self, key, default=None):
+        res = _video_store().find_videos_by_canonical(str(key))
+        return res if res else (default if default is not None else [])
+
+
+class _SQLiteVideoSubMap:
+    def get(self, sid, default=None):
+        s = _video_store().get_video_subtitle(str(sid))
+        return s if s is not None else default
+    def __contains__(self, sid):
+        return _video_store().has_video_subtitle(str(sid))
+
+
+class _SQLiteVideoSubsCanonicalMap:
+    def get(self, key, default=None):
+        res = _video_store().find_subtitles_by_canonical(str(key))
+        return res if res else (default if default is not None else [])
+
+
+VIDEO_BY_ID = _SQLiteVideoItemMap()
+VIDEO_BY_CANONICAL = _SQLiteVideoCanonicalMap()
+VIDEO_SUB_BY_ID = _SQLiteVideoSubMap()
+VIDEO_SUBS_BY_CANONICAL = _SQLiteVideoSubsCanonicalMap()
+
+_V_FS_CAP = 1 if _V_RAM_TIER == "low" else (2 if _V_RAM_TIER == "medium" else 6)
+_V_HEAD_CAP = 6 if _V_RAM_TIER == "low" else (20 if _V_RAM_TIER == "medium" else 64)
+_V_TAIL_CAP = 4 if _V_RAM_TIER == "low" else (14 if _V_RAM_TIER == "medium" else 48)
+_V_SUB_CAP = 6 if _V_RAM_TIER == "low" else (24 if _V_RAM_TIER == "medium" else 64)
+_V_META_CAP = 100 if _V_RAM_TIER == "low" else (500 if _V_RAM_TIER == "medium" else 2000)
+
+VIDEO_SUB_BYTES_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_SUB_CAP), group="stremio")
+VIDEO_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_META_CAP), group="stremio")
 
 VIDEO_SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub")
 _V_SPLIT_EXTS_RX = r"mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mts|mpg|mpeg|vob|iso|zip"
@@ -145,26 +209,22 @@ _V_COMBINED_EP_RE = re.compile(
 )
 _V_COMBINED_SEASON_RE = re.compile(r"S(?:EASON)?[\s._-]*0*(\d{1,3})", re.I)
 _V_SPLIT_SCAN_WINDOW = 20
-VIDEO_WEBDAV_MAP = TenantDictProxy(dict, group="stremio")
-VIDEO_WEBDAV_TREE = TenantDictProxy(dict, group="stremio")
-VIDEO_WEBDAV_DIR_LOOKUP = TenantDictProxy(dict, group="stremio")
-VIDEO_FAST_START_CACHE = TenantLRUProxy(lambda: _VideoLRU(1 if _V_LOW_RAM else 2), group="stremio")
-VIDEO_HEAD_CACHE = TenantLRUProxy(lambda: _VideoLRU(10 if _V_LOW_RAM else 24), group="stremio")
-VIDEO_TAIL_CACHE = TenantLRUProxy(lambda: _VideoLRU(8 if _V_LOW_RAM else 16), group="stremio")
+VIDEO_FAST_START_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_FS_CAP), group="stremio")
+VIDEO_HEAD_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_HEAD_CAP), group="stremio")
+VIDEO_TAIL_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_TAIL_CAP), group="stremio")
 VIDEO_PREWARM_TASKS = TenantDictProxy(dict, group="stremio")
 
 _VIDEO_CFG_LOCK = TenantLockProxy(group="stremio")
 _VIDEO_SYNC_LOCK = TenantLockProxy(group="stremio")
 _VIDEO_LIVE_INFLIGHT = TenantSetProxy(set, group="stremio")
-_VIDEO_LIVE_SEM = asyncio.Semaphore(1 if _V_LOW_RAM else 2)
+_VIDEO_LIVE_SEM = asyncio.Semaphore(1 if _V_RAM_TIER == "low" else (2 if _V_RAM_TIER == "medium" else 3))
 _VIDEO_LIVE_QUEUE = TenantDictProxy(dict, group="stremio")
 _VIDEO_LIVE_DEBOUNCE_SEC = 25.0
 _VIDEO_LIVE_QUEUE_MAX = 150
 
-async def _v_sync_memory_async():
-    async with _VIDEO_SYNC_LOCK:
-        await asyncio.to_thread(_v_sync_memory_structures)
 
+async def _v_sync_memory_async():
+    pass  # SQLite is updated write-through on every upsert/delete
 
 def _v_is_system_busy_for_live() -> bool:
     if VIDEO_STATE.get("scanning"):
@@ -2312,85 +2372,6 @@ def _v_refresh_source_chat_set():
     VIDEO_SOURCE_CHAT_IDS.clear()
     VIDEO_SOURCE_CHAT_IDS.update(_VIDEO_CHAT_TENANTS.keys())
 
-def _v_rebuild_webdav_tree():
-    new_map = {}
-    new_tree = {}
-    new_dir_lookup = {}
-
-    seen_names = {}
-    for item in list(VIDEO_INDEX):
-        src_dir = _v_get_source_folder(item.get("source_key"), item.get("chat_id"), item.get("sourceFolder"))
-        mtype = (item.get("media_type") or "movie").lower()
-        is_ani_mov = bool(item.get("is_anime_movie"))
-        title = _v_sanitize_dav(item.get("title") or item.get("clean_title") or "Untitled")
-        yr = item.get("year")
-        title_dir = f"{title} ({yr})" if yr else title
-
-        raw_fname = _v_sanitize_dav(item.get("fileName") or f"{title}.mkv")
-        seg_p = int(item["segment_part"]) if item.get("segment_part") else 0
-        if seg_p:
-            if "." in raw_fname:
-                _stem, _ext = raw_fname.rsplit(".", 1)
-                _stem_clean = re.sub(r"(?i)[\s._-]*(?:part|cd|disc|disk)[\s._-]*0*\d{1,3}$", "", _stem).strip(" .-_")
-                if _stem_clean != _stem or not re.search(rf"(?i)\b(?:part|cd|disc|disk)[\s._-]*0*{seg_p}\b", _stem):
-                    raw_fname = f"{_stem_clean or _stem} - Part {seg_p}.{_ext}"
-            elif not re.search(rf"(?i)\b(?:part|cd|disc|disk)[\s._-]*0*{seg_p}\b", raw_fname):
-                raw_fname = f"{raw_fname} - Part {seg_p}"
-        if mtype == "movie" or is_ani_mov:
-            cat_dir = "03 - Anime Movies" if is_ani_mov else "01 - Movies"
-            sub_dir = _v_quality_bucket(item)
-            path_parts = (src_dir, cat_dir, sub_dir, title_dir)
-        else:
-            if mtype == "anime":
-                cat_dir = "03 - Anime"
-            elif mtype == "asian_drama":
-                cat_dir = "04 - Asian Dramas"
-            else:
-                cat_dir = "02 - Series"
-            s_num = int(item.get("season") or 1)
-            sub_dir = f"Season {s_num:02d}"
-            path_parts = (src_dir, cat_dir, title_dir, sub_dir)
-
-        base_k = "/".join(p.lower() for p in path_parts) + "/" + raw_fname.lower()
-        cnt = seen_names.get(base_k, 0) + 1
-        seen_names[base_k] = cnt
-        if cnt > 1 and "." in raw_fname:
-            stem, ext = raw_fname.rsplit(".", 1)
-            final_fname = f"{stem} ({cnt}).{ext}"
-        elif cnt > 1:
-            final_fname = f"{raw_fname} ({cnt})"
-        else:
-            final_fname = raw_fname
-
-        item["_dav_parts"] = path_parts
-        item["_dav_filename"] = final_fname
-
-        # Populate nested tree (dict of dicts -> list at leaf)
-        node = new_tree
-        acc = []
-        for idx, seg in enumerate(path_parts):
-            acc.append(seg)
-            new_dir_lookup["/".join(x.lower() for x in acc)] = tuple(acc)
-            if idx == len(path_parts) - 1:
-                node = node.setdefault(seg, [])
-            else:
-                node = node.setdefault(seg, {})
-        node.append(item)
-
-        tid = str(item["id"])
-        full_norm = "/".join(p.lower() for p in path_parts) + "/" + final_fname.lower()
-        new_map[full_norm] = tid
-        new_map.setdefault(final_fname.lower(), tid)
-
-    def _swap(target, fresh):
-        target.update(fresh)
-        for k in list(target.keys() - fresh.keys()):
-            target.pop(k, None)
-
-    _swap(VIDEO_WEBDAV_MAP, new_map)
-    _swap(VIDEO_WEBDAV_TREE, new_tree)
-    _swap(VIDEO_WEBDAV_DIR_LOOKUP, new_dir_lookup)
-
 def _v_normalize_lookup_id(raw_id: str) -> str:
     s = str(raw_id or "").strip()
     if not s:
@@ -2406,73 +2387,6 @@ def _v_normalize_lookup_id(raw_id: str) -> str:
             return ":".join(["tmdb", *parts[2:]])
         return ":".join(parts)
     return s
-
-
-def _v_sync_memory_structures():
-    new_by_id = {}
-    new_by_canonical = {}
-    new_zip_msgs = set()
-    new_split_msgs = set()
-    src_cats = {str(s.get("key") or ""): (s.get("category") or "auto") for s in (VIDEO_STATE.get("config") or {}).get("sources", [])}
-    for item in list(VIDEO_INDEX):
-        iid = str(item["id"])
-        item["id"] = iid
-        for _fld in ("title", "clean_title", "fileName", "sourceFolder"):
-            if item.get(_fld) and _V_PCT_RE.search(str(item[_fld])):
-                item[_fld] = _v_decode_percent(item[_fld])
-        _v_refine_media_type(item, src_cats.get(str(item.get("source_key") or ""), "auto"))
-        chat_i = int(item.get("chat_id") or 0)
-        if item.get("is_zip_entry") and chat_i and item.get("msg_id"):
-            new_zip_msgs.add((chat_i, int(item["msg_id"])))
-        for p in (item.get("zip_parts") or []):
-            if chat_i and p.get("msg_id"):
-                new_split_msgs.add((chat_i, int(p["msg_id"])))
-
-        cid = _v_normalize_lookup_id(item.get("canonical_id") or f"destiny_m_{iid}")
-        item["canonical_id"] = cid
-        new_by_id[iid] = item
-        for key_id in dict.fromkeys([
-            cid,
-            _v_normalize_lookup_id(item["imdb_id"]) if item.get("imdb_id") else None,
-            f"tmdb:{item['tmdb_id']}" if item.get("tmdb_id") else None,
-            f"kitsu:{item['kitsu_id']}" if item.get("kitsu_id") else None,
-            f"anilist:{item['anilist_id']}" if item.get("anilist_id") else None,
-        ]):
-            if key_id:
-                new_by_canonical.setdefault(key_id, []).append(item)
-    new_sub_by_id = {}
-    new_subs_by_canonical = {}
-    for sub in list(VIDEO_SUBTITLES):
-        sid = str(sub["id"])
-        sub["id"] = sid
-        if sub.get("fileName") and _V_PCT_RE.search(str(sub["fileName"])):
-            sub["fileName"] = _v_decode_percent(sub["fileName"])
-        new_sub_by_id[sid] = sub
-        for k in dict.fromkeys([
-            _v_normalize_lookup_id(sub["canonical_id"]) if sub.get("canonical_id") else None,
-            _v_normalize_lookup_id(sub["imdb_id"]) if sub.get("imdb_id") else None,
-            f"tmdb:{sub['tmdb_id']}" if sub.get("tmdb_id") else None,
-            f"kitsu:{sub['kitsu_id']}" if sub.get("kitsu_id") else None,
-            f"anilist:{sub['anilist_id']}" if sub.get("anilist_id") else None,
-        ]):
-            if k:
-                new_subs_by_canonical.setdefault(str(k), []).append(sub)
-
-    VIDEO_BY_ID.update(new_by_id)
-    for stale_k in list(VIDEO_BY_ID.keys() - new_by_id.keys()):
-        VIDEO_BY_ID.pop(stale_k, None)
-    VIDEO_BY_CANONICAL.update(new_by_canonical)
-    for stale_k in list(VIDEO_BY_CANONICAL.keys() - new_by_canonical.keys()):
-        VIDEO_BY_CANONICAL.pop(stale_k, None)
-    VIDEO_INDEXED_ZIP_MSGS.clear(); VIDEO_INDEXED_ZIP_MSGS.update(new_zip_msgs)
-    VIDEO_INDEXED_SPLIT_MSGS.clear(); VIDEO_INDEXED_SPLIT_MSGS.update(new_split_msgs)
-    VIDEO_SUB_BY_ID.update(new_sub_by_id)
-    for stale_k in list(VIDEO_SUB_BY_ID.keys() - new_sub_by_id.keys()):
-        VIDEO_SUB_BY_ID.pop(stale_k, None)
-    VIDEO_SUBS_BY_CANONICAL.update(new_subs_by_canonical)
-    for stale_k in list(VIDEO_SUBS_BY_CANONICAL.keys() - new_subs_by_canonical.keys()):
-        VIDEO_SUBS_BY_CANONICAL.pop(stale_k, None)
-    _v_rebuild_webdav_tree()
 
 # ------------------------------------------------------------------------------
 # Message Inspection, History Scanner & Live Listener
@@ -2689,7 +2603,7 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
         p = parts_by_num[n]
         sz = p["size"]
         parts_map.append({"msg_id": p["msg_id"], "start": cum, "end": cum + sz, "size": sz})
-        VIDEO_INDEXED_SPLIT_MSGS.add((int(chat_id), p["msg_id"]))
+        _video_store().add_video_msg_ref(int(chat_id), p["msg_id"], "split")
         cum += sz
     return parts_map, cum, stripped_name, is_zip
 
@@ -3867,8 +3781,7 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
                 if (
                     (existing and not unstitched_split and not stale_parse and not stale_iso and (not rescan_unmatched or existing.get("matched")))
                     or sub_id in VIDEO_SUB_BY_ID
-                    or (int(chat_id), rm_id) in VIDEO_INDEXED_ZIP_MSGS
-                    or (int(chat_id), rm_id) in VIDEO_INDEXED_SPLIT_MSGS
+                    or _video_store().has_video_msg_ref(int(chat_id), rm_id)
                 ):
                     plan.append(("existing", rm_id))
                     continue
@@ -4002,11 +3915,11 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
         cur_floor = win_end
 
 def _v_recalc_source_counts(src: dict):
-    skey = src["key"]
-    items = [v for v in VIDEO_INDEX if v.get("source_key") == skey]
-    src["indexed_count"] = len(items)
-    src["matched_count"] = sum(1 for v in items if v.get("matched"))
-    src["unmatched_count"] = src["indexed_count"] - src["matched_count"]
+    tot, m, um = _video_store().count_video(src["key"])
+    src["indexed_count"] = tot
+    src["matched_count"] = m
+    src["unmatched_count"] = um
+
 
 async def _v_purge_stale_split_docs(chat_id: int, anchor_msg_id: int, parts_map: list):
     if not parts_map or len(parts_map) < 2:
@@ -4016,18 +3929,15 @@ async def _v_purge_stale_split_docs(chat_id: int, anchor_msg_id: int, parts_map:
         for p in parts_map
         if int(p["msg_id"]) != int(anchor_msg_id)
     ]
-    found = [sid for sid in stale_ids if sid in VIDEO_BY_ID]
+    store = _video_store()
+    found = [sid for sid in stale_ids if store.has_video_item(sid)]
     if found:
-        found_set = set(found)
-        VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] not in found_set]
-        for sid in found:
-            VIDEO_BY_ID.pop(sid, None)
         await db.delete_video_items(found)
 
 async def _v_consolidate_existing_splits():
     """Auto-stitches unstitched consecutive split video parts already stored in MongoDB."""
     groups = {}
-    for item in VIDEO_INDEX:
+    for item in _video_store().iter_video_items(batch_size=1000):
         if item.get("is_split_video") or item.get("is_zip_entry"):
             continue
         sp = _v_parse_split_info(item.get("fileName") or "")
@@ -4084,8 +3994,6 @@ async def _v_consolidate_existing_splits():
         return 0
 
     if delete_ids:
-        del_set = set(delete_ids)
-        VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] not in del_set]
         await db.delete_video_items(delete_ids)
     if updated_anchors:
         await db.bulk_upsert_video_items(updated_anchors)
@@ -4113,8 +4021,9 @@ async def _v_repair_existing_part_videos():
     await asyncio.sleep(3)
     try:
         # 1. Inspect only unverified stitched non-ZIP video items
+        store = _video_store()
         candidates = [
-            v for v in list(VIDEO_INDEX)
+            v for v in store.iter_video_items(batch_size=1000)
             if v.get("is_split_video")
             and not v.get("is_zip_entry")
             and not v.get("split_verified")
@@ -4125,7 +4034,6 @@ async def _v_repair_existing_part_videos():
 
         to_delete_ids = []
         to_upsert = []
-        new_in_mem = []
         unpacked_count = 0
 
         if candidates:
@@ -4231,14 +4139,13 @@ async def _v_repair_existing_part_videos():
                         if info["duration"]:
                             doc["duration"] = info["duration"]
                         to_upsert.append(doc)
-                        new_in_mem.append(doc)
 
                     unpacked_count += 1
                     logger.info(f"✂️ [VideoAddon] Un-stitched {len(part_infos)} standalone parts -> {base_fn} (Part 1..{len(part_infos)})")
 
         # 2. Backfill segment_part on already-indexed standalone files (TG + GDrive)
         backfilled = 0
-        for item in VIDEO_INDEX:
+        for item in store.iter_video_items(batch_size=1000):
             if item.get("is_split_video") or item.get("segment_part"):
                 continue
             fn = item.get("fileName") or ""
@@ -4250,18 +4157,8 @@ async def _v_repair_existing_part_videos():
 
         if to_delete_ids or to_upsert:
             if to_delete_ids:
-                del_set = set(to_delete_ids)
-                # Delete old stitched docs first so MongoDB drops is_split_video / zip_parts cleanly
-                await db.delete_video_items(list(del_set))
-                VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] not in del_set]
-            if new_in_mem:
-                existing_ids = {v["id"] for v in VIDEO_INDEX}
-                for doc in new_in_mem:
-                    if doc["id"] not in existing_ids:
-                        VIDEO_INDEX.append(doc)
-                        existing_ids.add(doc["id"])
+                await db.delete_video_items(list(set(to_delete_ids)))
             if to_upsert:
-                # Deduplicate by id before bulk upsert
                 dedup = {d["id"]: d for d in to_upsert}
                 await db.bulk_upsert_video_items(list(dedup.values()))
             await _v_sync_memory_async()
@@ -4287,8 +4184,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
         src["skipped_non_video"] = 0
         src["skipped_existing"] = 0
         src["error_count"] = 0
-        VIDEO_INDEXED_SPLIT_MSGS.difference_update({x for x in VIDEO_INDEXED_SPLIT_MSGS if x[0] == chat_id})
-        VIDEO_INDEXED_ZIP_MSGS.difference_update({x for x in VIDEO_INDEXED_ZIP_MSGS if x[0] == chat_id})
+        _video_store().clear_video_msg_refs_for_chat(chat_id)
 
     src["status"] = "scanning"
     src["last_error"] = ""
@@ -4328,10 +4224,10 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                 src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
             else:
                 msg = item
-                if (int(chat_id), int(msg.id)) in VIDEO_INDEXED_SPLIT_MSGS or (int(chat_id), int(msg.id)) in VIDEO_INDEXED_ZIP_MSGS:
+                _st = _video_store()
+                if _st.has_video_msg_ref(int(chat_id), int(msg.id)):
                     src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
                     continue
-                iid = _v_make_item_id(chat_id, msg.id)
                 if _v_is_zip_message(msg):
                     zname = getattr(msg.document, "file_name", None) or f"zip_{msg.id}.zip"
                     VIDEO_STATE["current_item"] = f"#{msg.id} [ZIP] • {zname[:50]}"
@@ -4340,29 +4236,17 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                         if not z_items:
                             src["skipped_non_video"] = int(src.get("skipped_non_video") or 0) + 1
                         else:
-                            VIDEO_INDEXED_ZIP_MSGS.add((int(chat_id), int(msg.id)))
+                            _st.add_video_msg_ref(int(chat_id), int(msg.id), "zip", z_items[0]["id"])
+                            if int(z_items[0]["msg_id"]) != int(msg.id):
+                                _st.add_video_msg_ref(int(chat_id), int(z_items[0]["msg_id"]), "zip", z_items[0]["id"])
                             keep_ids = {zi["id"] for zi in z_items}
                             anchor_ids = {int(zi["msg_id"]) for zi in z_items}
-                            stale_z = [
-                                v["id"] for v in VIDEO_INDEX
-                                if v.get("is_zip_entry")
-                                and int(v.get("chat_id") or 0) == int(chat_id)
-                                and int(v.get("msg_id") or 0) in anchor_ids
-                                and v["id"] not in keep_ids
-                            ]
+                            stale_z = _st.find_stale_zip_video_ids(int(chat_id), anchor_ids, keep_ids)
                             if stale_z:
-                                stale_set = set(stale_z)
-                                VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] not in stale_set]
-                                for sid in stale_z:
-                                    VIDEO_BY_ID.pop(sid, None)
                                 await db.delete_video_items(stale_z)
                             for zi in z_items:
                                 if zi.get("zip_parts"):
                                     await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
-                                if zi["id"] in VIDEO_BY_ID:
-                                    VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != zi["id"]]
-                                VIDEO_INDEX.append(zi)
-                                VIDEO_BY_ID[zi["id"]] = zi
                                 batch_upsert.append(_v_strip_internal(zi))
                     except Exception as e:
                         src["error_count"] = int(src.get("error_count") or 0) + 1
@@ -4372,8 +4256,6 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                     try:
                         sub_doc = await _v_parse_subtitle_message(msg, chat_id, topic_id=topic_id, source_key=source_key, source_category=source_cat)
                         if sub_doc:
-                            VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s["id"] != sub_doc["id"]]
-                            VIDEO_SUBTITLES.append(sub_doc)
                             await db.upsert_video_subtitle(sub_doc)
                     except Exception:
                         pass
@@ -4386,11 +4268,6 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                         if parsed:
                             if parsed.get("zip_parts"):
                                 await _v_purge_stale_split_docs(chat_id, parsed["msg_id"], parsed["zip_parts"])
-                            pid = parsed["id"]
-                            if pid in VIDEO_BY_ID:
-                                VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != pid]
-                            VIDEO_INDEX.append(parsed)
-                            VIDEO_BY_ID[pid] = parsed
                             batch_upsert.append(_v_strip_internal(parsed))
                     except Exception as e:
                         src["error_count"] = int(src.get("error_count") or 0) + 1
@@ -4461,11 +4338,7 @@ async def run_video_scan_queue(mode: str = "resume", target_source_key=None):
     if not queue:
         return {"status": "error", "message": "No enabled cinema sources to scan."}
 
-    if not VIDEO_INDEX:
-        stored = await db.get_all_video_items()
-        if stored:
-            VIDEO_INDEX[:] = stored
-            await _v_sync_memory_async()
+    await _video_ensure_sqlite_hydrated(int(VIDEO_STATE.get("owner_user_id") or get_current_tenant_uid() or 0), cfg)
 
     cfg["scan_wanted"] = True
     if target_source_key:
@@ -4570,7 +4443,7 @@ async def _video_re_enrich_unmatched():
         my_task = asyncio.current_task()
         try:
             batch = []
-            targets = [v for v in VIDEO_INDEX if not v.get("matched")]
+            targets = _video_store().list_unmatched_videos()
             for idx, item in enumerate(targets, start=1):
                 if VIDEO_STATE["stop_requested"]:
                     break
@@ -4673,20 +4546,19 @@ async def _v_live_flush_worker():
                         if not matched_src or not matched_src.get("enabled", True) or matched_src.get("status") == "paused":
                             continue
 
+                        _st = _video_store()
                         if _v_is_subtitle_message(message):
                             sub_doc = await _v_parse_subtitle_message(
                                 message, chat_id, topic_id=matched_src.get("topic_id"),
                                 source_key=matched_src["key"], source_category=matched_src.get("category") or "auto",
                             )
                             if sub_doc:
-                                VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s["id"] != sub_doc["id"]]
-                                VIDEO_SUBTITLES.append(sub_doc)
                                 await db.upsert_video_subtitle(sub_doc)
                                 added_subs += 1
                             continue
 
                         if _v_is_zip_message(message):
-                            if (chat_id, msg_id) in VIDEO_INDEXED_ZIP_MSGS or (chat_id, msg_id) in VIDEO_INDEXED_SPLIT_MSGS:
+                            if _st.has_video_msg_ref(chat_id, msg_id):
                                 continue
                             z_items = await _v_parse_zip_message(
                                 message, client, chat_id, topic_id=matched_src.get("topic_id"),
@@ -4694,21 +4566,19 @@ async def _v_live_flush_worker():
                             )
                             if not z_items:
                                 continue
-                            VIDEO_INDEXED_ZIP_MSGS.add((chat_id, msg_id))
+                            _st.add_video_msg_ref(chat_id, msg_id, "zip", z_items[0]["id"])
+                            if int(z_items[0]["msg_id"]) != msg_id:
+                                _st.add_video_msg_ref(chat_id, int(z_items[0]["msg_id"]), "zip", z_items[0]["id"])
                             for zi in z_items:
                                 if zi.get("zip_parts"):
                                     await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
-                                if zi["id"] in VIDEO_BY_ID:
-                                    VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != zi["id"]]
-                                VIDEO_INDEX.insert(0, zi)
-                                VIDEO_BY_ID[zi["id"]] = zi
                                 upsert_items.append(_v_strip_internal(zi))
                             if msg_id > int(matched_src.get("highest_msg_id") or 0):
                                 matched_src["highest_msg_id"] = msg_id
                             touched_srcs.append(matched_src)
                             continue
 
-                        if iid in VIDEO_BY_ID or (chat_id, msg_id) in VIDEO_INDEXED_SPLIT_MSGS:
+                        if _st.has_video_item(iid) or _st.has_video_msg_ref(chat_id, msg_id):
                             continue
                         item = await _v_parse_video_message(
                             message, chat_id, topic_id=matched_src.get("topic_id"),
@@ -4718,9 +4588,6 @@ async def _v_live_flush_worker():
                             continue
                         if item.get("zip_parts"):
                             await _v_purge_stale_split_docs(chat_id, item["msg_id"], item["zip_parts"])
-                        VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v["id"] != item["id"]]
-                        VIDEO_INDEX.insert(0, item)
-                        VIDEO_BY_ID[item["id"]] = item
                         upsert_items.append(_v_strip_internal(item))
                         if msg_id > int(matched_src.get("highest_msg_id") or 0):
                             matched_src["highest_msg_id"] = msg_id
@@ -4882,17 +4749,17 @@ async def _boot_single_video_tenant(uid: int):
         _v_refresh_source_chat_set()
         return
 
-    stored = await db.get_all_video_items()
-    stored_subs = await db.get_all_video_subtitles()
-    if stored_subs:
-        VIDEO_SUBTITLES[:] = stored_subs
-    if stored or stored_subs:
-        VIDEO_INDEX[:] = stored
-        await asyncio.to_thread(_v_sync_memory_structures)
+    try:
+        v_cnt, s_cnt = await _video_ensure_sqlite_hydrated(uid, cfg)
+    except Exception:
+        VIDEO_STATE["ready"] = False
+        return
+
+    if v_cnt > 0:
         await _v_consolidate_existing_splits()
-        for s in cfg.get("sources", []):
-            _v_recalc_source_counts(s)
-        logger.info(f"🎬 [VideoAddon] User {uid} loaded {len(VIDEO_INDEX)} video(s) & {len(VIDEO_SUBTITLES)} subtitle(s).")
+    for s in cfg.get("sources", []):
+        _v_recalc_source_counts(s)
+    logger.info(f"🎬 [VideoAddon] User {uid} ready on SQLite disk index ({v_cnt} video(s), {s_cnt} subtitle(s), tier={_V_RAM_TIER}).")
 
     _v_refresh_source_chat_set()
     VIDEO_STATE["ready"] = True
@@ -4906,6 +4773,41 @@ async def _boot_single_video_tenant(uid: int):
     create_tenant_task(uid, _v_repair_existing_part_videos())
     if cfg.get("scan_wanted"):
         create_tenant_task(uid, _auto_resume_video_scan(cfg.get("scan_target_key")))
+
+
+async def _video_ensure_sqlite_hydrated(uid: int, cfg: dict, force: bool = False) -> tuple:
+    store = sqlite_cache.get(uid)
+    if not force and store.get_meta("video_synced") == "1":
+        v_tot = store.count_video()[0]
+        s_tot = store.count_video_subtitles()
+        if v_tot > 0 or await db.count_video_items(user_id=uid) == 0:
+            return v_tot, s_tot
+
+    src_maps = _video_source_maps(cfg)
+    await asyncio.to_thread(store.clear_video)
+    await asyncio.to_thread(store.clear_video_subtitles)
+    v_loaded, s_loaded = 0, 0
+    for attempt in range(1, 4):
+        try:
+            async for batch in db.iter_video_items_batches(user_id=uid, page_size=2000):
+                await asyncio.to_thread(store.upsert_video_items, batch, src_maps)
+                v_loaded += len(batch)
+            async for sbatch in db.iter_video_subtitles_batches(user_id=uid, page_size=2000):
+                await asyncio.to_thread(store.upsert_video_subtitles, sbatch)
+                s_loaded += len(sbatch)
+            store.set_meta("video_synced", "1")
+            _v_trim_ram()
+            return v_loaded, s_loaded
+        except Exception as exc:
+            logger.warning(f"⚠️ [VideoAddon] User {uid} SQLite sync failed ({attempt}/3): {exc}")
+            if attempt < 3:
+                await asyncio.sleep(3 * attempt)
+                await asyncio.to_thread(store.clear_video)
+                await asyncio.to_thread(store.clear_video_subtitles)
+                v_loaded, s_loaded = 0, 0
+            else:
+                raise
+    return v_loaded, s_loaded
 
 
 async def ensure_video_tenant_loaded(uid: int):
@@ -4923,8 +4825,7 @@ async def reload_user_video_state(uid: int):
     tok = set_tenant_uid(uid)
     try:
         VIDEO_STATE["loaded"] = False
-        VIDEO_INDEX.clear()
-        VIDEO_SUBTITLES.clear()
+        sqlite_cache.get(uid).set_meta("video_synced", "0")
         await _boot_single_video_tenant(uid)
     finally:
         reset_tenant_uid(tok)
@@ -4947,9 +4848,9 @@ async def unload_user_video_state(uid: int):
         VIDEO_SOURCE_CHAT_IDS.clear()
         VIDEO_SOURCE_CHAT_IDS.update(_VIDEO_CHAT_TENANTS.keys())
         clear_tenant_proxies(uid, group="stremio")
+        sqlite_cache.close_user(uid)
     finally:
         reset_tenant_uid(tok)
-
 
 async def init_video_addon_service(user_id=None):
     target_uids = [int(user_id)] if user_id is not None else await db.get_all_tenant_boot_uids()
@@ -5196,59 +5097,77 @@ def _v_item_auto_tags(item: dict) -> set:
 def _v_build_catalogs_list():
     cfg = VIDEO_STATE.get("config") or {}
     addon_name = (cfg.get("addon_name") or "Destiny TG").strip()
-    genres = sorted({g for v in VIDEO_INDEX for g in (v.get("genres") or []) if g})[:30]
-    base_extra = [{"name": "search", "isRequired": False}, {"name": "skip", "isRequired": False}]
-    extra_g = base_extra + ([{"name": "genre", "isRequired": False, "options": genres}] if genres else [])
-
     gd_cfg = (globals().get("GDRIVE_STATE") or {}).get("config") or {}
     gd_enabled = bool(gd_cfg.get("enabled", True))
     gd_sep = gd_enabled and bool(gd_cfg.get("show_separate_catalogs", True))
     gd_prefix = (gd_cfg.get("catalog_prefix") or "GDrive").strip()
+    auto_en = bool(cfg.get("auto_catalogs_enabled", True))
 
-    tg_items = [v for v in VIDEO_INDEX if v.get("provider") != "gdrive"] if gd_sep else list(VIDEO_INDEX)
-    gd_items = [v for v in VIDEO_INDEX if v.get("provider") == "gdrive"] if gd_sep else []
+    genres_set, gd_genres_set = set(), set()
+    has_any = False
+    tg_flags = {"movie": False, "series": False, "anime": False, "anime_mov": False, "asian": False}
+    gd_flags = {"movie": False, "series": False, "anime": False, "anime_mov": False, "asian": False}
+    populated_m, populated_s = set(), set()
 
-    has_movies = any(v.get("media_type") == "movie" for v in tg_items)
-    has_series = any(v.get("media_type") == "series" for v in tg_items)
-    has_anime = any(v.get("media_type") == "anime" and not v.get("is_anime_movie") for v in tg_items)
-    has_anime_mov = any(v.get("media_type") == "anime" and v.get("is_anime_movie") for v in tg_items)
-    has_asian = any(v.get("media_type") == "asian_drama" for v in tg_items)
+    for v in _video_store().iter_video_items(batch_size=1000):
+        is_gd = (v.get("provider") == "gdrive")
+        if is_gd and not gd_enabled:
+            continue
+        has_any = True
+        mtype = (v.get("media_type") or "movie").lower()
+        is_ani_mov = bool(v.get("is_anime_movie"))
+        for g in (v.get("genres") or []):
+            if g:
+                genres_set.add(g)
+                if gd_sep and is_gd:
+                    gd_genres_set.add(g)
+        target_f = gd_flags if (gd_sep and is_gd) else tg_flags
+        if mtype == "movie":
+            target_f["movie"] = True
+        elif mtype == "series":
+            target_f["series"] = True
+        elif mtype == "anime":
+            target_f["anime_mov" if is_ani_mov else "anime"] = True
+        elif mtype == "asian_drama":
+            target_f["asian"] = True
+        if auto_en:
+            is_mov = (mtype == "movie") or is_ani_mov
+            for t in _v_item_auto_tags(v):
+                (populated_m if is_mov else populated_s).add(t)
 
+    genres = sorted(genres_set)[:30]
+    base_extra = [{"name": "search", "isRequired": False}, {"name": "skip", "isRequired": False}]
+    extra_g = base_extra + ([{"name": "genre", "isRequired": False, "options": genres}] if genres else [])
     tg_label = f"{addon_name} Telegram"
     gd_label = f"{addon_name} {gd_prefix}"
 
     catalogs = []
-    if has_movies or not VIDEO_INDEX:
+    if tg_flags["movie"] or not has_any:
         catalogs.append({"type": "movie", "id": "destiny_movies", "name": f"{tg_label} Movies", "extra": extra_g})
-    if has_series or not VIDEO_INDEX:
+    if tg_flags["series"] or not has_any:
         catalogs.append({"type": "series", "id": "destiny_series", "name": f"{tg_label} Series", "extra": extra_g})
-    if has_anime:
+    if tg_flags["anime"]:
         catalogs.append({"type": "series", "id": "destiny_anime", "name": f"{tg_label} Anime", "extra": extra_g})
-    if has_anime_mov:
+    if tg_flags["anime_mov"]:
         catalogs.append({"type": "movie", "id": "destiny_anime_movies", "name": f"{tg_label} Anime Movies", "extra": base_extra})
-    if has_asian:
+    if tg_flags["asian"]:
         catalogs.append({"type": "series", "id": "destiny_asian_dramas", "name": f"{tg_label} Asian Dramas", "extra": extra_g})
 
-    if gd_items:
-        gd_genres = sorted({g for v in gd_items for g in (v.get("genres") or []) if g})[:30]
+    if gd_sep and any(gd_flags.values()):
+        gd_genres = sorted(gd_genres_set)[:30]
         gd_extra_g = base_extra + ([{"name": "genre", "isRequired": False, "options": gd_genres}] if gd_genres else [])
-        if any(v.get("media_type") == "movie" for v in gd_items):
+        if gd_flags["movie"]:
             catalogs.append({"type": "movie", "id": "gdrive_movies", "name": f"{gd_label} Movies", "extra": gd_extra_g})
-        if any(v.get("media_type") == "series" for v in gd_items):
+        if gd_flags["series"]:
             catalogs.append({"type": "series", "id": "gdrive_series", "name": f"{gd_label} Series", "extra": gd_extra_g})
-        if any(v.get("media_type") == "anime" and not v.get("is_anime_movie") for v in gd_items):
+        if gd_flags["anime"]:
             catalogs.append({"type": "series", "id": "gdrive_anime", "name": f"{gd_label} Anime", "extra": gd_extra_g})
-        if any(v.get("media_type") == "anime" and v.get("is_anime_movie") for v in gd_items):
+        if gd_flags["anime_mov"]:
             catalogs.append({"type": "movie", "id": "gdrive_anime_movies", "name": f"{gd_label} Anime Movies", "extra": base_extra})
-        if any(v.get("media_type") == "asian_drama" for v in gd_items):
+        if gd_flags["asian"]:
             catalogs.append({"type": "series", "id": "gdrive_asian_dramas", "name": f"{gd_label} Asian Dramas", "extra": gd_extra_g})
 
-    if cfg.get("auto_catalogs_enabled", True) and VIDEO_INDEX:
-        populated_m, populated_s = set(), set()
-        for it in VIDEO_INDEX:
-            is_mov = (it.get("media_type") == "movie") or bool(it.get("is_anime_movie"))
-            for t in _v_item_auto_tags(it):
-                (populated_m if is_mov else populated_s).add(t)
+    if auto_en and has_any:
         for cid, label in _V_AUTO_CAT_DEFS:
             if cid in populated_m:
                 catalogs.append({"type": "movie", "id": f"{cid}_m", "name": f"{label} Movies", "extra": base_extra})
@@ -5275,8 +5194,9 @@ async def _v_manifest_handler(request):
     except Exception:
         pass
 
-    tg_cnt = sum(1 for v in VIDEO_INDEX if v.get("provider") != "gdrive")
-    gd_cnt = len(VIDEO_INDEX) - tg_cnt
+    st_counts = _video_store().video_dashboard_stats()
+    gd_cnt = st_counts["gdrive"]
+    tg_cnt = st_counts["total"] - gd_cnt
     desc_parts = [f"{tg_cnt} Telegram"]
     if gd_cnt > 0:
         desc_parts.append(f"{gd_cnt} Google Drive")
@@ -5320,7 +5240,7 @@ def _v_group_catalog_entries(cat_id: str):
     gd_cfg = (globals().get("GDRIVE_STATE") or {}).get("config") or {}
     gd_sep = bool(gd_cfg.get("enabled", True)) and bool(gd_cfg.get("show_separate_catalogs", True))
     groups = OrderedDict()
-    for item in VIDEO_INDEX:
+    for item in _video_store().iter_video_items(batch_size=1000):
         is_gd = item.get("provider") == "gdrive"
         if is_gd and not gd_cfg.get("enabled", True):
             continue
@@ -6160,34 +6080,32 @@ async def _v_m3u_handler(request):
     if not _video_check_secret(request):
         return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
     base = _video_base_url(request)
-    lines = ["#EXTM3U"]
-    ordered = sorted(
-        VIDEO_INDEX,
-        key=lambda v: (
-            str(v.get("sourceFolder") or "").lower(),
-            str(v.get("media_type") or ""),
-            str(v.get("title") or "").lower(),
-            int(v.get("season") or 0),
-            int(v.get("episode") or 0),
-            int(v.get("segment_part") or 0),
-        ),
+    store = _video_store()
+    resp = web.StreamResponse(
+        status=200,
+        headers=_v_cors_headers({
+            "Content-Type": "audio/x-mpegurl; charset=utf-8",
+            "Content-Disposition": 'inline; filename="destiny_cinema.m3u"',
+        }),
     )
-    for v in ordered:
+    await resp.prepare(request)
+    await resp.write(b"#EXTM3U\n")
+    buf = []
+    for v in store.iter_video_items_m3u(batch_size=1000):
         grp = f"{v.get('sourceFolder') or 'Cinema'} / {(v.get('media_type') or 'movie').title()}"
         logo = f' tvg-logo="{v["poster"]}"' if v.get("poster") else ""
         ep_tag = f" S{int(v['season']):02d}E{int(v['episode']):02d}" if (v.get("season") and v.get("episode")) else ""
         part_tag = f" - Part {int(v['segment_part'])}" if v.get("segment_part") else ""
         label = f"{v.get('title') or v.get('clean_title')}{ep_tag}{part_tag} [{v.get('resolution') or 'HD'}]"
         safe_fn = quote(v.get("_dav_filename") or v.get("fileName") or f"{v['id']}.mkv", safe="-_.~(),'!+;=@")
-        lines.append(f'#EXTINF:-1{logo} group-title="{grp}",{label}')
-        lines.append(f"{base}/video/{v['id']}/{safe_fn}")
-    return web.Response(
-        text="\n".join(lines),
-        content_type="audio/x-mpegurl",
-        charset="utf-8",
-        headers=_v_cors_headers({"Content-Disposition": 'inline; filename="destiny_cinema.m3u"'}),
-    )
-
+        buf.append(f'#EXTINF:-1{logo} group-title="{grp}",{label}\n{base}/video/{v["id"]}/{safe_fn}\n')
+        if len(buf) >= 250:
+            await resp.write("".join(buf).encode("utf-8"))
+            buf.clear()
+    if buf:
+        await resp.write("".join(buf).encode("utf-8"))
+    await resp.write_eof()
+    return resp
 
 # ------------------------------------------------------------------------------
 # WebDAV Server (/stremio/{secret}/dav/ and /stremio/dav/)
@@ -6259,16 +6177,18 @@ async def _v_webdav_handler(request):
     subpath = unquote(request.match_info.get("subpath", "")).strip("/")
     depth = request.headers.get("Depth", "1")
 
+    store = _video_store()
     if method == "PROPFIND":
         def _build_v_dav_xml():
             is_inf = depth.lower() == "infinity"
             parts = ['<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n']
 
-            def _walk(node, cur_segs, recursive):
-                if isinstance(node, list):
-                    if node and node[0].get("matched"):
-                        nfo_name = "movie.nfo" if ((node[0].get("media_type") == "movie") or node[0].get("is_anime_movie")) else "tvshow.nfo"
-                        nfo_sz = len(_v_build_nfo_bytes(node[0]))
+            def _emit_dir_children(segs_lower, cur_segs, recursive):
+                _, child_dirs, leaf_items = store.video_dav_list_dir(segs_lower)
+                if leaf_items is not None:
+                    if leaf_items and leaf_items[0].get("matched"):
+                        nfo_name = "movie.nfo" if ((leaf_items[0].get("media_type") == "movie") or leaf_items[0].get("is_anime_movie")) else "tvshow.nfo"
+                        nfo_sz = len(_v_build_nfo_bytes(leaf_items[0]))
                         parts.append(
                             f"  <D:response><D:href>{_v_dav_href(base_prefix, *cur_segs, nfo_name)}</D:href><D:propstat><D:prop>"
                             f"<D:resourcetype/><D:displayname>{nfo_name}</D:displayname>"
@@ -6276,37 +6196,34 @@ async def _v_webdav_handler(request):
                             f"<D:getcontenttype>text/xml; charset=utf-8</D:getcontenttype>"
                             f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
                         )
-                    for it in sorted(node, key=lambda x: (int(x.get("segment_part") or 0), str(x.get("_dav_filename") or "").lower())):
+                    for it in sorted(leaf_items, key=lambda x: (int(x.get("segment_part") or 0), str(x.get("_dav_filename") or "").lower())):
                         fn = it.get("_dav_filename") or it.get("fileName") or f"{it['id']}.mkv"
                         parts.append(_v_dav_file_xml(_v_dav_href(base_prefix, *cur_segs, fn), fn, it))
-                elif isinstance(node, dict):
-                    for k in sorted(node.keys(), key=str.lower):
+                elif child_dirs:
+                    for k in child_dirs:
                         nxt_segs = cur_segs + (k,)
                         parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *nxt_segs, is_dir=True), k))
                         if recursive:
-                            _walk(node[k], nxt_segs, True)
+                            _emit_dir_children(segs_lower + [k.lower()], nxt_segs, True)
 
             if not subpath:
                 parts.append(_v_dav_col_xml(f"{base_prefix}/", "DestinyCinema Library"))
                 if depth != "0":
-                    _walk(VIDEO_WEBDAV_TREE, (), is_inf)
+                    _emit_dir_children([], (), is_inf)
                 parts.append("</D:multistatus>")
                 return 207, "".join(parts)
 
-            norm_sub = "/".join(s.strip().lower() for s in subpath.split("/") if s)
-            dir_tuple = VIDEO_WEBDAV_DIR_LOOKUP.get(norm_sub)
-            if dir_tuple:
-                node = VIDEO_WEBDAV_TREE
-                for seg in dir_tuple:
-                    node = node.get(seg, {})
+            segs_lower = [s.strip().lower() for s in subpath.split("/") if s]
+            dir_tuple, _, _ = store.video_dav_list_dir(segs_lower)
+            if dir_tuple is not None:
                 parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *dir_tuple, is_dir=True), dir_tuple[-1]))
                 if depth != "0":
-                    _walk(node, dir_tuple, is_inf)
+                    _emit_dir_children(segs_lower, dir_tuple, is_inf)
                 parts.append("</D:multistatus>")
                 return 207, "".join(parts)
 
-            iid = VIDEO_WEBDAV_MAP.get(norm_sub) or VIDEO_WEBDAV_MAP.get(norm_sub.split("/")[-1])
-            item = VIDEO_BY_ID.get(iid) if iid else None
+            iid = store.video_dav_resolve_item_id(segs_lower)
+            item = store.get_video_item(iid) if iid else None
             if not item:
                 return 404, "Not found"
             fn = item.get("_dav_filename") or item.get("fileName") or f"{item['id']}.mkv"
@@ -6321,23 +6238,19 @@ async def _v_webdav_handler(request):
 
     if method in ("GET", "HEAD"):
         if not subpath:
-            return web.Response(status=200, text="" if method == "HEAD" else f"DestinyCinema WebDAV active ({len(VIDEO_INDEX)} videos).", headers=_v_cors_headers())
-        norm_sub = "/".join(s.strip().lower() for s in subpath.split("/") if s)
-        if norm_sub.endswith(("/movie.nfo", "/tvshow.nfo")):
-            parent_key = norm_sub.rsplit("/", 1)[0]
-            dt = VIDEO_WEBDAV_DIR_LOOKUP.get(parent_key)
-            if dt:
-                node = VIDEO_WEBDAV_TREE
-                for seg in dt:
-                    node = node.get(seg, {})
-                if isinstance(node, list) and node:
-                    nfo_b = _v_build_nfo_bytes(node[0])
-                    return web.Response(
-                        body=b"" if method == "HEAD" else nfo_b,
-                        headers=_v_cors_headers({"Content-Type": "text/xml; charset=utf-8", "Content-Length": str(len(nfo_b))}),
-                    )
-        iid = VIDEO_WEBDAV_MAP.get(norm_sub) or VIDEO_WEBDAV_MAP.get(norm_sub.split("/")[-1])
-        if not iid or iid not in VIDEO_BY_ID:
+            tot = store.count_video()[0]
+            return web.Response(status=200, text="" if method == "HEAD" else f"DestinyCinema WebDAV active ({tot} videos).", headers=_v_cors_headers())
+        segs_lower = [s.strip().lower() for s in subpath.split("/") if s]
+        if segs_lower and segs_lower[-1] in ("movie.nfo", "tvshow.nfo") and len(segs_lower) == 5:
+            _, _, leaf_items = store.video_dav_list_dir(segs_lower[:-1])
+            if leaf_items:
+                nfo_b = _v_build_nfo_bytes(leaf_items[0])
+                return web.Response(
+                    body=b"" if method == "HEAD" else nfo_b,
+                    headers=_v_cors_headers({"Content-Type": "text/xml; charset=utf-8", "Content-Length": str(len(nfo_b))}),
+                )
+        iid = store.video_dav_resolve_item_id(segs_lower)
+        if not iid or not store.has_video_item(iid):
             return web.Response(status=404, text="File not found", headers=_v_cors_headers())
         return await _v_stream_video(iid, request)
 
@@ -6373,7 +6286,10 @@ async def _api_video_get_config(request):
         cfg["url_secret"] = secrets.token_hex(6)
         VIDEO_STATE["config"] = cfg
     cfg.setdefault("sources", [])
-    if VIDEO_INDEX:
+    store = _video_store(uid)
+    vstats = store.video_dashboard_stats()
+    sub_cnt = store.count_video_subtitles()
+    if vstats["total"] > 0:
         for s in cfg["sources"]:
             _v_recalc_source_counts(s)
     base = _video_base_url(request)
@@ -6403,7 +6319,7 @@ async def _api_video_get_config(request):
         "auto_scan_new": bool(cfg.get("auto_scan_new", False)),
         "stream_formatter": cfg.get("stream_formatter") or "gdrive",
         "auto_catalogs_enabled": bool(cfg.get("auto_catalogs_enabled", True)),
-        "subtitles_count": len(VIDEO_SUBTITLES),
+        "subtitles_count": sub_cnt,
         "nuvio_collection_url": f"{base}/nuvio-collection.json",
         "sources": cfg.get("sources", []),
         "ready": VIDEO_STATE["ready"],
@@ -6412,14 +6328,14 @@ async def _api_video_get_config(request):
         "active_source_title": VIDEO_STATE["active_source_title"],
         "current_item": VIDEO_STATE.get("current_item", ""),
         "flood_wait_sec": max(0, int(VIDEO_STATE.get("flood_wait_until", 0.0) - time.time())),
-        "total_videos": len(VIDEO_INDEX),
-        "gdrive_count": sum(1 for v in VIDEO_INDEX if v.get("provider") == "gdrive"),
-        "movies_count": sum(1 for v in VIDEO_INDEX if v.get("media_type") == "movie"),
-        "series_count": sum(1 for v in VIDEO_INDEX if v.get("media_type") == "series"),
-        "anime_count": sum(1 for v in VIDEO_INDEX if v.get("media_type") == "anime"),
-        "asian_dramas_count": sum(1 for v in VIDEO_INDEX if v.get("media_type") == "asian_drama"),
-        "matched_count": sum(1 for v in VIDEO_INDEX if v.get("matched")),
-        "unmatched_count": sum(1 for v in VIDEO_INDEX if not v.get("matched")),
+        "total_videos": vstats["total"],
+        "gdrive_count": vstats["gdrive"],
+        "movies_count": vstats["movies"],
+        "series_count": vstats["series"],
+        "anime_count": vstats["anime"],
+        "asian_dramas_count": vstats["asian_dramas"],
+        "matched_count": vstats["matched"],
+        "unmatched_count": vstats["unmatched"],
         "stream_bots_count": len(USER_STREAM_BOTS.get(owner_id, [])),
         "manifest_url": manifest_url,
         "stremio_install_url": stremio_install_url,
@@ -6518,19 +6434,7 @@ async def _api_video_save_settings(request):
     VIDEO_STATE["ready"] = bool(cfg["enabled"])
 
     if cfg["enabled"]:
-        need_sync = False
-        if not VIDEO_INDEX:
-            stored = await db.get_all_video_items()
-            if stored:
-                VIDEO_INDEX[:] = stored
-                need_sync = True
-        if not VIDEO_SUBTITLES:
-            stored_subs = await db.get_all_video_subtitles()
-            if stored_subs:
-                VIDEO_SUBTITLES[:] = stored_subs
-                need_sync = True
-        if need_sync:
-            await _v_sync_memory_async()
+        await _video_ensure_sqlite_hydrated(int(uid), cfg)
         _v_refresh_source_chat_set()
         await _v_bind_listeners()
     else:
@@ -6542,12 +6446,6 @@ async def _api_video_save_settings(request):
         VIDEO_HEAD_CACHE.clear()
         VIDEO_TAIL_CACHE.clear()
         VIDEO_SUB_BYTES_CACHE.clear()
-        VIDEO_INDEX.clear()
-        VIDEO_BY_ID.clear()
-        VIDEO_BY_CANONICAL.clear()
-        VIDEO_SUBTITLES.clear()
-        VIDEO_SUB_BY_ID.clear()
-        VIDEO_SUBS_BY_CANONICAL.clear()
 
     return web.json_response({"status": "success", "message": "Cinema / Stremio settings saved!"})
 
@@ -6625,13 +6523,10 @@ async def _api_video_remove_source(request):
     _v_refresh_source_chat_set()
 
     if delete_items and key:
-        for v in [x for x in VIDEO_INDEX if x.get("source_key") == key]:
-            VIDEO_FAST_START_CACHE.delete(v["id"])
-            VIDEO_HEAD_CACHE.delete(v["id"])
-            VIDEO_TAIL_CACHE.delete(v["id"])
-        VIDEO_INDEX[:] = [x for x in VIDEO_INDEX if x.get("source_key") != key]
-        VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s.get("source_key") != key]
-        await _v_sync_memory_async()
+        VIDEO_FAST_START_CACHE.clear()
+        VIDEO_HEAD_CACHE.clear()
+        VIDEO_TAIL_CACHE.clear()
+        VIDEO_SUB_BYTES_CACHE.clear()
         await db.delete_video_items_by_source(key)
         await db.delete_video_subtitles_by_source(key)
 
@@ -6667,25 +6562,40 @@ async def _api_video_backup_download(request):
         return web.Response(status=403, text="Stremio / Cinema server is restricted on your account.")
     await ensure_video_tenant_loaded(uid)
     cfg = VIDEO_STATE.get("config") or await db.get_video_addon_config()
-    raw_items = VIDEO_INDEX if VIDEO_INDEX else await db.get_all_video_items()
     meta_cache_docs = await db.get_all_video_meta_cache()
-    raw_subs = VIDEO_SUBTITLES if VIDEO_SUBTITLES else await db.get_all_video_subtitles()
-    payload = {
-        "schema_version": 3,
-        "exported_at": int(time.time()),
-        "config": cfg,
-        "items": [_v_strip_internal(i) for i in raw_items],
-        "subtitles": [_v_strip_internal(s) for s in raw_subs],
-        "meta_cache": meta_cache_docs,
-    }
-    gz_bytes = await asyncio.to_thread(lambda: gzip.compress(json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+    store = _video_store(uid)
+
+    def _build_gz():
+        buf = io.BytesIO()
+        with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=3) as gz:
+            gz.write(f'{{"schema_version":3,"exported_at":{int(time.time())},"config":'.encode("utf-8"))
+            gz.write(json.dumps(cfg, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            gz.write(b',"items":[')
+            first = True
+            for raw_j in store.iter_raw_json("video_items", batch_size=1000):
+                if not first:
+                    gz.write(b",")
+                first = False
+                gz.write(raw_j.encode("utf-8"))
+            gz.write(b'],"subtitles":[')
+            first = True
+            for raw_j in store.iter_raw_json("video_subtitles", batch_size=1000):
+                if not first:
+                    gz.write(b",")
+                first = False
+                gz.write(raw_j.encode("utf-8"))
+            gz.write(b'],"meta_cache":')
+            gz.write(json.dumps(meta_cache_docs, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            gz.write(b"}")
+        return buf.getvalue()
+
+    gz_bytes = await asyncio.to_thread(_build_gz)
     stamp = _v_dt.now().strftime("%Y%m%d_%H%M")
     return web.Response(
         body=gz_bytes,
         content_type="application/gzip",
         headers={"Content-Disposition": f'attachment; filename="destiny_cinema_backup_{stamp}.json.gz"'},
     )
-
 
 async def _api_video_backup_restore(request):
     uid = request["authenticated_user_id"]
@@ -6731,8 +6641,7 @@ async def _api_video_backup_restore(request):
         await db.clear_video_items()
         for i in range(0, len(clean), 500):
             await db.bulk_upsert_video_items(clean[i:i + 500])
-        VIDEO_INDEX[:] = clean
-        await _v_sync_memory_async()
+        _video_store(uid).set_meta("video_synced", "1")
         for s in (VIDEO_STATE.get("config") or {}).get("sources", []):
             _v_recalc_source_counts(s)
         await _video_save_config_safe()
@@ -6760,10 +6669,8 @@ async def _api_video_backup_restore(request):
             await db.clear_video_subtitles()
             for i in range(0, len(clean_subs), 500):
                 await db.bulk_upsert_video_subtitles(clean_subs[i:i + 500])
-            VIDEO_SUBTITLES[:] = clean_subs
-            await _v_sync_memory_async()
 
-    return web.json_response({"status": "success", "message": f"Restored {len(clean)} video item(s) & {len(VIDEO_SUBTITLES)} subtitle(s) into MongoDB!"})
+    return web.json_response({"status": "success", "message": f"Restored {len(clean)} video item(s) & {_video_store(uid).count_video_subtitles()} subtitle(s) into MongoDB!"})
 
 async def _resolve_video_request_uid(request):
     if request.path.startswith(("/api/video/", "/api/gdrive/", "/api/http-index/")):
