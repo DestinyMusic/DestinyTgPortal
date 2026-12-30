@@ -1232,6 +1232,9 @@ async def _gd_sync_single_account(account: dict):
 async def run_gdrive_sync(account_id: str = None) -> dict:
     if GDRIVE_STATE["syncing"]:
         return {"status": "already_syncing", "message": "Google Drive sync is already running."}
+    eff_uid = get_current_tenant_uid() or int((globals().get("VIDEO_STATE") or {}).get("owner_user_id") or 0)
+    if eff_uid and callable(globals().get("ensure_video_tenant_loaded")):
+        await ensure_video_tenant_loaded(eff_uid)
     GDRIVE_STATE["syncing"] = True
     try:
         accounts = await db.get_all_gdrive_accounts()
@@ -1588,6 +1591,13 @@ async def gdrive_handle_video_redirect(item: dict, request):
                             if ob:
                                 w = ob[:rem]; await resp.write(w); rem -= len(w)
                             ob = await asyncio.to_thread(dec.decompress, dec.unconsumed_tail, 512 * 1024) if (dec.unconsumed_tail and rem > 0) else b""
+                    if rem > 0:
+                        tail = await asyncio.to_thread(dec.flush)
+                        if tail:
+                            if to_skip > 0:
+                                tail = tail[to_skip:]
+                            if tail:
+                                await resp.write(tail[:rem])
             else:
                 async for ch in _gd_stream_parts(zip_offset + start, bytes_needed):
                     await resp.write(ch)
@@ -1756,10 +1766,12 @@ async def _api_gdrive_status(request):
     GDRIVE_STATE["config"] = cfg
     accounts = await db.get_all_gdrive_accounts()
     _vstore = _video_store(uid)
+    live_counts, gd_stats = await asyncio.to_thread(
+        lambda: ({a["id"]: _vstore.count_video(f"gdrive:{a['id']}")[0] for a in accounts}, _vstore.gdrive_video_stats())
+    )
     safe_accounts = []
     for a in accounts:
-        skey = f"gdrive:{a['id']}"
-        live_count = _vstore.count_video(skey)[0]
+        live_count = live_counts.get(a["id"], 0)
         safe_accounts.append({
             "id": a["id"],
             "label": a.get("label") or a["id"],
@@ -1777,8 +1789,6 @@ async def _api_gdrive_status(request):
             "last_error": str(a.get("last_error") or ""),
             "download_pickle_url": f"/api/gdrive/accounts/{a['id']}/download-pickle",
         })
-
-    gd_stats = _vstore.gdrive_video_stats()
     return web.json_response({
         "status": "success",
         "config": cfg,
@@ -2117,6 +2127,8 @@ async def _api_gdrive_delete_account(request):
         await stop_gdrive_sync()
     ok = await db.delete_gdrive_account(acc_id)
     _GD_TOKEN_CACHE.pop(acc_id, None)
+    if "VIDEO_SUB_BYTES_CACHE" in globals():
+        VIDEO_SUB_BYTES_CACHE.clear()
     if not ok:
         return web.json_response({"status": "error", "message": "Account not found."}, status=404)
     return web.json_response({"status": "success", "message": "Google Drive account & its catalog items removed."})
