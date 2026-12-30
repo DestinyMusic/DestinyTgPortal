@@ -10,12 +10,24 @@ import datetime
 import gzip
 import io
 import json
+import os
+import tempfile
 import time
 
 _BACKUP_USER_LOCKS = {}
+_BACKUP_LIVE_STATE = {}
 _BACKUP_TAG = "#DestinyBackup"
 _BACKUP_VALID_SCOPES = ("stremio", "music", "gdrive", "http_index", "watchers")
 
+
+def get_user_backup_live_state(user_id: int) -> dict:
+    st = _BACKUP_LIVE_STATE.get(int(user_id)) or {}
+    return {
+        "running": bool(st.get("running", False)),
+        "phase": str(st.get("phase") or ""),
+        "started_at": float(st.get("started_at") or 0.0),
+        "error": str(st.get("error") or ""),
+    }
 
 def _backup_lock(user_id: int) -> asyncio.Lock:
     uid = int(user_id)
@@ -49,10 +61,11 @@ def _backup_json_hook(d: dict):
     return d
 
 
-async def build_user_backup_snapshot(user_id: int, scopes=None) -> tuple:
+async def build_user_backup_file(user_id: int, scopes=None) -> tuple:
     """
-    Exports selected per-user collections from the user's Multi-MongoDB pools & Core DB
-    into a gzipped JSON payload. Returns (gz_bytes, summary_dict).
+    Streams selected per-user collections directly into a temp .json.gz file on disk
+    (using local SQLite when synced, avoiding Atlas re-pulls and RAM spikes).
+    Returns (tmp_path, summary_dict). Caller must remove tmp_path.
     """
     uid = int(user_id)
     req_scopes = [s for s in (scopes or _BACKUP_VALID_SCOPES) if s in _BACKUP_VALID_SCOPES]
@@ -60,14 +73,6 @@ async def build_user_backup_snapshot(user_id: int, scopes=None) -> tuple:
         req_scopes = list(_BACKUP_VALID_SCOPES)
 
     now_dt = datetime.datetime.now()
-    payload = {
-        "schema_version": 1,
-        "user_id": uid,
-        "created_at": now_dt.isoformat(),
-        "created_ts": time.time(),
-        "scopes": req_scopes,
-        "data": {},
-    }
     counts = {
         "video_items": 0,
         "video_subtitles": 0,
@@ -77,67 +82,156 @@ async def build_user_backup_snapshot(user_id: int, scopes=None) -> tuple:
         "http_index_sources": 0,
         "watchers": 0,
     }
+    store = sqlite_cache.get(uid) if "sqlite_cache" in globals() else None
 
-    if "stremio" in req_scopes:
-        v_cfg = await db.get_video_addon_config(user_id=uid)
-        v_items = await db.get_all_video_items(user_id=uid)
-        v_subs = await db.get_all_video_subtitles(user_id=uid)
-        v_meta = await db.get_all_video_meta_cache(user_id=uid)
-        payload["data"]["stremio"] = {
-            "config": v_cfg,
-            "video_items": v_items,
-            "video_subtitles": v_subs,
-            "video_meta_cache": v_meta,
-        }
-        counts["video_items"] = len(v_items)
-        counts["video_subtitles"] = len(v_subs)
-        counts["video_meta_cache"] = len(v_meta)
+    v_cfg = await db.get_video_addon_config(user_id=uid) if "stremio" in req_scopes else None
+    v_meta = await db.get_all_video_meta_cache(user_id=uid) if "stremio" in req_scopes else []
+    m_cfg = await db.get_music_addon_config(user_id=uid) if "music" in req_scopes else None
+    gd_cfg = await db.get_gdrive_addon_config(user_id=uid) if "gdrive" in req_scopes else None
+    gd_accs = await db.get_all_gdrive_accounts(include_pickle=True, user_id=uid) if "gdrive" in req_scopes else []
+    hi_cfg = await db.get_http_index_config(user_id=uid) if "http_index" in req_scopes else None
 
-    if "music" in req_scopes:
-        m_cfg = await db.get_music_addon_config(user_id=uid)
-        m_tracks = await db.get_all_music_tracks(user_id=uid)
-        payload["data"]["music"] = {
-            "config": m_cfg,
-            "music_tracks": m_tracks,
-        }
-        counts["music_tracks"] = len(m_tracks)
-
-    if "gdrive" in req_scopes:
-        gd_cfg = await db.get_gdrive_addon_config(user_id=uid)
-        gd_accs = await db.get_all_gdrive_accounts(include_pickle=True, user_id=uid)
-        payload["data"]["gdrive"] = {
-            "config": gd_cfg,
-            "accounts": gd_accs,
-        }
-        counts["gdrive_accounts"] = len(gd_accs)
-
-    if "http_index" in req_scopes:
-        hi_cfg = await db.get_http_index_config(user_id=uid)
-        payload["data"]["http_index"] = hi_cfg
-        counts["http_index_sources"] = len(hi_cfg.get("sources") or [])
-
+    watchers_list = []
     if "watchers" in req_scopes:
-        watchers_list = []
         cursor = await db.get_user_watchers(uid)
         async for w in cursor:
-            w_clean = {k: v for k, v in w.items() if k != "_id"}
-            watchers_list.append(w_clean)
-        payload["data"]["watchers"] = watchers_list
-        counts["watchers"] = len(watchers_list)
+            watchers_list.append({k: v for k, v in w.items() if k != "_id"})
 
-    def _compress_sync(obj: dict) -> bytes:
-        raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=_backup_json_default).encode("utf-8")
-        return gzip.compress(raw, compresslevel=6)
+    use_sql_v = bool(store and store.get_meta("video_synced") == "1")
+    use_sql_m = bool(store and store.get_meta("music_synced") == "1")
 
-    gz_bytes = await asyncio.to_thread(_compress_sync, payload)
+    fallback_v_items, fallback_v_subs, fallback_m_tracks = None, None, None
+    _tok = set_tenant_uid(uid) if "set_tenant_uid" in globals() else None
+    try:
+        if "stremio" in req_scopes and not use_sql_v:
+            fallback_v_items = await db.get_all_video_items(user_id=uid)
+            fallback_v_subs = await db.get_all_video_subtitles(user_id=uid)
+        if "music" in req_scopes and not use_sql_m:
+            fallback_m_tracks = await db.get_all_music_tracks(user_id=uid)
+    finally:
+        if _tok is not None and "reset_tenant_uid" in globals():
+            reset_tenant_uid(_tok)
+
+    fd, tmp_path = tempfile.mkstemp(prefix=f"destiny_bk_{uid}_", suffix=".json.gz")
+    os.close(fd)
+
+    def _stream_gz_to_disk():
+        def _dumps(o) -> bytes:
+            return json.dumps(o, ensure_ascii=False, separators=(",", ":"), default=_backup_json_default).encode("utf-8")
+
+        def _write_sql_array(gz, table: str) -> int:
+            gz.write(b"[")
+            n = 0
+            for raw_j in store.iter_raw_json(table, batch_size=1000):
+                if n:
+                    gz.write(b",")
+                gz.write(raw_j.encode("utf-8"))
+                n += 1
+            gz.write(b"]")
+            return n
+
+        def _write_doc_array(gz, docs: list) -> int:
+            gz.write(b"[")
+            n = 0
+            for d in (docs or []):
+                if n:
+                    gz.write(b",")
+                clean = {k: v for k, v in d.items() if not k.startswith("_") and v is not None}
+                gz.write(_dumps(clean))
+                n += 1
+            gz.write(b"]")
+            return n
+
+        with gzip.open(tmp_path, "wb", compresslevel=3) as gz:
+            head = (
+                f'{{"schema_version":1,"user_id":{uid},'
+                f'"created_at":{json.dumps(now_dt.isoformat())},'
+                f'"created_ts":{time.time()},"scopes":{json.dumps(req_scopes)},"data":{{'
+            ).encode("utf-8")
+            gz.write(head)
+            first_scope = True
+
+            if "stremio" in req_scopes:
+                if not first_scope:
+                    gz.write(b",")
+                first_scope = False
+                gz.write(b'"stremio":{"config":')
+                gz.write(_dumps(v_cfg or {}))
+                gz.write(b',"video_items":')
+                counts["video_items"] = _write_sql_array(gz, "video_items") if use_sql_v else _write_doc_array(gz, fallback_v_items)
+                gz.write(b',"video_subtitles":')
+                counts["video_subtitles"] = _write_sql_array(gz, "video_subtitles") if use_sql_v else _write_doc_array(gz, fallback_v_subs)
+                gz.write(b',"video_meta_cache":')
+                counts["video_meta_cache"] = _write_doc_array(gz, v_meta)
+                gz.write(b"}")
+
+            if "music" in req_scopes:
+                if not first_scope:
+                    gz.write(b",")
+                first_scope = False
+                gz.write(b'"music":{"config":')
+                gz.write(_dumps(m_cfg or {}))
+                gz.write(b',"music_tracks":')
+                counts["music_tracks"] = _write_sql_array(gz, "music_tracks") if use_sql_m else _write_doc_array(gz, fallback_m_tracks)
+                gz.write(b"}")
+
+            if "gdrive" in req_scopes:
+                if not first_scope:
+                    gz.write(b",")
+                first_scope = False
+                gz.write(b'"gdrive":{"config":')
+                gz.write(_dumps(gd_cfg or {}))
+                gz.write(b',"accounts":')
+                gz.write(_dumps(gd_accs))
+                counts["gdrive_accounts"] = len(gd_accs)
+                gz.write(b"}")
+
+            if "http_index" in req_scopes:
+                if not first_scope:
+                    gz.write(b",")
+                first_scope = False
+                gz.write(b'"http_index":')
+                gz.write(_dumps(hi_cfg or {}))
+                counts["http_index_sources"] = len((hi_cfg or {}).get("sources") or [])
+
+            if "watchers" in req_scopes:
+                if not first_scope:
+                    gz.write(b",")
+                first_scope = False
+                gz.write(b'"watchers":')
+                gz.write(_dumps(watchers_list))
+                counts["watchers"] = len(watchers_list)
+
+            gz.write(b"}}")
+
+    try:
+        await asyncio.to_thread(_stream_gz_to_disk)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
     summary = {
         "counts": counts,
-        "size_bytes": len(gz_bytes),
+        "size_bytes": os.path.getsize(tmp_path),
         "created_at": now_dt.strftime("%Y-%m-%d %H:%M"),
         "filename": f"destiny-backup-{uid}-{now_dt.strftime('%Y%m%d-%H%M')}.json.gz",
     }
-    return gz_bytes, summary
+    return tmp_path, summary
 
+
+async def build_user_backup_snapshot(user_id: int, scopes=None) -> tuple:
+    tmp_path, summary = await build_user_backup_file(user_id, scopes=scopes)
+    try:
+        with open(tmp_path, "rb") as fh:
+            return fh.read(), summary
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 async def _pick_backup_transport(user_id: int, cfg: dict):
     """Returns (client, target_chat_id, target_label) preferring user Saved Messages."""
@@ -171,77 +265,118 @@ async def _pick_backup_transport(user_id: int, cfg: dict):
 
 
 async def run_user_backup_now(user_id: int, scopes=None, trigger: str = "manual") -> dict:
-    """Builds a gzipped snapshot and sends it to the user's Saved Messages / destination."""
+    """Streams a gzipped snapshot to disk and uploads it to the user's Saved Messages / destination."""
     uid = int(user_id)
     if not await db.has_permission(uid, "allow_auto_backup"):
         raise PermissionError("Auto-Backup is disabled for this account by Administrator.")
 
     async with _backup_lock(uid):
-        cfg = await db.get_user_backup_config(uid)
-        use_scopes = scopes if scopes is not None else cfg.get("scopes")
-        gz_bytes, summary = await build_user_backup_snapshot(uid, scopes=use_scopes)
-        c = summary["counts"]
-        origin = cfg.get("origin_label") or "DestinyPortal"
-
-        caption = (
-            f"{_BACKUP_TAG}\n"
-            f"📦 Destiny True Sync Snapshot ({trigger})\n"
-            f"Movies/Videos: {c['video_items']} | Subs: {c['video_subtitles']} | Music: {c['music_tracks']}\n"
-            f"GDrive: {c['gdrive_accounts']} | Mirrors: {c['http_index_sources']} | Watchers: {c['watchers']}\n"
-            f"Origin: {origin}\n"
-            f"Date: {summary['created_at']}\n"
-            f"Restore: Portal → Storage & Backup → Restore from Telegram"
-        )
-
-        client, target_chat, target_label = await _pick_backup_transport(uid, cfg)
-        bio = io.BytesIO(gz_bytes)
-        bio.name = summary["filename"]
-
-        sent = await client.send_document(
-            chat_id=target_chat,
-            document=bio,
-            file_name=summary["filename"],
-            caption=caption,
-        )
-
-        msg_id = int(getattr(sent, "id", 0) or 0)
-        msg_ids = list(cfg.get("backup_msg_ids") or [])
-        if msg_id > 0:
-            msg_ids.append({"msg_id": msg_id, "chat": str(target_chat), "ts": time.time()})
-
-        # Auto-prune older backup messages if keep_last > 0
-        keep_last = int(cfg.get("keep_last", 5) or 0)
-        if keep_last > 0 and len(msg_ids) > keep_last:
-            to_delete = msg_ids[:-keep_last]
-            msg_ids = msg_ids[-keep_last:]
-            for old in to_delete:
-                try:
-                    old_chat = "me" if old.get("chat") == "me" else int(old.get("chat"))
-                    await client.delete_messages(old_chat, int(old["msg_id"]))
-                except Exception:
-                    pass
-
-        await db.set_user_backup_config(uid, {
-            "last_backup_at": time.time(),
-            "last_backup_status": f"OK ({target_label}, {round(summary['size_bytes'] / 1024, 1)} KB)",
-            "last_backup_size_bytes": summary["size_bytes"],
-            "last_backup_msg_id": msg_id,
-            "backup_msg_ids": msg_ids,
-        })
-        logger.info(
-            f"💾 [Backup] User {uid} snapshot sent to {target_label} "
-            f"({summary['filename']}, {summary['size_bytes'] / (1024 * 1024):.2f} MB)"
-        )
-        return {
-            "status": "success",
-            "filename": summary["filename"],
-            "size_bytes": summary["size_bytes"],
-            "destination": target_label,
-            "msg_id": msg_id,
-            "counts": c,
-            "created_at": summary["created_at"],
+        _BACKUP_LIVE_STATE[uid] = {
+            "running": True,
+            "phase": "Streaming snapshot to disk...",
+            "started_at": time.time(),
+            "error": "",
         }
+        tmp_path = None
+        try:
+            cfg = await db.get_user_backup_config(uid)
+            use_scopes = scopes if scopes is not None else cfg.get("scopes")
+            tmp_path, summary = await build_user_backup_file(uid, scopes=use_scopes)
+            c = summary["counts"]
+            origin = cfg.get("origin_label") or "DestinyPortal"
+            _BACKUP_LIVE_STATE[uid]["phase"] = f"Uploading {summary['size_bytes'] / (1024 * 1024):.2f} MB to Telegram..."
 
+            caption = (
+                f"{_BACKUP_TAG}\n"
+                f"📦 Destiny True Sync Snapshot ({trigger})\n"
+                f"Movies/Videos: {c['video_items']} | Subs: {c['video_subtitles']} | Music: {c['music_tracks']}\n"
+                f"GDrive: {c['gdrive_accounts']} | Mirrors: {c['http_index_sources']} | Watchers: {c['watchers']}\n"
+                f"Origin: {origin}\n"
+                f"Date: {summary['created_at']}\n"
+                f"Restore: Portal → Storage & Backup → Restore from Telegram"
+            )
+
+            client, target_chat, target_label = await _pick_backup_transport(uid, cfg)
+            sent = await client.send_document(
+                chat_id=target_chat,
+                document=tmp_path,
+                file_name=summary["filename"],
+                caption=caption,
+            )
+
+            msg_id = int(getattr(sent, "id", 0) or 0)
+            msg_ids = list(cfg.get("backup_msg_ids") or [])
+            if msg_id > 0:
+                msg_ids.append({"msg_id": msg_id, "chat": str(target_chat), "ts": time.time()})
+
+            keep_last = int(cfg.get("keep_last", 5) or 0)
+            if keep_last > 0 and len(msg_ids) > keep_last:
+                to_delete = msg_ids[:-keep_last]
+                msg_ids = msg_ids[-keep_last:]
+                for old in to_delete:
+                    try:
+                        old_chat = "me" if old.get("chat") == "me" else int(old.get("chat"))
+                        await client.delete_messages(old_chat, int(old["msg_id"]))
+                    except Exception:
+                        pass
+
+            await db.set_user_backup_config(uid, {
+                "last_backup_at": time.time(),
+                "last_backup_status": f"OK ({target_label}, {round(summary['size_bytes'] / 1024, 1)} KB)",
+                "last_backup_size_bytes": summary["size_bytes"],
+                "last_backup_msg_id": msg_id,
+                "backup_msg_ids": msg_ids,
+            })
+            logger.info(
+                f"💾 [Backup] User {uid} snapshot sent to {target_label} "
+                f"({summary['filename']}, {summary['size_bytes'] / (1024 * 1024):.2f} MB)"
+            )
+            return {
+                "status": "success",
+                "filename": summary["filename"],
+                "size_bytes": summary["size_bytes"],
+                "destination": target_label,
+                "msg_id": msg_id,
+                "counts": c,
+                "created_at": summary["created_at"],
+            }
+        except Exception as exc:
+            _BACKUP_LIVE_STATE[uid] = {
+                "running": False,
+                "phase": "",
+                "started_at": 0.0,
+                "error": str(exc)[:200],
+            }
+            await db.set_user_backup_config(uid, {
+                "last_backup_at": time.time(),
+                "last_backup_status": f"Error: {str(exc)[:180]}",
+            })
+            raise
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if _BACKUP_LIVE_STATE.get(uid, {}).get("running"):
+                _BACKUP_LIVE_STATE[uid] = {"running": False, "phase": "Done", "started_at": 0.0, "error": ""}
+
+
+def start_user_backup_background(user_id: int, scopes=None, trigger: str = "manual") -> bool:
+    """Starts a non-blocking backup task for the Web UI; returns False if one is already running."""
+    uid = int(user_id)
+    if _BACKUP_LIVE_STATE.get(uid, {}).get("running") or _backup_lock(uid).locked():
+        return False
+    _BACKUP_LIVE_STATE[uid] = {"running": True, "phase": "Starting backup...", "started_at": time.time(), "error": ""}
+
+    async def _runner():
+        try:
+            await run_user_backup_now(uid, scopes=scopes, trigger=trigger)
+        except Exception as exc:
+            logger.warning(f"💾 [Backup] Manual background backup failed for user {uid}: {exc}")
+
+    asyncio.create_task(_runner())
+    return True
 
 async def list_user_telegram_backups(user_id: int, limit: int = 15) -> list:
     """Scans the user's Saved Messages for #DestinyBackup .json.gz snapshots."""
@@ -362,6 +497,17 @@ async def restore_user_backup_bytes(user_id: int, gz_bytes: bytes, scopes=None, 
             GLOBAL_WATCHER_SOURCES.add(int(w["source_id"]))
             w_count += 1
         restored["watchers"] = {"count": w_count}
+
+    # Mark local SQLite cache stale so post-restore reload re-hydrates cleanly
+    if "sqlite_cache" in globals():
+        try:
+            st_cache = sqlite_cache.get(uid)
+            if "stremio" in req_scopes:
+                st_cache.set_meta("video_synced", "0")
+            if "music" in req_scopes:
+                st_cache.set_meta("music_synced", "0")
+        except Exception:
+            pass
 
     # Reload user's in-memory addon caches if Stage 3 hooks are mounted
     for hook_name in ("reload_user_video_state", "reload_user_music_state", "reload_user_http_index_state"):
