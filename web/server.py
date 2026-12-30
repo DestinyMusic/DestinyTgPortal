@@ -1542,16 +1542,19 @@ async def _api_chats_handler(request):
 
             while True:
                 try:
-                    response = await uclient.invoke(
-                        GetDialogs(
-                            offset_date=offset_date,
-                            offset_id=offset_id,
-                            offset_peer=offset_peer,
-                            limit=100,
-                            hash=0,
-                            folder_id=target_folder_id
+                    response = await asyncio.wait_for(
+                        uclient.invoke(
+                            GetDialogs(
+                                offset_date=offset_date,
+                                offset_id=offset_id,
+                                offset_peer=offset_peer,
+                                limit=100,
+                                hash=0,
+                                folder_id=target_folder_id
+                            ),
+                            sleep_threshold=15
                         ),
-                        sleep_threshold=60
+                        timeout=20.0,
                     )
                     
                     if not getattr(response, "dialogs", None):
@@ -1625,22 +1628,20 @@ async def _api_chats_handler(request):
                     else:
                         last_peer_id = raw_last_id
 
-                    try:
-                        offset_peer = await uclient.resolve_peer(last_peer_id)
-                    except Exception:
-                        if hasattr(last_peer, "channel_id"):
-                            c = resolved_chats.get(raw_last_id)
-                            offset_peer = raw_types.InputPeerChannel(channel_id=raw_last_id, access_hash=getattr(c, "access_hash", 0)) if c else raw_types.InputPeerEmpty()
-                        elif hasattr(last_peer, "chat_id"):
-                            offset_peer = raw_types.InputPeerChat(chat_id=raw_last_id)
-                        else:
-                            u = resolved_users.get(raw_last_id)
-                            offset_peer = raw_types.InputPeerUser(user_id=raw_last_id, access_hash=getattr(u, "access_hash", 0)) if u else raw_types.InputPeerEmpty()
-                    
-                    # 🟢 FIX: Pace the pagination requests to prevent FloodWaits
-                    await asyncio.sleep(1.5)
+                    if hasattr(last_peer, "channel_id"):
+                        c = resolved_chats.get(raw_last_id)
+                        offset_peer = raw_types.InputPeerChannel(channel_id=raw_last_id, access_hash=getattr(c, "access_hash", 0)) if c else raw_types.InputPeerEmpty()
+                    elif hasattr(last_peer, "chat_id"):
+                        offset_peer = raw_types.InputPeerChat(chat_id=raw_last_id)
+                    else:
+                        u = resolved_users.get(raw_last_id)
+                        offset_peer = raw_types.InputPeerUser(user_id=raw_last_id, access_hash=getattr(u, "access_hash", 0)) if u else raw_types.InputPeerEmpty()
+
+                    await asyncio.sleep(0.35)
 
                 except FloodWait as e:
+                    if int(getattr(e, "value", 0) or 0) > 20:
+                        break
                     await asyncio.sleep(e.value + 1)
                 except Exception as e:
                     logger.warning(f"Raw dialog pagination error: {e}")
@@ -1651,9 +1652,9 @@ async def _api_chats_handler(request):
             await execute_raw_pagination(1) # Archived Chats
 
         try:
-            await asyncio.wait_for(populate_web_dialogs(), timeout=300.0)
+            await asyncio.wait_for(populate_web_dialogs(), timeout=90.0)
         except asyncio.TimeoutError:
-            logger.warning("Web dialog fetch reached the 300s timeout ceiling. Returning the partial payload.")
+            logger.warning("Web dialog fetch reached the 90s timeout ceiling. Returning the partial payload.")
             
     except Exception as e:
         return web.json_response({"status": "error", "message": str(e)})
@@ -1709,14 +1710,14 @@ def _get_sos_sync():
         os_name = os_info.get("PRETTY_NAME", f'"{platform.system()} {platform.release()}"').strip('"')
     except Exception:
         os_name = f"{platform.system()} {platform.release()}"
-    return os_name, psutil.virtual_memory(), psutil.disk_usage('/'), psutil.net_io_counters()
+    return os_name, psutil.virtual_memory(), psutil.disk_usage('/'), psutil.net_io_counters(), psutil.cpu_percent(interval=0.1)
 
 async def _api_sos_handler(request):
     uid = request["authenticated_user_id"]
     if not await db.is_user_sudo(uid):
         return web.json_response({"status": "error", "message": "Unauthorized"}, status=403)
 
-    os_name, mem, disk, net = await asyncio.to_thread(_get_sos_sync)
+    os_name, mem, disk, net, cpu_pct = await asyncio.to_thread(_get_sos_sync)
     bytes_recv_total = net.bytes_recv
     bytes_sent_total = net.bytes_sent
     bytes_combined = bytes_recv_total + bytes_sent_total
@@ -1726,7 +1727,7 @@ async def _api_sos_handler(request):
     return web.json_response({
         "status": "success",
         "cpu_cores": psutil.cpu_count(logical=True),
-        "cpu_percent": psutil.cpu_percent(interval=0.1),
+        "cpu_percent": cpu_pct,
         "ram_used_gb": round((mem.total - mem.available) / (1024**3), 2),
         "ram_total_gb": round(mem.total / (1024**3), 2),
         "ram_percent": mem.percent,
@@ -2699,7 +2700,9 @@ def _extract_item_ref(item):
 async def _refresh_catalog_dcs(pool: str, clients: list, uid: int) -> bool:
     """Auto-detects which Telegram DCs a library (VideoAddon / MusicAddon) actually uses. Returns True if updated."""
     state_name = "VIDEO_STATE" if pool == "stream" else "MUSIC_STATE"
-    if not (globals().get(state_name) or {}).get("ready"):
+    st_proxy = globals().get(state_name)
+    st_dict = st_proxy._stores.get(int(uid), {}) if hasattr(st_proxy, "_stores") else (st_proxy or {})
+    if not st_dict.get("ready"):
         return False
     if "sqlite_cache" not in globals():
         return False
@@ -3493,17 +3496,38 @@ def _live_classify_request(request):
     quality = ""
     media_key = ""
 
+    req_uid = request.get("authenticated_user_id")
+    if not req_uid:
+        segs_p = [p for p in path.split("/") if p]
+        basic_u = ""
+        auth_h = request.headers.get("Authorization", "")
+        if auth_h.lower().startswith("basic "):
+            try:
+                basic_u = base64.b64decode(auth_h.split(" ", 1)[1].strip()).decode("utf-8", errors="ignore").split(":", 1)[0].strip().lower()
+            except Exception:
+                basic_u = ""
+        if len(segs_p) >= 2 and segs_p[0] == "music":
+            if segs_p[1] not in ("dav", "rest") and "MUSIC_SECRET_TO_UID" in globals():
+                req_uid = MUSIC_SECRET_TO_UID.get(segs_p[1])
+            elif "MUSIC_AUTHUSER_TO_UID" in globals():
+                req_uid = MUSIC_AUTHUSER_TO_UID.get((basic_u or request.query.get("u") or "").strip().lower())
+        elif len(segs_p) >= 2 and segs_p[0] == "stremio":
+            if segs_p[1] != "dav" and "STREMIO_SECRET_TO_UID" in globals():
+                req_uid = STREMIO_SECRET_TO_UID.get(segs_p[1])
+            elif basic_u and "STREMIO_AUTHUSER_TO_UID" in globals():
+                req_uid = STREMIO_AUTHUSER_TO_UID.get(basic_u)
+    _sql_store = sqlite_cache.get(req_uid) if (req_uid and "sqlite_cache" in globals()) else None
+
     if "/rest/stream" in path_l or "/rest/download" in path_l:
         protocol, category, media_type = "OpenSubsonic", "music", "audio"
         tid = (request.query.get("id") or "").strip()
         media_key = tid or path
-        if tid and "MUSIC_TRACK_BY_ID" in globals():
-            tr = MUSIC_TRACK_BY_ID.get(tid)
-            if isinstance(tr, dict):
-                artist = (tr.get("artist") or "").strip()
-                title = (tr.get("title") or tr.get("fileName") or tid).strip()
-                filename = f"{artist} - {title}" if artist and artist.lower() != "unknown artist" else title
-                quality = (tr.get("quality") or tr.get("format") or "").strip()
+        tr = _sql_store.get_music_track(tid) if (tid and _sql_store is not None) else None
+        if isinstance(tr, dict):
+            artist = (tr.get("artist") or "").strip()
+            title = (tr.get("title") or tr.get("fileName") or tid).strip()
+            filename = f"{artist} - {title}" if artist and artist.lower() != "unknown artist" else title
+            quality = (tr.get("quality") or tr.get("format") or "").strip()
         if not filename:
             filename = f"Track {tid}" if tid else "OpenSubsonic Stream"
 
@@ -3512,10 +3536,11 @@ def _live_classify_request(request):
         raw_name = unquote(path.rsplit("/", 1)[-1]).strip()
         filename = raw_name or "Music WebDAV Stream"
         media_key = raw_name.lower()
-        if "_music_dav_track_id_from_path" in globals() and "MUSIC_TRACK_BY_ID" in globals():
+        if _sql_store is not None:
             dav_rel = unquote(path.split("/dav/", 1)[-1]).strip("/")
-            tid = _music_dav_track_id_from_path(dav_rel)
-            tr = MUSIC_TRACK_BY_ID.get(tid) if tid else None
+            segs_l = [s.strip().lower() for s in dav_rel.split("/") if s]
+            tid = _sql_store.dav_resolve_track_id(segs_l)
+            tr = _sql_store.get_music_track(tid) if tid else None
             if isinstance(tr, dict):
                 artist = (tr.get("artist") or "").strip()
                 title = (tr.get("title") or raw_name).strip()
@@ -3523,18 +3548,17 @@ def _live_classify_request(request):
                 quality = (tr.get("quality") or tr.get("format") or "").strip()
                 media_key = str(tr.get("id") or media_key)
 
-    elif path_l.startswith("/music/") and any(seg in path_l for seg in ("/stream/", "/play/", "/track/")):
+    elif path_l.startswith("/music/") and any(seg in path_l for seg in ("/audio/", "/stream/", "/play/", "/track/")):
         protocol, category, media_type = "Music Addon", "music", "audio"
         seg = unquote(path.rsplit("/", 1)[-1]).strip()
         tid = seg.rsplit(".", 1)[0] if "." in seg else seg
         media_key = tid or seg
-        if "MUSIC_TRACK_BY_ID" in globals():
-            tr = MUSIC_TRACK_BY_ID.get(tid) or MUSIC_TRACK_BY_ID.get(seg)
-            if isinstance(tr, dict):
-                artist = (tr.get("artist") or "").strip()
-                title = (tr.get("title") or tr.get("fileName") or seg).strip()
-                filename = f"{artist} - {title}" if artist and artist.lower() != "unknown artist" else title
-                quality = (tr.get("quality") or tr.get("format") or "").strip()
+        tr = (_sql_store.get_music_track(tid) or _sql_store.get_music_track(seg)) if _sql_store is not None else None
+        if isinstance(tr, dict):
+            artist = (tr.get("artist") or "").strip()
+            title = (tr.get("title") or tr.get("fileName") or seg).strip()
+            filename = f"{artist} - {title}" if artist and artist.lower() != "unknown artist" else title
+            quality = (tr.get("quality") or tr.get("format") or "").strip()
         if not filename:
             filename = seg or "Music Stream"
 
@@ -3543,21 +3567,41 @@ def _live_classify_request(request):
         raw_name = unquote(path.rsplit("/", 1)[-1]).strip()
         filename = raw_name or "Cinema WebDAV Stream"
         media_key = raw_name.lower()
-
-    elif path_l.startswith("/stremio/") and any(seg in path_l for seg in ("/play/", "/video/", "/file/", "/media/")):
-        protocol, category, media_type = "Stremio", "stremio", "video"
-        seg = unquote(path.rsplit("/", 1)[-1]).strip()
-        vid = seg.rsplit(".", 1)[0] if "." in seg else seg
-        media_key = vid or seg
-        if "VIDEO_BY_ID" in globals():
-            vi = VIDEO_BY_ID.get(vid) or VIDEO_BY_ID.get(seg)
+        if _sql_store is not None:
+            dav_rel = unquote(path.split("/dav/", 1)[-1]).strip("/")
+            segs_l = [s.strip().lower() for s in dav_rel.split("/") if s]
+            vid = _sql_store.video_dav_resolve_item_id(segs_l)
+            vi = _sql_store.get_video_item(vid) if vid else None
             if isinstance(vi, dict):
-                title = (vi.get("title") or vi.get("file_name") or seg).strip()
+                title = (vi.get("title") or raw_name).strip()
                 s_num, e_num = vi.get("season"), vi.get("episode")
                 if s_num is not None and e_num is not None:
                     title = f"{title} S{int(s_num):02d}E{int(e_num):02d}"
                 filename = title
                 quality = (vi.get("resolution") or vi.get("quality") or "").strip()
+                media_key = str(vi.get("id") or media_key)
+
+    elif path_l.startswith("/stremio/") and any(seg in path_l for seg in ("/play/", "/video/", "/file/", "/media/")):
+        protocol, category, media_type = "Stremio", "stremio", "video"
+        seg = unquote(path.rsplit("/", 1)[-1]).strip()
+        # Handle /stremio/{secret}/video/{id}/{filename} as well as /video/{id}
+        parts_v = [p for p in path.split("/") if p]
+        vid = ""
+        for idx_p, part_p in enumerate(parts_v):
+            if part_p.lower() in ("play", "video", "file", "media") and idx_p + 1 < len(parts_v):
+                vid = unquote(parts_v[idx_p + 1]).strip()
+                break
+        if not vid:
+            vid = seg.rsplit(".", 1)[0] if "." in seg else seg
+        media_key = vid or seg
+        vi = (_sql_store.get_video_item(vid) or _sql_store.get_video_item(seg)) if _sql_store is not None else None
+        if isinstance(vi, dict):
+            title = (vi.get("title") or vi.get("fileName") or seg).strip()
+            s_num, e_num = vi.get("season"), vi.get("episode")
+            if s_num is not None and e_num is not None:
+                title = f"{title} S{int(s_num):02d}E{int(e_num):02d}"
+            filename = title
+            quality = (vi.get("resolution") or vi.get("quality") or "").strip()
         if not filename:
             filename = seg or "Stremio Stream"
 
@@ -3577,14 +3621,9 @@ def _live_classify_request(request):
     if not protocol:
         return None
 
-    owner_uid = request.get("authenticated_user_id")
+    owner_uid = req_uid or request.get("authenticated_user_id")
     if not owner_uid:
-        if category == "music" and "MUSIC_STATE" in globals():
-            owner_uid = MUSIC_STATE.get("owner_user_id") or 0
-        elif category == "stremio" and "VIDEO_STATE" in globals():
-            owner_uid = VIDEO_STATE.get("owner_user_id") or 0
-        else:
-            owner_uid = ADMINS[0] if ADMINS else 0
+        owner_uid = ADMINS[0] if ADMINS else 0
 
     return {
         "protocol": protocol,
@@ -5503,6 +5542,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=git_env,
+                start_new_session=True,
             )
             out, err = await asyncio.wait_for(proc.communicate(), timeout=12)
             if proc.returncode != 0:
@@ -5517,11 +5557,15 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         except asyncio.TimeoutError:
             if proc is not None and proc.returncode is None:
                 try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
+                    import signal as _sig
+                    os.killpg(proc.pid, _sig.SIGKILL)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
                 try:
-                    await proc.wait()
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
                 except Exception:
                     pass
             return web.json_response({"status": "error", "message": "Timed out fetching branches."}, status=504)
@@ -5603,6 +5647,14 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
             except Exception:
                 pass
 
+        # Cleanly close local SQLite catalog caches so WAL flushes before exec
+        try:
+            if "sqlite_cache" in globals() and sqlite_cache is not None:
+                for uid_k in list(sqlite_cache._stores.keys()):
+                    sqlite_cache.close_user(uid_k)
+        except Exception:
+            pass
+
         # Remove stale/corrupt SQLite session files (bot tokens & user sessions live in env/MongoDB)
         import glob, sys
         for sess_file in glob.glob("*.session*"):
@@ -5660,7 +5712,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         if not await db.is_user_admin(uid):
             return web.json_response({"status": "error", "message": "Unauthorized"}, status=403)
         from update import get_current_commit
-        cur_sha, _ = get_current_commit()
+        cur_sha, _ = await asyncio.to_thread(get_current_commit)
         with open(".restart_msg.json", "w", encoding="utf-8") as f:
             json.dump({
                 "broadcast_text": f"🔄 **Bot Restarted & Back Online!**\n📌 **Version:** `{cur_sha}`\n\nAll active watchers and tasks have been resumed."
@@ -5761,12 +5813,16 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
             buffer_mb=buffer_mb,
             used_mb=probe["used_mb"],
         )
-        # Ensure indexes on the new shard immediately
+        # Ensure indexes & trigger background SQLite sync for the new shard
         if pool_type in ("stremio", "shared"):
             asyncio.create_task(db.ensure_video_indexes(user_id=uid))
             asyncio.create_task(db.ensure_gdrive_indexes(user_id=uid))
+            if callable(globals().get("reload_user_video_state")):
+                asyncio.create_task(reload_user_video_state(uid))
         if pool_type in ("music", "shared"):
             asyncio.create_task(db.ensure_music_indexes(user_id=uid))
+            if callable(globals().get("reload_user_music_state")):
+                asyncio.create_task(reload_user_music_state(uid))
 
         new_cfg = await db.get_user_storage_config(uid)
         return web.json_response({
@@ -5786,6 +5842,10 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         ok = await db.remove_user_mongo_shard(uid, pool_type, shard_id)
         if not ok:
             return web.json_response({"status": "error", "message": "Shard not found."}, status=404)
+        if pool_type in ("stremio", "shared") and callable(globals().get("reload_user_video_state")):
+            asyncio.create_task(reload_user_video_state(uid))
+        if pool_type in ("music", "shared") and callable(globals().get("reload_user_music_state")):
+            asyncio.create_task(reload_user_music_state(uid))
         new_cfg = await db.get_user_storage_config(uid)
         perms = await db.get_user_permissions(uid)
         return web.json_response({"status": "success", "message": "Shard removed.", **_public_storage_payload(new_cfg, perms)})
@@ -5794,6 +5854,10 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         uid = request["authenticated_user_id"]
         data = request.get("json_payload") or await request.json()
         await db.set_user_storage_shared_mode(uid, bool(data.get("shared_mode", False)))
+        if callable(globals().get("reload_user_video_state")):
+            asyncio.create_task(reload_user_video_state(uid))
+        if callable(globals().get("reload_user_music_state")):
+            asyncio.create_task(reload_user_music_state(uid))
         new_cfg = await db.get_user_storage_config(uid)
         perms = await db.get_user_permissions(uid)
         return web.json_response({"status": "success", **_public_storage_payload(new_cfg, perms)})
@@ -5854,15 +5918,34 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         uid = request["authenticated_user_id"]
         raw_scopes = (request.query.get("scopes") or "").strip()
         scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()] or None
+        tmp_path = None
         try:
-            gz_bytes, summary = await build_user_backup_snapshot(uid, scopes=scopes)
-            return web.Response(
-                body=gz_bytes,
-                content_type="application/gzip",
-                headers={"Content-Disposition": f'attachment; filename="{summary["filename"]}"'},
+            tmp_path, summary = await build_user_backup_file(uid, scopes=scopes)
+            resp = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "application/gzip",
+                    "Content-Length": str(summary["size_bytes"]),
+                    "Content-Disposition": f'attachment; filename="{summary["filename"]}"',
+                },
             )
+            await resp.prepare(request)
+            with open(tmp_path, "rb") as fh:
+                while True:
+                    chunk = await asyncio.to_thread(fh.read, 128 * 1024)
+                    if not chunk:
+                        break
+                    await resp.write(chunk)
+            await resp.write_eof()
+            return resp
         except Exception as exc:
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
     async def _api_backup_telegram_list(request):
         uid = request["authenticated_user_id"]
@@ -5880,7 +5963,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                 file_field = form.get("file")
                 if not file_field:
                     return web.json_response({"status": "error", "message": "Missing backup .json.gz file."}, status=400)
-                gz_bytes = file_field.file.read()
+                gz_bytes = await asyncio.to_thread(file_field.file.read)
                 clear_existing = str(form.get("clear_existing", "false")).lower() == "true"
                 raw_scopes = str(form.get("scopes") or "").strip()
                 scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()] or None
