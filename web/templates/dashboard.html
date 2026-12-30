@@ -4740,7 +4740,7 @@
                     <input type="text" id="task-exclude-keywords" placeholder="Ex : Destiny, Music">
                 </div>
                 <div class="input-group">
-                    <label for="task-cleanup-keywords">Cleanup Tags (Erases exact words from caption/filename and Internal Metadeta)</label>
+                    <label for="task-cleanup-keywords">Cleanup Tags (Erases exact words from caption/filename and Internal Metadata)</label>
                     <input type="text" id="task-cleanup-keywords" placeholder="Ex : @Destiny, ~ Music">
                 </div>
                 <div class="input-group">
@@ -6622,10 +6622,23 @@
                 document.querySelectorAll('.bk-scope-chk').forEach(cb => { cb.checked = scopes.has(cb.value); });
 
                 const pill = document.getElementById('bk-status-pill');
-                if (pill) {
-                    pill.innerHTML = b.enabled
-                        ? `<span class="live-dot on"></span><span style="color:#10b981;">Every ${b.interval_hours}h</span>`
-                        : `<span class="live-dot idle"></span>OFF`;
+                const live = d.live || {};
+                const btn = document.getElementById('bk-run-btn');
+                if (live.running) {
+                    if (pill) pill.innerHTML = `<span class="live-dot scan"></span><span style="color:#f59e0b;">${_escHtml(live.phase || 'Backing up...')}</span>`;
+                    if (btn) { btn.disabled = true; btn.innerText = '⏳ Backing up...'; }
+                    setTimeout(() => {
+                        if (document.getElementById('settings-panel-storage')?.classList.contains('active')) {
+                            loadBackupConfig();
+                        }
+                    }, 2500);
+                } else {
+                    if (btn) { btn.disabled = false; btn.innerText = '🚀 Backup Now'; }
+                    if (pill) {
+                        pill.innerHTML = b.enabled
+                            ? `<span class="live-dot on"></span><span style="color:#10b981;">Every ${b.interval_hours}h</span>`
+                            : `<span class="live-dot idle"></span>OFF`;
+                    }
                 }
                 const desc = document.getElementById('bk-last-run-desc');
                 if (desc) {
@@ -6664,10 +6677,17 @@
                     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scopes })
                 });
                 const d = await res.json();
+                if (d.status === 'success' && d.running) {
+                    showToast(d.message || 'Backup started in background...', 'info');
+                    setTimeout(loadBackupConfig, 1200);
+                    return;
+                }
                 showToast(d.status === 'success' ? `✅ Snapshot sent to ${d.destination} (${(d.size_bytes / 1024).toFixed(1)} KB)` : (d.message || 'Backup failed'), d.status === 'success' ? 'success' : 'error');
                 loadBackupConfig();
-            } catch (_) { showToast('Backup request failed.', 'error'); }
-            if (btn) { btn.disabled = false; btn.innerText = '🚀 Backup Now'; }
+            } catch (_) {
+                showToast('Backup request failed.', 'error');
+                if (btn) { btn.disabled = false; btn.innerText = '🚀 Backup Now'; }
+            }
         }
 
         async function scanTelegramBackups() {
