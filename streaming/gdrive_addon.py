@@ -24,28 +24,32 @@ GDRIVE_ABOUT_URL = "https://www.googleapis.com/drive/v3/about"
 GDRIVE_STREAM_URL = "https://www.googleapis.com/drive/v3/files/{file_id}?alt=media&supportsAllDrives=true&acknowledgeAbuse=true"
 GDRIVE_DEFAULT_SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 
-GDRIVE_STATE = {
-    "config": {
-        "enabled": True,
-        "show_separate_catalogs": True,
-        "merge_into_streams": True,
-        "proxied_playback": False,
-        "auto_sync_interval_min": 60,
-        "catalog_prefix": "GDrive",
-    },
-    "syncing": False,
-    "stop_requested": False,
-    "sync_task": None,
-    "auto_sync_task": None,
-    "active_account_id": "",
-    "active_account_label": "",
-    "current_item": "",
-    "progress": {"scanned": 0, "indexed": 0, "subtitles": 0},
-}
+def _gd_new_state() -> dict:
+    return {
+        "config": {
+            "enabled": True,
+            "show_separate_catalogs": True,
+            "merge_into_streams": True,
+            "proxied_playback": False,
+            "auto_sync_interval_min": 60,
+            "catalog_prefix": "GDrive",
+        },
+        "initialized": False,
+        "syncing": False,
+        "stop_requested": False,
+        "sync_task": None,
+        "active_account_id": "",
+        "active_account_label": "",
+        "current_item": "",
+        "progress": {"scanned": 0, "indexed": 0, "subtitles": 0},
+    }
 
-_GD_TOKEN_CACHE = {}       # account_id -> {"access_token": str, "expires_at": float}
-_GD_TOKEN_LOCKS = {}       # account_id -> asyncio.Lock
-_GD_OAUTH_FLOWS = {}       # flow_id -> {"client_id", "client_secret", "redirect_uri", "label", "filename", "created_at"}
+
+GDRIVE_STATE = TenantDictProxy(_gd_new_state, group="stremio")
+_GD_TOKEN_CACHE = TenantDictProxy(dict, group="stremio")
+_GD_TOKEN_LOCKS = TenantDictProxy(dict, group="stremio")
+_GD_OAUTH_FLOWS = TenantDictProxy(dict, group="stremio")
+_GD_AUTO_SYNC_TASK = None
 _GD_SYNC_META_SEM = asyncio.Semaphore(4)
 
 _GD_GENERIC_FOLDERS = {
@@ -1215,7 +1219,7 @@ async def _gd_sync_single_account(account: dict):
         if not GDRIVE_STATE["stop_requested"]:
             stale_sub_ids = [sid for sid in existing_sub_by_id if sid not in seen_sub_ids]
             if stale_sub_ids:
-                await db.db.video_subtitles.delete_many({"id": {"$in": stale_sub_ids}})
+                await db.delete_video_subtitles(stale_sub_ids)
 
         # 5. Rebuild in-memory Stremio/WebDAV structures off-thread ONLY if anything actually changed
         any_changes = bool(added_v_count or stale_ids or sub_upsert or stale_sub_ids)
@@ -1373,7 +1377,7 @@ async def gdrive_build_stream_entries(
     if use_proxy is None:
         use_proxy = bool(gd_cfg.get("proxied_playback", False))
 
-    wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+    wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
     cf_proxy_url = None
     if use_proxy and wp is not None:
         try:
@@ -1608,7 +1612,7 @@ async def gdrive_handle_video_redirect(item: dict, request):
         return resp
 
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
-    wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+    wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
     if wp is not None:
         try:
             cf_url = wp.build_http_stream_url(
@@ -1681,34 +1685,75 @@ async def gdrive_handle_video_redirect(item: dict, request):
 # Startup & Auto-Sync Scheduler
 # ------------------------------------------------------------------------------
 
+_GD_LAST_AUTO_SYNC = {}  # uid -> unix_ts
+
+
 async def _gd_auto_sync_loop():
     while True:
         try:
-            cfg = GDRIVE_STATE.get("config") or {}
-            interval_min = max(0, int(cfg.get("auto_sync_interval_min", 60)))
-            await asyncio.sleep(max(300, interval_min * 60) if interval_min > 0 else 600)
-            cfg = GDRIVE_STATE.get("config") or {}
-            if cfg.get("enabled", True) and int(cfg.get("auto_sync_interval_min", 60)) > 0 and not GDRIVE_STATE["syncing"]:
-                accounts = await db.get_all_gdrive_accounts()
-                if any(a.get("enabled", True) for a in accounts):
-                    await run_gdrive_sync()
+            await asyncio.sleep(300)
+            now = time.time()
+            for t_uid in list(GDRIVE_STATE._stores.keys()):
+                if not await db.has_permission(t_uid, "allow_gdrive"):
+                    continue
+                tok = set_tenant_uid(t_uid)
+                try:
+                    cfg = GDRIVE_STATE.get("config") or {}
+                    interval_min = max(0, int(cfg.get("auto_sync_interval_min", 60)))
+                    if not cfg.get("enabled", True) or interval_min <= 0 or GDRIVE_STATE["syncing"]:
+                        continue
+                    if (now - _GD_LAST_AUTO_SYNC.get(t_uid, 0.0)) < (interval_min * 60):
+                        continue
+                    accounts = await db.get_all_gdrive_accounts()
+                    if any(a.get("enabled", True) for a in accounts):
+                        _GD_LAST_AUTO_SYNC[t_uid] = now
+                        create_tenant_task(t_uid, run_gdrive_sync())
+                except Exception as exc:
+                    logger.debug(f"[GDrive] Auto-sync warning for user {t_uid}: {exc}")
+                finally:
+                    reset_tenant_uid(tok)
         except asyncio.CancelledError:
             return
         except Exception as exc:
             logger.debug(f"[GDrive] Auto-sync loop warning: {exc}")
 
 
-async def init_gdrive_addon_service():
-    if GDRIVE_STATE.get("initialized"):
-        return
-    GDRIVE_STATE["initialized"] = True
-    await db.ensure_gdrive_indexes()
-    cfg = await db.get_gdrive_addon_config()
-    GDRIVE_STATE["config"] = cfg
-    if GDRIVE_STATE["auto_sync_task"] is None or GDRIVE_STATE["auto_sync_task"].done():
-        GDRIVE_STATE["auto_sync_task"] = asyncio.create_task(_gd_auto_sync_loop())
-    accounts = await db.get_all_gdrive_accounts()
-    logger.info(f"☁️ [GDrive] Ready ({len(accounts)} account(s) configured).")
+async def ensure_gdrive_tenant_loaded(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        if GDRIVE_STATE.get("initialized"):
+            return
+        GDRIVE_STATE["initialized"] = True
+        await db.ensure_gdrive_indexes()
+        GDRIVE_STATE["config"] = await db.get_gdrive_addon_config()
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def init_gdrive_addon_service(user_id=None):
+    global _GD_AUTO_SYNC_TASK
+    if _GD_AUTO_SYNC_TASK is None or _GD_AUTO_SYNC_TASK.done():
+        _GD_AUTO_SYNC_TASK = asyncio.create_task(_gd_auto_sync_loop())
+
+    target_uids = [int(user_id)] if user_id is not None else await db.get_all_tenant_boot_uids()
+    for uid in target_uids:
+        if not await db.has_permission(uid, "allow_gdrive"):
+            continue
+        tok = set_tenant_uid(uid)
+        try:
+            if GDRIVE_STATE.get("initialized"):
+                continue
+            GDRIVE_STATE["initialized"] = True
+            await db.ensure_gdrive_indexes()
+            GDRIVE_STATE["config"] = await db.get_gdrive_addon_config()
+            accounts = await db.get_all_gdrive_accounts()
+            if accounts:
+                logger.info(f"☁️ [GDrive] User {uid} ready ({len(accounts)} account(s)).")
+        except Exception as exc:
+            logger.debug(f"[GDrive] Boot skipped for user {uid}: {exc}")
+        finally:
+            reset_tenant_uid(tok)
 
 
 # ------------------------------------------------------------------------------
@@ -1717,8 +1762,9 @@ async def init_gdrive_addon_service():
 
 async def _api_gdrive_status(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     cfg = await db.get_gdrive_addon_config()
     GDRIVE_STATE["config"] = cfg
     accounts = await db.get_all_gdrive_accounts()
@@ -1766,8 +1812,9 @@ async def _api_gdrive_status(request):
 
 async def _api_gdrive_save_config(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     data = await _v_read_json(request)
     cfg = await db.get_gdrive_addon_config()
     if "enabled" in data:
@@ -1791,8 +1838,9 @@ async def _api_gdrive_save_config(request):
 async def _api_gdrive_upload_pickle(request):
     """Uploads any .pickle file (token.pickle, sagara.pickle, etc.) into its own isolated MongoDB entry."""
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     post = await request.post()
     file_field = post.get("file")
     if not file_field or not hasattr(file_field, "file"):
@@ -1841,8 +1889,9 @@ async def _api_gdrive_upload_pickle(request):
 async def _api_gdrive_oauth_start(request):
     """Starts OAuth from uploaded credentials.json OR pasted client_id + client_secret."""
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
 
     ctype = (request.content_type or "").lower()
     client_id, client_secret, redirect_uri, token_uri, label, filename = "", "", "http://localhost:8080/", GDRIVE_TOKEN_URL, "", "token.pickle"
@@ -1924,8 +1973,9 @@ async def _api_gdrive_oauth_start(request):
 async def _api_gdrive_oauth_complete(request):
     """Exchanges the pasted redirect URL (or code), saves account + portable token.pickle, and returns download link."""
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     data = await _v_read_json(request)
     flow_id = str(data.get("flow_id") or "").strip()
     raw_input = str(data.get("redirect_url") or data.get("code") or "").strip()
@@ -2019,8 +2069,9 @@ async def _api_gdrive_oauth_complete(request):
 async def _api_gdrive_download_pickle(request):
     """Downloads the saved token.pickle for any account so it can be reused on another VM."""
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.Response(status=403, text="Admin access required")
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.Response(status=403, text="Google Drive addon is restricted on your account.")
+    await ensure_gdrive_tenant_loaded(uid)
     acc_id = str(request.match_info.get("account_id") or "").strip()
     fname, raw_bytes = await db.get_gdrive_account_pickle(acc_id)
     if not raw_bytes:
@@ -2049,8 +2100,9 @@ async def _api_gdrive_download_pickle(request):
 
 async def _api_gdrive_update_account(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     acc_id = str(request.match_info.get("account_id") or "").strip()
     data = await _v_read_json(request)
     updates = {}
@@ -2076,8 +2128,9 @@ async def _api_gdrive_update_account(request):
 
 async def _api_gdrive_delete_account(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     acc_id = str(request.match_info.get("account_id") or "").strip()
     if GDRIVE_STATE["syncing"] and GDRIVE_STATE["active_account_id"] == acc_id:
         await stop_gdrive_sync()
@@ -2094,8 +2147,9 @@ async def _api_gdrive_delete_account(request):
 
 async def _api_gdrive_list_folders(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     acc_id = str(request.match_info.get("account_id") or "").strip()
     acc = await db.get_gdrive_account(acc_id)
     if not acc:
@@ -2109,8 +2163,9 @@ async def _api_gdrive_list_folders(request):
 
 async def _api_gdrive_sync_control(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_gdrive"):
+        return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    await ensure_gdrive_tenant_loaded(uid)
     data = await _v_read_json(request)
     action = str(data.get("action") or "sync").strip().lower()
     account_id = str(data.get("account_id") or "").strip() or None
