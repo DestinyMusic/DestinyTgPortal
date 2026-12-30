@@ -175,49 +175,57 @@ class _MusicLRU:
 
 _MUSIC_LOW_RAM = ("_total_ram_gb" in globals() and _total_ram_gb <= 0.8)
 
-MUSIC_STATE = {
-    "config": {},
-    "ready": False,
-    "scanning": False,
-    "stop_requested": False,
-    "scan_task": None,
-    "active_source_key": "",
-    "active_source_title": "",
-    "current_item": "",
-    "flood_wait_until": 0.0,
-    "recent_errors": [],
-    "owner_user_id": 0,
-    "handlers_bound": set(),
-}
-MUSIC_SOURCE_CHAT_IDS = set()     # Live-filter set of monitored chat_ids
-MUSIC_TRACK_INDEX = []            # list[dict]
-MUSIC_TRACK_BY_ID = {}            # dict[str, dict]
-MUSIC_INDEXED_ZIP_MSGS = set()    # set[(chat_id, msg_id)] for O(1) skip on rescan
-MUSIC_INDEXED_SPLIT_MSGS = set()  # set[(chat_id, msg_id)] for all parts of stitched audio/ZIP splits
+_MUSIC_HANDLERS_BOUND = set()     # Global set of bound Pyrogram client IDs
+_MUSIC_CHAT_TENANTS = {}          # Global dict[chat_id, set[uid]] for realtime routing
+
+
+def _music_new_state() -> dict:
+    return {
+        "config": {},
+        "loaded": False,
+        "ready": False,
+        "scanning": False,
+        "stop_requested": False,
+        "scan_task": None,
+        "active_source_key": "",
+        "active_source_title": "",
+        "current_item": "",
+        "flood_wait_until": 0.0,
+        "recent_errors": [],
+        "owner_user_id": get_current_tenant_uid(0) or 0,
+        "handlers_bound": _MUSIC_HANDLERS_BOUND,
+    }
+
+
+MUSIC_STATE = TenantDictProxy(_music_new_state, group="music")
+MUSIC_SOURCE_CHAT_IDS = set()     # Global union of all tenants' monitored chat_ids
+MUSIC_TRACK_INDEX = TenantListProxy(list, group="music")
+MUSIC_TRACK_BY_ID = TenantDictProxy(dict, group="music")
+MUSIC_INDEXED_ZIP_MSGS = TenantSetProxy(set, group="music")
+MUSIC_INDEXED_SPLIT_MSGS = TenantSetProxy(set, group="music")
 
 _M_SPLIT_EXTS_RX = r"flac|alac|wav|aiff|aif|aifc|dsf|dff|wv|ape|m4a|m4b|mp3|ogg|opus|aac|wma|mka|ac3|eac3|ec3|ac4|dts|dtshd|thd|mlp|zip"
 _M_TRAILING_SPLIT_RE = re.compile(rf"(?i)\.({_M_SPLIT_EXTS_RX})\.(\d{{2,3}})(?=$|\D)")
 _M_PART_BEFORE_EXT_RE = re.compile(rf"(?i)[._\-\s]part(\d{{2,3}})\.({_M_SPLIT_EXTS_RX})$")
 _M_NORM_SPLIT_RE = re.compile(r"[\.\-_ ]+")
 _M_SPLIT_SCAN_WINDOW = 20
-MUSIC_WEBDAV_MAP = {}             # dict[str, str] -> track_id
-MUSIC_WEBDAV_TREE = {}            # dict[source_dir, dict[quality_dir, dict[album_dir, list[track]]]]
-MUSIC_WEBDAV_DIR_LOOKUP = {}      # dict[lower_path, tuple[str, ...]]
-MUSIC_SUBSONIC_DIRS = {}          # dict[dir_id, dict] for Subsonic folder browsing
-MUSIC_FAST_START_CACHE = _MusicLRU(1 if _MUSIC_LOW_RAM else 3)
-MUSIC_TAG_SLICE_CACHE = _MusicLRU(12 if _MUSIC_LOW_RAM else 32)
-MUSIC_TAIL_SLICE_CACHE = _MusicLRU(6 if _MUSIC_LOW_RAM else 16)
-MUSIC_ARTWORK_CACHE = _MusicLRU(12 if _MUSIC_LOW_RAM else 32)
-MUSIC_PREWARM_TASKS = {}
-MUSIC_RECENT_REQUESTS = []
+MUSIC_WEBDAV_MAP = TenantDictProxy(dict, group="music")
+MUSIC_WEBDAV_TREE = TenantDictProxy(dict, group="music")
+MUSIC_WEBDAV_DIR_LOOKUP = TenantDictProxy(dict, group="music")
+MUSIC_SUBSONIC_DIRS = TenantDictProxy(dict, group="music")
+MUSIC_FAST_START_CACHE = TenantLRUProxy(lambda: _MusicLRU(1 if _MUSIC_LOW_RAM else 3), group="music")
+MUSIC_TAG_SLICE_CACHE = TenantLRUProxy(lambda: _MusicLRU(12 if _MUSIC_LOW_RAM else 32), group="music")
+MUSIC_TAIL_SLICE_CACHE = TenantLRUProxy(lambda: _MusicLRU(6 if _MUSIC_LOW_RAM else 16), group="music")
+MUSIC_ARTWORK_CACHE = TenantLRUProxy(lambda: _MusicLRU(12 if _MUSIC_LOW_RAM else 32), group="music")
+MUSIC_PREWARM_TASKS = TenantDictProxy(dict, group="music")
+MUSIC_RECENT_REQUESTS = TenantListProxy(list, group="music")
 _MUSIC_DEFAULT_ICON_BYTES = None
 
-_MUSIC_CFG_LOCK = asyncio.Lock()
-_MUSIC_SYNC_LOCK = asyncio.Lock()
-_MUSIC_TREE_VER = [0]
-_MUSIC_SUBSONIC_CAT_CACHE = {"ver": -1, "data": None}
-_MUSIC_LIVE_INFLIGHT = set()
-
+_MUSIC_CFG_LOCK = TenantLockProxy(group="music")
+_MUSIC_SYNC_LOCK = TenantLockProxy(group="music")
+_MUSIC_TREE_VER = TenantListProxy(lambda: [0], group="music")
+_MUSIC_SUBSONIC_CAT_CACHE = TenantDictProxy(lambda: {"ver": -1, "data": None}, group="music")
+_MUSIC_LIVE_INFLIGHT = TenantSetProxy(set, group="music")
 
 def _music_swap_dict(target: dict, fresh: dict):
     target.update(fresh)
@@ -727,11 +735,18 @@ def _music_rebuild_webdav_map():
     _MUSIC_TREE_VER[0] += 1
 
 def _music_refresh_source_chat_set():
-    MUSIC_SOURCE_CHAT_IDS.clear()
+    uid = get_current_tenant_uid() or int(MUSIC_STATE.get("owner_user_id") or 0)
+    for cid in list(_MUSIC_CHAT_TENANTS.keys()):
+        _MUSIC_CHAT_TENANTS[cid].discard(uid)
+        if not _MUSIC_CHAT_TENANTS[cid]:
+            _MUSIC_CHAT_TENANTS.pop(cid, None)
     cfg = MUSIC_STATE.get("config") or {}
-    for src in cfg.get("sources", []):
-        if src.get("enabled", True) and src.get("chat_id"):
-            MUSIC_SOURCE_CHAT_IDS.add(int(src["chat_id"]))
+    if cfg.get("enabled") and cfg.get("auto_scan_new", True):
+        for src in cfg.get("sources", []):
+            if src.get("enabled", True) and src.get("chat_id"):
+                _MUSIC_CHAT_TENANTS.setdefault(int(src["chat_id"]), set()).add(uid)
+    MUSIC_SOURCE_CHAT_IDS.clear()
+    MUSIC_SOURCE_CHAT_IDS.update(_MUSIC_CHAT_TENANTS.keys())
 
 
 def _music_sync_memory_structures():
@@ -2408,7 +2423,7 @@ def _music_search_tracks(q, prefers_atmos=False, target_dur=None):
 
 
 def _music_direct_worker_url(track, count_dispatch: bool = False, ttl: int = 172800):
-    if not track or int(track.get("sizeBytes") or 0) <= 0:
+    if not track or int(track.get("sizeBytes") or 0) <= 0 or not _tenant_allows_shared_workers():
         return None
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
     if wp is None:
@@ -2486,19 +2501,19 @@ def _music_format_track_for_client(t, base_url):
 # ------------------------------------------------------------------------------
 
 async def _music_get_history_client():
-    """History scanning requires a User Session (Telegram forbids bots from get_chat_history)."""
-    owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
+    """History scanning strictly uses the active tenant's own Telegram User Session."""
+    owner_id = get_current_tenant_uid() or int(MUSIC_STATE.get("owner_user_id") or 0)
     if owner_id:
         uclient = await ensure_user_client(owner_id)
         if uclient and getattr(uclient, "is_connected", False):
             return uclient
+        return None
     for uid in (ADMINS or []):
         uclient = await ensure_user_client(int(uid))
         if uclient and getattr(uclient, "is_connected", False):
             MUSIC_STATE["owner_user_id"] = int(uid)
             return uclient
     return None
-
 
 def _music_parse_source_input(raw_input: str):
     """Parses -100123, -100123/42, @chan, @group/42, or t.me/c/123/42(/999)."""
@@ -3348,16 +3363,25 @@ async def stop_music_scan(preserve_resume=False):
     return {"status": "success", "message": "Scan paused and checkpoint saved to MongoDB."}
 
 async def _music_is_monitored_chat(_, __, message):
-    cfg = MUSIC_STATE.get("config") or {}
-    if not cfg.get("enabled") or not cfg.get("auto_scan_new", True):
-        return False
-    return bool(message.chat and message.chat.id in MUSIC_SOURCE_CHAT_IDS)
+    return bool(message.chat and int(message.chat.id) in MUSIC_SOURCE_CHAT_IDS)
 
 
 _is_music_source_filter = filters.create(_music_is_monitored_chat)
 
 
 async def _music_realtime_handler(client, message):
+    if not message.chat:
+        return
+    chat_id = int(message.chat.id)
+    for t_uid in list(_MUSIC_CHAT_TENANTS.get(chat_id, ())):
+        if client is not app and client is not USER_CLIENTS.get(t_uid):
+            continue
+        create_tenant_task(t_uid, _music_realtime_handler_tenant(t_uid, client, message))
+
+
+async def _music_realtime_handler_tenant(t_uid: int, client, message):
+    if not await db.has_permission(t_uid, "allow_music"):
+        return
     tid = None
     try:
         cfg = MUSIC_STATE.get("config") or {}
@@ -3670,13 +3694,27 @@ async def _auto_resume_music_scan(target_source_key=None):
     logger.warning("⚠️ [MusicAddon] Auto-resume skipped: Telegram User Session not ready.")
 
 
-async def init_music_addon_service():
-    """Loads config & cached catalog from MongoDB on boot and auto-resumes interrupted scans."""
+async def _boot_single_music_tenant(uid: int):
+    uid = int(uid)
+    perms = await db.get_user_permissions(uid)
+    set_tenant_shared_workers_flag(uid, bool(perms.get("allow_shared_workers", False)))
+    if not await db.has_permission(uid, "allow_music"):
+        MUSIC_STATE["ready"] = False
+        MUSIC_STATE["loaded"] = True
+        return
+
     cfg = await db.get_music_addon_config()
+    if not cfg and not perms.get("allow_core_db_fallback", False):
+        MUSIC_STATE["config"] = {"enabled": False, "sources": []}
+        MUSIC_STATE["owner_user_id"] = uid
+        MUSIC_STATE["ready"] = False
+        MUSIC_STATE["loaded"] = True
+        return
+
     changed = False
     was_interrupted = False
     if not cfg.get("url_secret"):
-        cfg["url_secret"] = os.environ.get("MUSIC_URL_SECRET", "").strip() or secrets.token_hex(6)
+        cfg["url_secret"] = (os.environ.get("MUSIC_URL_SECRET", "").strip() if db.is_owner(uid) else "") or secrets.token_hex(6)
         changed = True
     if "sources" not in cfg or not isinstance(cfg["sources"], list):
         cfg["sources"] = []
@@ -3692,28 +3730,33 @@ async def init_music_addon_service():
     if was_interrupted and not cfg.get("scan_wanted"):
         cfg["scan_wanted"] = True
         changed = True
+    cfg["owner_user_id"] = uid
     if changed:
-        await _music_save_config_safe(cfg)
+        try:
+            await _music_save_config_safe(cfg)
+        except Exception:
+            pass
 
     MUSIC_STATE["config"] = cfg
-    MUSIC_STATE["owner_user_id"] = int(cfg.get("owner_user_id") or (ADMINS[0] if ADMINS else 0))
+    MUSIC_STATE["owner_user_id"] = uid
+    MUSIC_STATE["loaded"] = True
+    register_tenant_route_keys("music", uid, cfg.get("url_secret", ""), cfg.get("auth_username", ""))
 
     if not cfg.get("enabled"):
         MUSIC_STATE["ready"] = False
-        MUSIC_SOURCE_CHAT_IDS.clear()
+        _music_refresh_source_chat_set()
         return
 
     stored = None
-    for attempt in range(1, 6):
+    for attempt in range(1, 4):
         try:
             stored = await db.get_all_music_tracks()
             break
         except Exception as exc:
-            logger.warning(f"⚠️ [MusicAddon] MongoDB catalog load failed (attempt {attempt}/5): {exc}")
-            if attempt < 5:
-                await asyncio.sleep(min(30, 5 * attempt))
+            logger.warning(f"⚠️ [MusicAddon] User {uid} DB load failed ({attempt}/3): {exc}")
+            if attempt < 3:
+                await asyncio.sleep(3 * attempt)
             else:
-                logger.error("❌ [MusicAddon] Could not load tracks after 5 attempts; keeping Music Server inactive.")
                 MUSIC_STATE["ready"] = False
                 return
 
@@ -3722,25 +3765,68 @@ async def init_music_addon_service():
         await _music_sync_memory_async()
         for src in cfg.get("sources", []):
             _music_recalc_source_counts(src)
-        logger.info(f"🎵 [MusicAddon] Loaded {len(MUSIC_TRACK_INDEX)} tracks from MongoDB.")
+        logger.info(f"🎵 [MusicAddon] User {uid} loaded {len(MUSIC_TRACK_INDEX)} track(s).")
 
     _music_refresh_source_chat_set()
-    if cfg.get("enabled"):
-        MUSIC_STATE["ready"] = True
-        await _music_bind_listeners()
-        uclient = await _music_get_history_client()
-        if uclient:
-            for src in cfg.get("sources", []):
-                try:
-                    await resolve_and_cache_peer(uclient, int(src["chat_id"]))
-                except Exception:
-                    pass
-        logger.info(f"🎵 [MusicAddon] Ready ({len(cfg['sources'])} source(s)) | /music/{cfg['url_secret']}/manifest.json")
-        if cfg.get("scan_wanted"):
-            asyncio.create_task(_auto_resume_music_scan(cfg.get("scan_target_key")))
-    else:
-        MUSIC_STATE["ready"] = False
+    MUSIC_STATE["ready"] = True
+    await _music_bind_listeners()
+    if cfg.get("scan_wanted"):
+        create_tenant_task(uid, _auto_resume_music_scan(cfg.get("scan_target_key")))
 
+
+async def ensure_music_tenant_loaded(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        if not MUSIC_STATE.get("loaded"):
+            await _boot_single_music_tenant(uid)
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def reload_user_music_state(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        MUSIC_STATE["loaded"] = False
+        MUSIC_TRACK_INDEX.clear()
+        MUSIC_TRACK_BY_ID.clear()
+        await _boot_single_music_tenant(uid)
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def unload_user_music_state(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        if MUSIC_STATE.get("scanning"):
+            await stop_music_scan()
+        unregister_tenant_route_keys("music", uid)
+        for cid in list(_MUSIC_CHAT_TENANTS.keys()):
+            _MUSIC_CHAT_TENANTS[cid].discard(uid)
+            if not _MUSIC_CHAT_TENANTS[cid]:
+                _MUSIC_CHAT_TENANTS.pop(cid, None)
+        MUSIC_SOURCE_CHAT_IDS.clear()
+        MUSIC_SOURCE_CHAT_IDS.update(_MUSIC_CHAT_TENANTS.keys())
+        clear_tenant_proxies(uid, group="music")
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def init_music_addon_service(user_id=None):
+    target_uids = [int(user_id)] if user_id is not None else await db.get_all_tenant_boot_uids()
+    for uid in target_uids:
+        if not await db.has_permission(uid, "allow_music"):
+            continue
+        tok = set_tenant_uid(uid)
+        try:
+            await db.ensure_music_indexes()
+            await _boot_single_music_tenant(uid)
+        except Exception as exc:
+            logger.debug(f"[MusicAddon] Boot skipped for user {uid}: {exc}")
+        finally:
+            reset_tenant_uid(tok)
 # ------------------------------------------------------------------------------
 # Secret Verification, Username/Password Auth & Base URL Helpers
 # ------------------------------------------------------------------------------
@@ -4789,36 +4875,22 @@ async def _music_subsonic_handler(request):
 # ------------------------------------------------------------------------------
 
 async def _music_get_mongo_size_bytes():
-    try:
-        stats = await db.db.command("collStats", "music_tracks")
-        return int(stats.get("size", 0)) + int(stats.get("totalIndexSize", 0))
-    except Exception:
-        count = len(MUSIC_TRACK_INDEX) if MUSIC_TRACK_INDEX else await db.db.music_tracks.count_documents({})
-        return count * 480
-        
+    sz = await db.get_music_storage_stats()
+    return sz if sz > 0 else len(MUSIC_TRACK_INDEX) * 480
+
+
 async def _api_music_get_config(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
-    cfg = MUSIC_STATE.get("config")
-    if not cfg:
-        cfg = await db.get_music_addon_config()
-        MUSIC_STATE["config"] = cfg
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
+    cfg = MUSIC_STATE.get("config") or {}
     if not cfg.get("url_secret"):
         cfg["url_secret"] = secrets.token_hex(6)
-        await _music_save_config_safe(cfg)
+        MUSIC_STATE["config"] = cfg
     cfg.setdefault("sources", [])
-    if MUSIC_TRACK_INDEX:
-        for src in cfg["sources"]:
-            _music_recalc_source_counts(src)
-    else:
-        for src in cfg["sources"]:
-            skey = src["key"]
-            tot_s = await db.db.music_tracks.count_documents({"source_key": skey})
-            tag_s = await db.db.music_tracks.count_documents({"source_key": skey, "tagged": True})
-            src["indexed_count"] = tot_s
-            src["tagged_count"] = tag_s
-            src["untagged_count"] = max(0, tot_s - tag_s)
+    for src in cfg["sources"]:
+        _music_recalc_source_counts(src)
     base = _music_base_url(request)
     root = _music_root_url(request)
     has_auth = _music_has_custom_login(cfg)
@@ -4840,17 +4912,9 @@ async def _api_music_get_config(request):
         "active_source_title": MUSIC_STATE["active_source_title"],
         "current_item": MUSIC_STATE.get("current_item", ""),
         "flood_wait_sec": max(0, int(MUSIC_STATE.get("flood_wait_until", 0.0) - time.time())),
-        "tracks_count": len(MUSIC_TRACK_INDEX) if MUSIC_TRACK_INDEX else await db.db.music_tracks.count_documents({}),
-        "tagged_count": sum(
-            1 for t in MUSIC_TRACK_INDEX
-            if t.get("tagged") is True
-            or (t.get("tagged") is None and (t.get("artist") or "").strip().lower() != "unknown artist")
-        ) if MUSIC_TRACK_INDEX else await db.db.music_tracks.count_documents({"tagged": True}),
-        "untagged_count": sum(
-            1 for t in MUSIC_TRACK_INDEX
-            if t.get("tagged") is False
-            or (t.get("tagged") is None and (t.get("artist") or "").strip().lower() == "unknown artist")
-        ) if MUSIC_TRACK_INDEX else await db.db.music_tracks.count_documents({"tagged": False}),
+        "tracks_count": len(MUSIC_TRACK_INDEX),
+        "tagged_count": sum(1 for t in MUSIC_TRACK_INDEX if _music_is_track_tagged(t)),
+        "untagged_count": sum(1 for t in MUSIC_TRACK_INDEX if not _music_is_track_tagged(t)),
         "total_errors": sum(int(s.get("error_count") or 0) for s in cfg.get("sources", [])),
         "recent_errors": MUSIC_STATE.get("recent_errors", [])[:30],
         "mongo_size_bytes": await _music_get_mongo_size_bytes(),
@@ -4865,8 +4929,9 @@ async def _api_music_get_config(request):
 
 async def _api_music_save_settings(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
     data = await _music_read_json(request)
     cfg = MUSIC_STATE.get("config") or await db.get_music_addon_config()
     MUSIC_STATE["config"] = cfg
@@ -4920,7 +4985,16 @@ async def _api_music_save_settings(request):
     cfg["auto_dedupe"] = bool(data.get("auto_dedupe", False))
     cfg["owner_user_id"] = int(uid)
 
+    other_sec = await db.resolve_user_by_addon_token("music", cfg["url_secret"])
+    if other_sec and other_sec != uid:
+        return web.json_response({"status": "error", "message": "That URL secret is already in use by another user."}, status=409)
+    if cfg.get("auth_username"):
+        other_u = await db.resolve_user_by_addon_auth_user("music", cfg["auth_username"])
+        if other_u and other_u != uid:
+            return web.json_response({"status": "error", "message": "That media username is already taken."}, status=409)
+
     await _music_save_config_safe(cfg)
+    register_tenant_route_keys("music", uid, cfg.get("url_secret", ""), cfg.get("auth_username", ""))
     MUSIC_STATE["owner_user_id"] = int(uid)
     MUSIC_STATE["ready"] = bool(cfg["enabled"])
 
@@ -4935,7 +5009,7 @@ async def _api_music_save_settings(request):
     else:
         if MUSIC_STATE["scanning"]:
             await stop_music_scan()
-        MUSIC_SOURCE_CHAT_IDS.clear()
+        _music_refresh_source_chat_set()
         MUSIC_FAST_START_CACHE.clear()
         MUSIC_TAG_SLICE_CACHE.clear()
         MUSIC_ARTWORK_CACHE.clear()
@@ -4957,9 +5031,10 @@ async def _api_music_save_settings(request):
 
 async def _api_music_add_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
-    data = await request.json()
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
+    data = await _music_read_json(request)
     raw_input = str(data.get("source", "")).strip()
     if not raw_input:
         return web.json_response({"status": "error", "message": "Enter a channel ID, group ID, topic ID (-100.../topic), @username, or link."}, status=400)
@@ -5020,8 +5095,9 @@ async def _music_read_json(request):
 
 async def _api_music_remove_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
     data = await _music_read_json(request)
     key = str(data.get("key", "")).strip()
     delete_tracks = bool(data.get("delete_tracks", True))
@@ -5050,8 +5126,9 @@ async def _api_music_remove_source(request):
 
 async def _api_music_scan_control(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
     data = await _music_read_json(request)
     action = str(data.get("action") or request.query.get("action") or "resume").strip().lower()
     source_key = data.get("source_key") or request.query.get("source_key") or None
@@ -5075,8 +5152,9 @@ async def _api_music_scan_control(request):
 
 async def _api_music_deduplicate(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
     data = await _music_read_json(request)
     confirm = bool(data.get("confirm", False))
     if confirm and MUSIC_STATE.get("scanning"):
@@ -5090,8 +5168,9 @@ async def _api_music_deduplicate(request):
 
 async def _api_music_backup_download(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.Response(status=403, text="Admin access required")
+    if not await db.has_permission(uid, "allow_music"):
+        return web.Response(status=403, text="Music server is restricted on your account.")
+    await ensure_music_tenant_loaded(uid)
     cfg = MUSIC_STATE.get("config") or await db.get_music_addon_config()
     raw_tracks = MUSIC_TRACK_INDEX if MUSIC_TRACK_INDEX else await db.get_all_music_tracks()
     tracks = [_music_strip_internal_fields(t) for t in raw_tracks]
@@ -5112,8 +5191,9 @@ async def _api_music_backup_download(request):
 
 async def _api_music_backup_restore(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
     if MUSIC_STATE.get("scanning"):
         await stop_music_scan()
     data = await request.post()
@@ -5139,6 +5219,7 @@ async def _api_music_backup_restore(request):
         if not restored_cfg.get("url_secret"):
             restored_cfg["url_secret"] = (MUSIC_STATE.get("config") or {}).get("url_secret") or secrets.token_hex(6)
         await db.set_music_addon_config(restored_cfg)
+        register_tenant_route_keys("music", uid, restored_cfg.get("url_secret", ""), restored_cfg.get("auth_username", ""))
         MUSIC_STATE["config"] = restored_cfg
         _music_refresh_source_chat_set()
 
@@ -5163,17 +5244,64 @@ async def _api_music_backup_restore(request):
     })
 
 
+async def _resolve_music_request_uid(request):
+    if request.path.startswith("/api/music/"):
+        return request.get("authenticated_user_id")
+    if not request.path.startswith("/music/"):
+        return None
+    parts = [p for p in request.path.split("/") if p]  # ["music", seg, ...]
+    if len(parts) >= 2 and parts[1] not in ("dav", "rest"):
+        sec = parts[1]
+        uid = MUSIC_SECRET_TO_UID.get(sec)
+        if uid is None:
+            uid = await db.resolve_user_by_addon_token("music", sec)
+            if uid is not None:
+                MUSIC_SECRET_TO_UID[sec] = uid
+        return uid
+    # Static /music/dav/... or /music/rest/... -> resolve by Basic Auth or ?u= username
+    b_user, _ = _music_parse_basic_auth(request)
+    uname = (b_user or request.query.get("u") or "").strip().lower()
+    if uname:
+        uid = MUSIC_AUTHUSER_TO_UID.get(uname)
+        if uid is None:
+            uid = await db.resolve_user_by_addon_auth_user("music", uname)
+            if uid is not None:
+                MUSIC_AUTHUSER_TO_UID[uname] = uid
+        return uid
+    return None
+
+
 @web.middleware
 async def _music_enabled_middleware(request, handler):
-    if request.path.startswith("/music/"):
-        if not (MUSIC_STATE.get("config") or {}).get("enabled", False):
-            return web.json_response(
-                {"error": "Music server is currently disabled."},
-                status=503,
-                headers=_music_cors_headers({"Cache-Control": "no-store"}),
-            )
-    return await handler(request)
+    if not (request.path.startswith("/music/") or request.path.startswith("/api/music/")):
+        return await handler(request)
+    if request.method == "OPTIONS":
+        return await handler(request)
 
+    uid = await _resolve_music_request_uid(request)
+    if request.path.startswith("/music/"):
+        if uid is None:
+            if request.path.startswith("/music/dav"):
+                return web.Response(status=401, text="Unauthorized", headers=_music_cors_headers({"WWW-Authenticate": 'Basic realm="DestinyMusic WebDAV"'}))
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_music_cors_headers())
+        if not await db.is_user_approved(uid) or not await db.has_permission(uid, "allow_music"):
+            return web.json_response({"error": "Music access disabled for this account."}, status=403, headers=_music_cors_headers())
+
+    tok = set_tenant_uid(uid)
+    try:
+        if uid is not None:
+            await ensure_music_tenant_loaded(uid)
+            if request.path.startswith("/music/") and not (MUSIC_STATE.get("config") or {}).get("enabled", False):
+                return web.json_response(
+                    {"error": "Music server is currently disabled."},
+                    status=503,
+                    headers=_music_cors_headers({"Cache-Control": "no-store"}),
+                )
+        return await handler(request)
+    except (NoUserDatabaseError, AllShardsFullError) as db_err:
+        return web.json_response({"status": "error", "message": str(db_err)}, status=400)
+    finally:
+        reset_tenant_uid(tok)
 
 def register_music_addon_routes(app_web):
     app_web.middlewares.append(_music_enabled_middleware)
