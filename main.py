@@ -368,18 +368,44 @@ async def access_control_guard(client: Client, message: Message):
         user_id = message.sender_chat.id
     else:
         return
-        
-    # 1. Stop if not approved for basic bot usage
+
+    # 1. Stop if not approved or currently suspended
     if not await db.is_user_approved(user_id):
         raise StopPropagation
-        
-    # 2. Dynamic Admin Shield: Prevent revoked admins from using Admin Commands
+
+    # 2. Strict 3-tier RBAC + per-user feature restriction gates
     if message.text and message.text.startswith("/"):
-        cmd = message.text.split()[0].lower().strip("/")
-        admin_cmds = ["log", "pixel", "speedtest", "status", "botstats", "sos", "broadcast", "spectrogram", "spec", "mi", "mediainfo"]
-        if cmd in admin_cmds:
+        cmd = message.text.split()[0].lower().lstrip("/").split("@", 1)[0]
+
+        # Owner/Admin-ONLY commands (Sudo is strictly blocked)
+        strict_admin_cmds = {
+            "log", "broadcast", "update", "restart",
+            "adduser", "removeuser", "restrict", "killuser", "canceluser",
+        }
+        if cmd in strict_admin_cmds:
             if not await db.is_user_admin(user_id):
                 raise StopPropagation
+
+        # Sudo + Admin ops/utility commands
+        sudo_cmds = {"pixel", "speedtest", "status", "botstats", "sos", "spectrogram", "spec", "mi", "mediainfo"}
+        if cmd in sudo_cmds:
+            if not await db.is_user_sudo(user_id):
+                raise StopPropagation
+
+        # Per-user DL & Watch feature restrictions (Admin always bypasses via has_permission)
+        if cmd in {"dl", "queue"} and not await db.has_permission(user_id, "allow_dl"):
+            try:
+                await message.reply("⛔ **Downloads are restricted on your account by the Administrator.**")
+            except Exception:
+                pass
+            raise StopPropagation
+
+        if cmd in {"watch", "watchers", "unwatch"} and not await db.has_permission(user_id, "allow_watch"):
+            try:
+                await message.reply("⛔ **Watchers are restricted on your account by the Administrator.**")
+            except Exception:
+                pass
+            raise StopPropagation
 
 BOT_START_TIME = time.time()
 WATCHER_LAST_RUN = {} # Tracks strict delays between live watcher messages
@@ -645,6 +671,7 @@ _load_split_file("media/transcode.py")
 _load_split_file("streaming/tg_stream.py")
 _load_split_file("core/hyper_dl.py")
 _load_split_file("streaming/zip_engine.py")
+_load_split_file("streaming/tenant_ctx.py")
 _load_split_file("streaming/music_addon.py")
 _load_split_file("streaming/video_addon.py")
 _load_split_file("streaming/gdrive_addon.py")
@@ -652,10 +679,195 @@ _load_split_file("streaming/http_index_addon.py")
 _load_split_file("web/server.py")
 _load_split_file("media/dsp_analyzer.py")
 _load_split_file("core/live_engine.py")
+_load_split_file("database/backup_engine.py")
 
 # --- DASHBOARD UPDATER ---
 # ==============================================================================
 import datetime
+
+# ==============================================================================
+# --- ADMIN GOD-MODE: CROSS-USER CANCEL, STOP & REVOKE HELPERS ---
+# ==============================================================================
+async def _refresh_global_watcher_sources():
+    """Rebuilds GLOBAL_WATCHER_SOURCES from active watchers in MongoDB."""
+    new_sources = set()
+    try:
+        cursor = await db.get_all_watchers()
+        async for w in cursor:
+            if w.get("source_id") is not None:
+                new_sources.add(int(w["source_id"]))
+    except Exception:
+        pass
+    GLOBAL_WATCHER_SOURCES.clear()
+    GLOBAL_WATCHER_SOURCES.update(new_sources)
+
+
+async def force_cancel_user_task(target_user_id: int, task_uuid: str) -> bool:
+    """Cancels an active or queued download/batch task for any target user."""
+    uid = int(target_user_id)
+    tid = str(task_uuid or "").strip()
+    if not tid:
+        return False
+    found = False
+
+    # 1. Active running task
+    if tid in ACTIVE_PROCESSES.get(uid, {}) or tid in ACTIVE_TASK_OBJECTS:
+        CANCEL_FLAGS[tid] = True
+        cleanup_task_memory(uid, tid)
+        found = True
+
+    # 2. Queued task
+    q = TASK_QUEUE.get(uid)
+    if q:
+        before = len(q)
+        TASK_QUEUE[uid] = [item for item in q if str(item.get("task_uuid", "")) != tid]
+        if len(TASK_QUEUE[uid]) < before:
+            found = True
+
+    # 3. Auto-resume DB checkpoint
+    try:
+        res = await db.db.active_tasks.delete_one({"task_uuid": tid, "user_id": uid})
+        if res.deleted_count > 0:
+            found = True
+    except Exception:
+        pass
+
+    return found
+
+
+async def force_cancel_all_user_tasks(target_user_id: int) -> dict:
+    """Hard-cancels ALL active, queued, and editor tasks for a target user."""
+    uid = int(target_user_id)
+    active_ids = list(ACTIVE_PROCESSES.get(uid, {}).keys())
+    for tid in active_ids:
+        CANCEL_FLAGS[tid] = True
+        cleanup_task_memory(uid, tid)
+
+    batch_temp.IS_BATCH[uid] = True
+    queued_count = len(TASK_QUEUE.get(uid, []))
+    TASK_QUEUE.pop(uid, None)
+
+    editor_cancelled = 0
+    if "EDITOR_ACTIVE_TASKS" in globals():
+        for eid, einfo in list(EDITOR_ACTIVE_TASKS.items()):
+            if int(einfo.get("user_id", 0)) == uid:
+                t = einfo.get("task")
+                if t and not t.done():
+                    t.cancel()
+                editor_cancelled += 1
+
+    try:
+        await db.db.active_tasks.delete_many({"user_id": uid})
+    except Exception:
+        pass
+
+    return {
+        "active_cancelled": len(active_ids),
+        "queued_cleared": queued_count,
+        "editor_cancelled": editor_cancelled,
+    }
+
+
+async def force_stop_user_watcher(target_user_id: int, watcher_id: str) -> bool:
+    """Deletes a specific watcher for any user, kills its worker task, and cancels active watcher jobs."""
+    uid = int(target_user_id)
+    wid = str(watcher_id or "").strip()
+    if not wid:
+        return False
+    try:
+        oid = ObjectId(wid)
+    except Exception:
+        return False
+
+    watcher = await db.db.watchers.find_one({"_id": oid, "user_id": uid})
+    if not watcher:
+        return False
+
+    await db.db.watchers.delete_one({"_id": oid, "user_id": uid})
+
+    # Cancel live worker task & drain queue
+    if "WATCHER_WORKERS" in globals():
+        w_task = WATCHER_WORKERS.pop(wid, None)
+        if w_task and not w_task.done():
+            w_task.cancel()
+    if "WATCHER_QUEUES" in globals():
+        WATCHER_QUEUES.pop(wid, None)
+
+    # Cancel any currently forwarding task spawned by this watcher
+    src_id = watcher.get("source_id")
+    for tid, info in list(ACTIVE_PROCESSES.get(uid, {}).items()):
+        if info.get("is_watcher") and info.get("source_id") == src_id:
+            CANCEL_FLAGS[tid] = True
+            cleanup_task_memory(uid, tid)
+
+    await _refresh_global_watcher_sources()
+    return True
+
+
+async def force_stop_all_user_watchers(target_user_id: int) -> int:
+    """Stops and removes ALL watchers belonging to target_user_id."""
+    uid = int(target_user_id)
+    wids = []
+    cursor = await db.get_user_watchers(uid)
+    async for w in cursor:
+        wids.append(str(w["_id"]))
+    stopped = 0
+    for wid in wids:
+        if await force_stop_user_watcher(uid, wid):
+            stopped += 1
+    return stopped
+
+
+async def force_disconnect_user_runtime(target_user_id: int, stop_watchers: bool = True, purge_sessions: bool = False) -> dict:
+    """
+    Full Admin Kill-Switch for a revoked or suspended user:
+    cancels all DL/Editor tasks, stops watchers, stops user client & worker bots,
+    and closes their Multi-MongoDB connections & addon caches.
+    """
+    uid = int(target_user_id)
+    task_res = await force_cancel_all_user_tasks(uid)
+    watchers_stopped = await force_stop_all_user_watchers(uid) if stop_watchers else 0
+
+    # Stop user's Pyrogram session
+    uclient = USER_CLIENTS.pop(uid, None)
+    if uclient is not None:
+        try:
+            await uclient.stop()
+        except Exception:
+            pass
+
+    # Stop user's worker bot pools
+    bots_stopped = 0
+    for pool_name in ("USER_TASK_BOTS", "USER_STREAM_BOTS", "USER_MUSIC_BOTS"):
+        pool = globals().get(pool_name)
+        if isinstance(pool, dict) and uid in pool:
+            for b in list(pool.pop(uid, [])):
+                bots_stopped += 1
+                try:
+                    await b.stop()
+                except Exception:
+                    pass
+
+    # Close Multi-MongoDB clients & unload per-user addon caches (Stage 3 hooks)
+    if "user_storage" in globals() and user_storage is not None:
+        await user_storage.invalidate_user(uid)
+    for hook_name in ("unload_user_video_state", "unload_user_music_state", "unload_user_http_index_state"):
+        fn = globals().get(hook_name)
+        if callable(fn):
+            try:
+                await fn(uid)
+            except Exception:
+                pass
+
+    if purge_sessions:
+        await db.set_session(uid, None)
+
+    return {
+        **task_res,
+        "watchers_stopped": watchers_stopped,
+        "bots_stopped": bots_stopped,
+    }
+
 
 # ==============================================================================
 # --- MAIN ENTRY POINT ---
@@ -818,18 +1030,30 @@ async def main():
             BotCommand("restart", "🚦 Restart bot server (Admin)")
         ]
 
+        sudo_commands = public_commands + [
+            BotCommand("botstats", "📊 Check detailed user & task stats"),
+            BotCommand("status", "🖥 Check system RAM/CPU/Uptime"),
+            BotCommand("pixel", "✨ Bypass Pixeldrain links"),
+            BotCommand("sos", "⚙️ Deep System Statistics"),
+            BotCommand("mediainfo", "🔍 Technical File MetaData"),
+            BotCommand("speedtest", "🚀 Test Server Speed"),
+            BotCommand("spectrogram", "📉 Audio Spectrogram"),
+        ]
+
         await app.set_bot_commands(public_commands, scope=BotCommandScopeDefault())
 
-        all_admins = set(ADMINS + SUDOS)
-        
-        for admin_id in all_admins:
+        eff_admins, eff_sudos, _, _ = await db.get_access_control()
+        for admin_id in set(eff_admins):
             try:
-                await app.set_bot_commands(
-                    admin_commands, 
-                    scope=BotCommandScopeChat(chat_id=admin_id)
-                )
+                await app.set_bot_commands(admin_commands, scope=BotCommandScopeChat(chat_id=admin_id))
             except Exception as e:
                 logger.warning(f"⚠️ Could not set commands for Admin {admin_id}: {e}")
+
+        for sudo_id in set(eff_sudos) - set(eff_admins):
+            try:
+                await app.set_bot_commands(sudo_commands, scope=BotCommandScopeChat(chat_id=sudo_id))
+            except Exception as e:
+                logger.warning(f"⚠️ Could not set commands for Sudo {sudo_id}: {e}")
                 
         logger.info("✅ Commands Updated: Public vs Admin scopes set!")
         
@@ -854,6 +1078,9 @@ async def main():
             logger.error(f"Failed to load watchers/sessions from DB: {e}")
 
     async def _init_single_watcher(user_id):
+        if not await db.is_user_approved(user_id):
+            logger.info(f"⛔ Skipping session boot for suspended/revoked user {user_id}.")
+            return
         user_session = await db.get_session(user_id)
         if not user_session or user_id in USER_CLIENTS:
             return
@@ -890,6 +1117,12 @@ async def main():
     # Start the web health check
     asyncio.create_task(start_koyeb_health_check())
 
+    # Boot Per-User Saved Messages Auto-Backup Scheduler & Multi-MongoDB Keep-Alive
+    bg_tasks = []
+    if db_ready:
+        bg_tasks.append(asyncio.create_task(run_user_backup_scheduler()))
+        bg_tasks.append(asyncio.create_task(run_storage_keepalive_loop()))
+
     # Boot Music Addon (creates indexes, loads cached tracks from MongoDB & binds live listener)
     if db_ready and "init_music_addon_service" in globals():
         asyncio.create_task(db.ensure_music_indexes())
@@ -913,6 +1146,10 @@ async def main():
                 source_thread = w.get("source_thread")
                 last_processed = int(w.get("last_msg_id", 0) or 0)
                 owner_id = w["user_id"]
+
+                if not await db.has_permission(owner_id, "allow_watch"):
+                    logger.info(f"⛔ Skipping Watcher {wid} for restricted/suspended user {owner_id}.")
+                    continue
 
                 owner_client = USER_CLIENTS.get(owner_id)
                 fetcher = owner_client if (owner_client and owner_client.is_connected) else app
@@ -963,6 +1200,9 @@ async def main():
             async def _resume_single_task(task):
                 t_user_id = task["user_id"]
                 t_uuid = task["task_uuid"]
+                if not await db.has_permission(t_user_id, "allow_dl"):
+                    logger.info(f"⛔ Skipping Auto-Resume task {t_uuid} for restricted/suspended user {t_user_id}.")
+                    return
                 
                 log_msg = (
                     f"♻️ **AUTO-RESUME ACTIVATED!**\n"
@@ -1050,6 +1290,15 @@ async def main():
     except Exception:
         pass
 
+    for t in bg_tasks:
+        if not t.done():
+            t.cancel()
+    try:
+        if "user_storage" in globals() and user_storage is not None:
+            for pool in list(user_storage._pools.values()):
+                pool.close()
+    except Exception:
+        pass
     try:
         db._client.close()
     except Exception:
