@@ -3936,18 +3936,24 @@ async def _v_purge_stale_split_docs(chat_id: int, anchor_msg_id: int, parts_map:
 
 async def _v_consolidate_existing_splits():
     """Auto-stitches unstitched consecutive split video parts already stored in MongoDB."""
-    groups = {}
-    for item in _video_store().iter_video_items(batch_size=1000):
-        if item.get("is_split_video") or item.get("is_zip_entry"):
-            continue
-        sp = _v_parse_split_info(item.get("fileName") or "")
-        if not sp or sp[3]:
-            continue
-        norm_key, part_num, stripped_name, _ = sp
-        chat_id = int(item.get("chat_id") or 0)
-        if not chat_id:
-            continue
-        groups.setdefault((chat_id, norm_key), []).append((part_num, stripped_name, item))
+    store = _video_store()
+
+    def _scan_groups():
+        g = {}
+        for item in store.iter_video_items(batch_size=1000):
+            if item.get("is_split_video") or item.get("is_zip_entry"):
+                continue
+            sp = _v_parse_split_info(item.get("fileName") or "")
+            if not sp or sp[3]:
+                continue
+            norm_key, part_num, stripped_name, _ = sp
+            chat_id = int(item.get("chat_id") or 0)
+            if not chat_id:
+                continue
+            g.setdefault((chat_id, norm_key), []).append((part_num, stripped_name, item))
+        return g
+
+    groups = await asyncio.to_thread(_scan_groups)
 
     updated_anchors = []
     delete_ids = []
@@ -4022,7 +4028,7 @@ async def _v_repair_existing_part_videos():
     try:
         # 1. Inspect only unverified stitched non-ZIP video items
         store = _video_store()
-        candidates = [
+        candidates = await asyncio.to_thread(lambda: [
             v for v in store.iter_video_items(batch_size=1000)
             if v.get("is_split_video")
             and not v.get("is_zip_entry")
@@ -4030,7 +4036,7 @@ async def _v_repair_existing_part_videos():
             and isinstance(v.get("zip_parts"), list)
             and len(v["zip_parts"]) >= 2
             and int(v.get("chat_id") or 0) != 0
-        ]
+        ])
 
         to_delete_ids = []
         to_upsert = []
@@ -4144,16 +4150,21 @@ async def _v_repair_existing_part_videos():
                     logger.info(f"✂️ [VideoAddon] Un-stitched {len(part_infos)} standalone parts -> {base_fn} (Part 1..{len(part_infos)})")
 
         # 2. Backfill segment_part on already-indexed standalone files (TG + GDrive)
-        backfilled = 0
-        for item in store.iter_video_items(batch_size=1000):
-            if item.get("is_split_video") or item.get("segment_part"):
-                continue
-            fn = item.get("fileName") or ""
-            m = _V_STANDALONE_PART_VIDEO_RE.search(fn)
-            if m and int(m.group(1)) > 0:
-                item["segment_part"] = int(m.group(1))
-                to_upsert.append(_v_strip_internal(item))
-                backfilled += 1
+        def _scan_backfill():
+            bf = []
+            for item in store.iter_video_items(batch_size=1000):
+                if item.get("is_split_video") or item.get("segment_part"):
+                    continue
+                fn = item.get("fileName") or ""
+                m = _V_STANDALONE_PART_VIDEO_RE.search(fn)
+                if m and int(m.group(1)) > 0:
+                    item["segment_part"] = int(m.group(1))
+                    bf.append(_v_strip_internal(item))
+            return bf
+
+        bf_docs = await asyncio.to_thread(_scan_backfill)
+        backfilled = len(bf_docs)
+        to_upsert.extend(bf_docs)
 
         if to_delete_ids or to_upsert:
             if to_delete_ids:
@@ -4443,7 +4454,7 @@ async def _video_re_enrich_unmatched():
         my_task = asyncio.current_task()
         try:
             batch = []
-            targets = _video_store().list_unmatched_videos()
+            targets = await asyncio.to_thread(_video_store().list_unmatched_videos)
             for idx, item in enumerate(targets, start=1):
                 if VIDEO_STATE["stop_requested"]:
                     break
@@ -4776,39 +4787,41 @@ async def _boot_single_video_tenant(uid: int):
 
 
 async def _video_ensure_sqlite_hydrated(uid: int, cfg: dict, force: bool = False) -> tuple:
-    store = sqlite_cache.get(uid)
-    if not force and store.get_meta("video_synced") == "1":
-        v_tot = store.count_video()[0]
-        s_tot = store.count_video_subtitles()
-        if v_tot > 0 or await db.count_video_items(user_id=uid) == 0:
-            return v_tot, s_tot
+    async with _VIDEO_SYNC_LOCK:
+        store = sqlite_cache.get(uid)
+        if not force and store.get_meta("video_synced") == "1":
+            v_tot = store.count_video()[0]
+            s_tot = store.count_video_subtitles()
+            if v_tot > 0 or await db.count_video_items(user_id=uid) == 0:
+                return v_tot, s_tot
 
-    src_maps = _video_source_maps(cfg)
-    await asyncio.to_thread(store.clear_video)
-    await asyncio.to_thread(store.clear_video_subtitles)
-    v_loaded, s_loaded = 0, 0
-    for attempt in range(1, 4):
-        try:
-            async for batch in db.iter_video_items_batches(user_id=uid, page_size=2000):
-                await asyncio.to_thread(store.upsert_video_items, batch, src_maps)
-                v_loaded += len(batch)
-            async for sbatch in db.iter_video_subtitles_batches(user_id=uid, page_size=2000):
-                await asyncio.to_thread(store.upsert_video_subtitles, sbatch)
-                s_loaded += len(sbatch)
-            store.set_meta("video_synced", "1")
-            _v_trim_ram()
-            return v_loaded, s_loaded
-        except Exception as exc:
-            logger.warning(f"⚠️ [VideoAddon] User {uid} SQLite sync failed ({attempt}/3): {exc}")
-            if attempt < 3:
-                await asyncio.sleep(3 * attempt)
-                await asyncio.to_thread(store.clear_video)
-                await asyncio.to_thread(store.clear_video_subtitles)
-                v_loaded, s_loaded = 0, 0
-            else:
-                raise
-    return v_loaded, s_loaded
-
+        src_maps = _video_source_maps(cfg)
+        await asyncio.to_thread(store.clear_video)
+        await asyncio.to_thread(store.clear_video_subtitles)
+        v_loaded, s_loaded = 0, 0
+        seen_full = {}
+        for attempt in range(1, 4):
+            try:
+                async for batch in db.iter_video_items_batches(user_id=uid, page_size=2000):
+                    await asyncio.to_thread(store.upsert_video_items, batch, src_maps, seen_full, True)
+                    v_loaded += len(batch)
+                async for sbatch in db.iter_video_subtitles_batches(user_id=uid, page_size=2000):
+                    await asyncio.to_thread(store.upsert_video_subtitles, sbatch)
+                    s_loaded += len(sbatch)
+                store.set_meta("video_synced", "1")
+                _v_trim_ram()
+                return v_loaded, s_loaded
+            except Exception as exc:
+                logger.warning(f"⚠️ [VideoAddon] User {uid} SQLite sync failed ({attempt}/3): {exc}")
+                if attempt < 3:
+                    await asyncio.sleep(3 * attempt)
+                    await asyncio.to_thread(store.clear_video)
+                    await asyncio.to_thread(store.clear_video_subtitles)
+                    seen_full.clear()
+                    v_loaded, s_loaded = 0, 0
+                else:
+                    raise
+        return v_loaded, s_loaded
 
 async def ensure_video_tenant_loaded(uid: int):
     uid = int(uid)
@@ -5194,7 +5207,7 @@ async def _v_manifest_handler(request):
     except Exception:
         pass
 
-    st_counts = _video_store().video_dashboard_stats()
+    st_counts = await asyncio.to_thread(_video_store().video_dashboard_stats)
     gd_cnt = st_counts["gdrive"]
     tg_cnt = st_counts["total"] - gd_cnt
     desc_parts = [f"{tg_cnt} Telegram"]
@@ -5353,7 +5366,7 @@ async def _v_meta_handler(request):
         return web.json_response({"meta": {k: v for k, v in m_obj.items() if v is not None}}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
 
     lookup_id = _v_normalize_lookup_id(raw_id)
-    items = VIDEO_BY_CANONICAL.get(lookup_id, [])
+    items = await asyncio.to_thread(_video_store().find_videos_by_canonical, lookup_id)
     if not items:
         return web.json_response({"meta": {}}, headers=_v_cors_headers())
 
@@ -5443,7 +5456,7 @@ async def _v_stream_handler(request):
             base_id = ":".join(parts[:-2])
             season_filter, ep_filter = int(parts[-2]), int(parts[-1])
 
-    candidates = list(VIDEO_BY_CANONICAL.get(base_id, []))
+    candidates = await asyncio.to_thread(_video_store().find_videos_by_canonical, base_id)
     if req_type == "movie":
         candidates = [c for c in candidates if (c.get("media_type") == "movie") or bool(c.get("is_anime_movie"))]
     elif req_type == "series":
@@ -5652,7 +5665,7 @@ async def _v_subtitles_handler(request):
             base_id = ":".join(parts[:-2])
             season_f, ep_f = int(parts[-2]), int(parts[-1])
 
-    subs = list(VIDEO_SUBS_BY_CANONICAL.get(base_id, []))
+    subs = await asyncio.to_thread(_video_store().find_subtitles_by_canonical, base_id)
     if req_type == "series" and ep_f is not None:
         subs = [s for s in subs if int(s.get("season") or 1) == season_f and int(s.get("episode") or 0) == ep_f]
 
@@ -5749,7 +5762,9 @@ async def _v_stream_video(item_id: str, request):
             msg = await get_client_msg(primary, chat_id, msg_id)
             media = msg.video or msg.document
             total_size = int(getattr(media, "file_size", 0) or 0)
-            item["sizeBytes"] = total_size
+            if total_size > 0:
+                item["sizeBytes"] = total_size
+                create_tenant_task(owner_id, db.upsert_video_item(_v_strip_internal(item)))
         except Exception:
             return web.Response(status=500, text="Unable to determine video size", headers=_v_cors_headers())
     if total_size <= 0:
@@ -6091,21 +6106,32 @@ async def _v_m3u_handler(request):
     )
     await resp.prepare(request)
     await resp.write(b"#EXTM3U\n")
-    buf = []
-    for v in store.iter_video_items_m3u(batch_size=1000):
-        grp = f"{v.get('sourceFolder') or 'Cinema'} / {(v.get('media_type') or 'movie').title()}"
-        logo = f' tvg-logo="{v["poster"]}"' if v.get("poster") else ""
-        ep_tag = f" S{int(v['season']):02d}E{int(v['episode']):02d}" if (v.get("season") and v.get("episode")) else ""
-        part_tag = f" - Part {int(v['segment_part'])}" if v.get("segment_part") else ""
-        label = f"{v.get('title') or v.get('clean_title')}{ep_tag}{part_tag} [{v.get('resolution') or 'HD'}]"
-        safe_fn = quote(v.get("_dav_filename") or v.get("fileName") or f"{v['id']}.mkv", safe="-_.~(),'!+;=@")
-        buf.append(f'#EXTINF:-1{logo} group-title="{grp}",{label}\n{base}/video/{v["id"]}/{safe_fn}\n')
-        if len(buf) >= 250:
-            await resp.write("".join(buf).encode("utf-8"))
-            buf.clear()
-    if buf:
-        await resp.write("".join(buf).encode("utf-8"))
-    await resp.write_eof()
+    it = store.iter_video_items_m3u(batch_size=1000)
+
+    def _next_chunk():
+        lines = []
+        for _ in range(300):
+            v = next(it, None)
+            if v is None:
+                break
+            grp = f"{v.get('sourceFolder') or 'Cinema'} / {(v.get('media_type') or 'movie').title()}"
+            logo = f' tvg-logo="{v["poster"]}"' if v.get("poster") else ""
+            ep_tag = f" S{int(v['season']):02d}E{int(v['episode']):02d}" if (v.get("season") and v.get("episode")) else ""
+            part_tag = f" - Part {int(v['segment_part'])}" if v.get("segment_part") else ""
+            label = f"{v.get('title') or v.get('clean_title')}{ep_tag}{part_tag} [{v.get('resolution') or 'HD'}]"
+            safe_fn = quote(v.get("_dav_filename") or v.get("fileName") or f"{v['id']}.mkv", safe="-_.~(),'!+;=@")
+            lines.append(f'#EXTINF:-1{logo} group-title="{grp}",{label}\n{base}/video/{v["id"]}/{safe_fn}\n')
+        return "".join(lines).encode("utf-8") if lines else b""
+
+    try:
+        while True:
+            payload = await asyncio.to_thread(_next_chunk)
+            if not payload:
+                break
+            await resp.write(payload)
+        await resp.write_eof()
+    finally:
+        it.close()
     return resp
 
 # ------------------------------------------------------------------------------
@@ -6239,19 +6265,19 @@ async def _v_webdav_handler(request):
 
     if method in ("GET", "HEAD"):
         if not subpath:
-            tot = store.count_video()[0]
+            tot = (await asyncio.to_thread(store.count_video))[0]
             return web.Response(status=200, text="" if method == "HEAD" else f"DestinyCinema WebDAV active ({tot} videos).", headers=_v_cors_headers())
         segs_lower = [s.strip().lower() for s in subpath.split("/") if s]
         if segs_lower and segs_lower[-1] in ("movie.nfo", "tvshow.nfo") and len(segs_lower) == 5:
-            _, _, leaf_items = store.video_dav_list_dir(segs_lower[:-1])
+            _, _, leaf_items = await asyncio.to_thread(store.video_dav_list_dir, segs_lower[:-1])
             if leaf_items:
                 nfo_b = _v_build_nfo_bytes(leaf_items[0])
                 return web.Response(
                     body=b"" if method == "HEAD" else nfo_b,
                     headers=_v_cors_headers({"Content-Type": "text/xml; charset=utf-8", "Content-Length": str(len(nfo_b))}),
                 )
-        iid = store.video_dav_resolve_item_id(segs_lower)
-        if not iid or not store.has_video_item(iid):
+        iid = await asyncio.to_thread(store.video_dav_resolve_item_id, segs_lower)
+        if not iid or not await asyncio.to_thread(store.has_video_item, iid):
             return web.Response(status=404, text="File not found", headers=_v_cors_headers())
         return await _v_stream_video(iid, request)
 
@@ -6288,11 +6314,17 @@ async def _api_video_get_config(request):
         VIDEO_STATE["config"] = cfg
     cfg.setdefault("sources", [])
     store = _video_store(uid)
-    vstats = store.video_dashboard_stats()
-    sub_cnt = store.count_video_subtitles()
-    if vstats["total"] > 0:
-        for s in cfg["sources"]:
-            _v_recalc_source_counts(s)
+
+    def _read_video_stats():
+        vs = store.video_dashboard_stats()
+        sc = store.count_video_subtitles()
+        src_counts = {s["key"]: store.count_video(s["key"]) for s in cfg["sources"]} if vs["total"] > 0 else {}
+        return vs, sc, src_counts
+
+    vstats, sub_cnt, src_counts = await asyncio.to_thread(_read_video_stats)
+    for s in cfg["sources"]:
+        if s["key"] in src_counts:
+            s["indexed_count"], s["matched_count"], s["unmatched_count"] = src_counts[s["key"]]
     base = _video_base_url(request)
     root = _video_root_url(request)
     has_auth = _video_has_custom_login(cfg)
@@ -6611,11 +6643,13 @@ async def _api_video_backup_restore(request):
     if not file_field:
         return web.json_response({"status": "error", "message": "No backup file uploaded."}, status=400)
 
-    raw_bytes = file_field.file.read()
+    raw_bytes = await asyncio.to_thread(file_field.file.read)
     try:
-        if raw_bytes[:2] == b"\x1f\x8b":
-            raw_bytes = await asyncio.to_thread(gzip.decompress, raw_bytes)
-        parsed = json.loads(raw_bytes.decode("utf-8"))
+        def _decode_bk(buf: bytes):
+            if buf[:2] == b"\x1f\x8b":
+                buf = gzip.decompress(buf)
+            return json.loads(buf.decode("utf-8"))
+        parsed = await asyncio.to_thread(_decode_bk, raw_bytes)
     except Exception as exc:
         return web.json_response({"status": "error", "message": f"Invalid backup: {exc}"}, status=400)
 
@@ -6638,11 +6672,16 @@ async def _api_video_backup_restore(request):
         and i.get("id")
         and ((i.get("chat_id") and i.get("msg_id")) or (i.get("provider") == "gdrive" and i.get("gdrive_file_id")))
     ]
+    store = _video_store(uid)
     if clean:
         await db.clear_video_items()
+        src_maps = _video_source_maps(VIDEO_STATE.get("config") or {})
+        seen_full = {}
         for i in range(0, len(clean), 500):
-            await db.bulk_upsert_video_items(clean[i:i + 500])
-        _video_store(uid).set_meta("video_synced", "1")
+            chunk = clean[i:i + 500]
+            await db.bulk_upsert_video_items(chunk, sync_sqlite=False)
+            await asyncio.to_thread(store.upsert_video_items, chunk, src_maps, seen_full, True)
+        store.set_meta("video_synced", "1")
         for s in (VIDEO_STATE.get("config") or {}).get("sources", []):
             _v_recalc_source_counts(s)
         await _video_save_config_safe()
@@ -6669,7 +6708,10 @@ async def _api_video_backup_restore(request):
         if clean_subs:
             await db.clear_video_subtitles()
             for i in range(0, len(clean_subs), 500):
-                await db.bulk_upsert_video_subtitles(clean_subs[i:i + 500])
+                chunk_s = clean_subs[i:i + 500]
+                await db.bulk_upsert_video_subtitles(chunk_s, sync_sqlite=False)
+                await asyncio.to_thread(store.upsert_video_subtitles, chunk_s)
+    _v_trim_ram()
 
     return web.json_response({"status": "success", "message": f"Restored {len(clean)} video item(s) & {_video_store(uid).count_video_subtitles()} subtitle(s) into MongoDB!"})
 
