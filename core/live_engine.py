@@ -16,15 +16,23 @@ async def start_watcher_worker(wid_str):
 async def watcher_worker_loop(wid_str):
     """Process one watcher's queue serially and keep its checkpoint consistent."""
     queue = WATCHER_QUEUES[wid_str]
-    while True:
-        msg_id = await queue.get()
-        try:
-            watcher = await db.db.watchers.find_one({"_id": ObjectId(wid_str)})
-            if not watcher:
-                continue
+    try:
+        while True:
+            msg_id = await queue.get()
+            try:
+                watcher = await db.db.watchers.find_one({"_id": ObjectId(wid_str)})
+                if not watcher:
+                    WATCHER_WORKERS.pop(wid_str, None)
+                    WATCHER_QUEUES.pop(wid_str, None)
+                    WATCHER_DEDUPE_CACHE.pop(wid_str, None)
+                    break
 
-            owner_id = watcher["user_id"]
-            watcher_db_id = watcher["_id"]
+                owner_id = int(watcher["user_id"])
+                if not await db.has_permission(owner_id, "allow_watch"):
+                    logger.info(f"⛔ Watcher {wid_str} skipped msg {msg_id}: watch restricted/suspended for user {owner_id}.")
+                    continue
+
+                watcher_db_id = watcher["_id"]
             source_id = watcher["source_id"]
             source_thread = watcher.get("source_thread")
             dest_id = watcher["dest_id"]
@@ -123,10 +131,18 @@ async def watcher_worker_loop(wid_str):
                     )
                     continue
 
-            if delay > 0:
-                await asyncio.sleep(delay)
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                    # Re-verify watcher wasn't stopped/restricted during long delay
+                    if not await db.db.watchers.find_one({"_id": watcher_db_id}, {"_id": 1}):
+                        WATCHER_WORKERS.pop(wid_str, None)
+                        WATCHER_QUEUES.pop(wid_str, None)
+                        WATCHER_DEDUPE_CACHE.pop(wid_str, None)
+                        break
+                    if not await db.has_permission(owner_id, "allow_watch"):
+                        continue
 
-            processed_successfully = False
+                processed_successfully = False
 
             # 🟢 Determine Uploader early (least-loaded Task Bot via HyperUL load map)
             upload_client = app
@@ -161,7 +177,9 @@ async def watcher_worker_loop(wid_str):
                             {"$max": {"last_msg_id": int(msg.id)}}
                         )
                         continue
-                    WATCHER_MEDIA_GROUPS[group_cache_key] = True
+                        if len(WATCHER_MEDIA_GROUPS) > 5000:
+                            WATCHER_MEDIA_GROUPS.clear()
+                        WATCHER_MEDIA_GROUPS[group_cache_key] = True
 
                     try:
                         await USER_FLOOD_LOCKS[owner_id].wait_if_locked()
@@ -316,28 +334,42 @@ async def watcher_worker_loop(wid_str):
                     "thumb_b64": watcher.get("thumb_b64"),
                 }
 
-                result_reason = None
-                try:
-                    result = await handle_private(
-                        client=app,
-                        acc=owner_client,
-                        message=msg,
-                        chatid=source_id,
-                        msgid=msg.id,
-                        index=1,
-                        total_count=1,
-                        status_message=None, # 🟢 FIX: Passed None to disable TG UI updates
-                        dest_chat_id=dest_id,
-                        dest_thread_id=dest_thread,
-                        delay=0,
-                        user_id=owner_id,
-                        task_uuid=task_uuid,
-                        is_restricted=True,
-                        allowed_types=allowed_types
-                    )
-                finally:
-                    result_reason = ACTIVE_PROCESSES.get(owner_id, {}).get(task_uuid, {}).get("last_result_reason")
-                    cleanup_task_memory(owner_id, task_uuid)
+                    result_reason = None
+                    sub_task = None
+                    try:
+                        sub_task = asyncio.create_task(
+                            handle_private(
+                                client=app,
+                                acc=owner_client,
+                                message=msg,
+                                chatid=source_id,
+                                msgid=msg.id,
+                                index=1,
+                                total_count=1,
+                                status_message=None,
+                                dest_chat_id=dest_id,
+                                dest_thread_id=dest_thread,
+                                delay=0,
+                                user_id=owner_id,
+                                task_uuid=task_uuid,
+                                is_restricted=True,
+                                allowed_types=allowed_types
+                            )
+                        )
+                        ACTIVE_TASK_OBJECTS[task_uuid] = sub_task
+                        result = await sub_task
+                    except asyncio.CancelledError:
+                        if sub_task and not sub_task.done():
+                            sub_task.cancel()
+                        # If watcher worker itself was cancelled, propagate so loop exits;
+                        # if only this single task was cancelled by Admin/User, mark cancelled & continue loop.
+                        if wid_str not in WATCHER_WORKERS:
+                            raise
+                        result = "CANCELLED"
+                        result_reason = "cancelled by admin/user"
+                    finally:
+                        result_reason = result_reason or ACTIVE_PROCESSES.get(owner_id, {}).get(task_uuid, {}).get("last_result_reason")
+                        cleanup_task_memory(owner_id, task_uuid)
 
                 if result == "SUCCESS" or result is True:
                     log_file_result("watcher", owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id), "SUCCESS")
@@ -365,10 +397,16 @@ async def watcher_worker_loop(wid_str):
                     {"$max": {"last_msg_id": int(msg.id)}, "$inc": {"stats.failed": 1}}
                 )
 
-        except Exception as outer_e:
-            logger.error(f"Fatal error in watcher worker {wid_str}: {outer_e}", exc_info=True)
-        finally:
-            queue.task_done()
+            except asyncio.CancelledError:
+                raise
+            except Exception as outer_e:
+                logger.error(f"Fatal error in watcher worker {wid_str}: {outer_e}", exc_info=True)
+            finally:
+                queue.task_done()
+    except asyncio.CancelledError:
+        WATCHER_WORKERS.pop(wid_str, None)
+        WATCHER_QUEUES.pop(wid_str, None)
+        WATCHER_DEDUPE_CACHE.pop(wid_str, None)
 
 async def process_watcher_message(client, message):
     chat_id = message.chat.id
@@ -397,6 +435,10 @@ async def process_watcher_message(client, message):
     # event. Bot/user updates can arrive interleaved, so a one-entry cache can
     # still enqueue the same message twice.
     for w in watchers:
+        w_owner = int(w.get("user_id", 0))
+        if not await db.has_permission(w_owner, "allow_watch"):
+            continue
+
         wid = str(w["_id"])
 
         dedupe_key = (message.chat.id, topic_id, message.id)
