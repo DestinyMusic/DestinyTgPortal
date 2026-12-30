@@ -22,35 +22,36 @@ def _hi_normalize_url(url: str) -> str:
 import aiohttp
 from aiohttp import web
 
-HTTP_INDEX_STATE = {
-    "config": {
-        "enabled": False,
-        "proxied_playback": False,
-        "index_ttl_min": 360,
-        "max_streams_per_query": 15,
-        "sources": [],
-    },
-    "initialized": False,
-    "refreshing": False,
-    "last_refresh_at": 0,
-    "last_error": "",
-}
+def _hi_new_state() -> dict:
+    return {
+        "config": {
+            "enabled": False,
+            "proxied_playback": False,
+            "index_ttl_min": 360,
+            "max_streams_per_query": 15,
+            "sources": [],
+        },
+        "initialized": False,
+        "refreshing": False,
+        "last_refresh_at": 0,
+        "last_error": "",
+    }
 
-# Compact RAM caches (discard raw HTML immediately after parsing)
-# key = (source_id, path) -> {"fetched_at": float, "entries": int, "by_title": dict, "files": list}
-_HI_ROOT_CACHE = {}
-_HI_ROOT_LOCKS = {}
-# key = full_url -> {"fetched_at": float, "rows": list}
-_HI_SUBDIR_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
-# key = (req_type, base_id) -> {"fetched_at": float, "title": str, "year": int|None, "alts": list[str]}
+
+HTTP_INDEX_STATE = TenantDictProxy(_hi_new_state, group="stremio")
+
+# Per-user isolated RAM caches (IMDb/TMDB ID->Title cache remains shared globally)
+_HI_ROOT_CACHE = TenantDictProxy(dict, group="stremio")
+_HI_ROOT_LOCKS = TenantDictProxy(dict, group="stremio")
+_HI_SUBDIR_CACHE = TenantLRUProxy(lambda: _VideoLRU(80 if _V_LOW_RAM else 200), group="stremio")
 _HI_ID_CACHE = _VideoLRU(250 if _V_LOW_RAM else 600)
-_HI_UNWRAP_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
-_HI_PROXY_REGISTRY = _VideoLRU(200 if _V_LOW_RAM else 400)
-_HI_META_CACHE = _VideoLRU(60 if _V_LOW_RAM else 150)
-_HI_ID2PATH_CACHE = _VideoLRU(200 if _V_LOW_RAM else 500)
-_HI_GDI_SOURCES = {}  # source_id -> {"base_url": str, "drive": str}
-_HI_GDI_JSON_SOURCES = set()  # source_ids that require JSON POST instead of FormData
-_HI_STREAM_CACHE = _VideoLRU(80 if _V_LOW_RAM else 200)
+_HI_UNWRAP_CACHE = TenantLRUProxy(lambda: _VideoLRU(60 if _V_LOW_RAM else 150), group="stremio")
+_HI_PROXY_REGISTRY = TenantLRUProxy(lambda: _VideoLRU(200 if _V_LOW_RAM else 400), group="stremio")
+_HI_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(60 if _V_LOW_RAM else 150), group="stremio")
+_HI_ID2PATH_CACHE = TenantLRUProxy(lambda: _VideoLRU(200 if _V_LOW_RAM else 500), group="stremio")
+_HI_GDI_SOURCES = TenantDictProxy(dict, group="stremio")
+_HI_GDI_JSON_SOURCES = TenantSetProxy(set, group="stremio")
+_HI_STREAM_CACHE = TenantLRUProxy(lambda: _VideoLRU(80 if _V_LOW_RAM else 200), group="stremio")
 
 _HI_SUBDIR_TTL_SEC = 1800
 _HI_ID_TTL_SEC = 86400
@@ -186,7 +187,7 @@ async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = 
         last_status = resp.status
 
     if last_status == 403 and not has_auth:
-        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
         if wp is not None:
             cf_u = wp.build_http_stream_url(
                 target_url=url,
@@ -416,7 +417,14 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
     ttl_sec = max(1800, int((HTTP_INDEX_STATE.get("config") or {}).get("index_ttl_min", 360)) * 60)
 
     cached = _HI_ROOT_CACHE.get(key)
-    if not force and cached and (time.time() - cached["fetched_at"]) < ttl_sec:
+    if not force and cached:
+        age = time.time() - cached["fetched_at"]
+        if age < ttl_sec:
+            return cached
+        # Serve stale immediately and refresh in background so Stremio never times out
+        lock_chk = _HI_ROOT_LOCKS.get(key)
+        if lock_chk is None or not lock_chk.locked():
+            asyncio.create_task(_hi_get_root_index(source, rel_path, force=True))
         return cached
 
     lock = _HI_ROOT_LOCKS.setdefault(key, asyncio.Lock())
@@ -1548,7 +1556,7 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
             and int(spec.get("outer_method") or 0) == 0
             and not spec.get("slices")
         ):
-            wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+            wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
             if wp is not None:
                 u_src = _hi_get_source_by_id(spec.get("source_id") or entry.get("source_id"))
                 vparts = [
@@ -1618,7 +1626,7 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
         loc_line = f"📂 /{folder_path}\n" if folder_path else ""
 
         # 1. Try Cloudflare Worker /http edge first (0% VPS bandwidth)
-        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
         if wp is not None:
             cf_u = wp.build_http_stream_url(
                 target_url=entry["url"],
@@ -1682,7 +1690,7 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
     final_url = entry["url"]
     is_cf = False
     if use_proxy and not auth_hdrs:
-        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
         if wp is not None:
             ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
             cf_u = wp.build_http_stream_url(
@@ -1750,7 +1758,7 @@ async def http_index_lookup_streams(
     t0 = time.monotonic()
     ck = f"{req_type}::{base_id}::{season_filter or 0}::{ep_filter or 0}::{','.join(s['id'] for s in sources)}"
     cached_res = _HI_STREAM_CACHE.get(ck)
-    if cached_res and (time.time() - cached_res["ts"]) < 300:
+    if cached_res and (time.time() - cached_res["ts"]) < float(cached_res.get("ttl", 300)):
         entries = cached_res["entries"]
     else:
         meta = await _hi_resolve_id_meta(req_type, base_id)
@@ -1789,8 +1797,7 @@ async def http_index_lookup_streams(
                     if dk not in seen_keys:
                         seen_keys.add(dk)
                         entries.append(item)
-        if entries:
-            _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "entries": entries})
+        _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "ttl": 300 if entries else 60, "entries": entries})
         logger.info(f"🌐 [HttpIndex] {req_type} {base_id} ('{title}') -> {len(entries)} stream(s) in {time.monotonic() - t0:.2f}s")
 
     if not entries:
@@ -1838,15 +1845,70 @@ async def refresh_http_indexes(source_id: str = None) -> dict:
         HTTP_INDEX_STATE["refreshing"] = False
 
 
-async def init_http_index_service():
-    if HTTP_INDEX_STATE.get("initialized"):
-        return
-    HTTP_INDEX_STATE["initialized"] = True
-    cfg = await db.get_http_index_config()
-    HTTP_INDEX_STATE["config"] = cfg
-    logger.info(f"🌐 [HttpIndex] Ready (enabled={cfg.get('enabled')}, {len(cfg.get('sources') or [])} source(s)).")
-    if cfg.get("enabled") and (cfg.get("sources") or []):
-        asyncio.create_task(refresh_http_indexes())
+async def ensure_http_index_tenant_loaded(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        if HTTP_INDEX_STATE.get("initialized"):
+            return
+        HTTP_INDEX_STATE["initialized"] = True
+        cfg = await db.get_http_index_config()
+        HTTP_INDEX_STATE["config"] = cfg
+        if cfg.get("enabled") and (cfg.get("sources") or []):
+            create_tenant_task(uid, refresh_http_indexes())
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def reload_user_http_index_state(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        _HI_ROOT_CACHE.clear()
+        _HI_STREAM_CACHE.clear()
+        _HI_META_CACHE.clear()
+        _HI_GDI_SOURCES.clear()
+        HTTP_INDEX_STATE["initialized"] = True
+        cfg = await db.get_http_index_config()
+        HTTP_INDEX_STATE["config"] = cfg
+        if cfg.get("enabled") and (cfg.get("sources") or []):
+            create_tenant_task(uid, refresh_http_indexes())
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def unload_user_http_index_state(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        _HI_ROOT_CACHE.clear()
+        _HI_STREAM_CACHE.clear()
+        _HI_META_CACHE.clear()
+        _HI_PROXY_REGISTRY.clear()
+        HTTP_INDEX_STATE["initialized"] = False
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def init_http_index_service(user_id=None):
+    target_uids = [int(user_id)] if user_id is not None else await db.get_all_tenant_boot_uids()
+    for uid in target_uids:
+        if not await db.has_permission(uid, "allow_http_index"):
+            continue
+        tok = set_tenant_uid(uid)
+        try:
+            if HTTP_INDEX_STATE.get("initialized"):
+                continue
+            HTTP_INDEX_STATE["initialized"] = True
+            cfg = await db.get_http_index_config()
+            HTTP_INDEX_STATE["config"] = cfg
+            if cfg.get("enabled") and (cfg.get("sources") or []):
+                logger.info(f"🌐 [HttpIndex] User {uid} ready ({len(cfg.get('sources') or [])} source(s)).")
+                create_tenant_task(uid, refresh_http_indexes())
+        except Exception as exc:
+            logger.debug(f"[HttpIndex] Boot skipped for user {uid}: {exc}")
+        finally:
+            reset_tenant_uid(tok)
 
 # ------------------------------------------------------------------------------
 # Dashboard Admin APIs (/api/http-index/*)
@@ -1854,8 +1916,9 @@ async def init_http_index_service():
 
 async def _api_http_index_status(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     cfg = await db.get_http_index_config()
     HTTP_INDEX_STATE["config"] = cfg
 
@@ -1895,8 +1958,9 @@ async def _api_http_index_status(request):
 
 async def _api_http_index_save_config(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     data = await _v_read_json(request)
     cfg = await db.get_http_index_config()
     if "enabled" in data:
@@ -1914,8 +1978,9 @@ async def _api_http_index_save_config(request):
 
 async def _api_http_index_add_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     data = await _v_read_json(request)
     raw_url = str(data.get("base_url") or "").strip().rstrip("/")
     if not raw_url.startswith(("http://", "https://")):
@@ -1949,8 +2014,9 @@ async def _api_http_index_add_source(request):
 
 async def _api_http_index_update_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     sid = str(request.match_info.get("source_id") or "").strip()
     data = await _v_read_json(request)
     cfg = await db.get_http_index_config()
@@ -1995,8 +2061,9 @@ async def _api_http_index_update_source(request):
 
 async def _api_http_index_delete_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     sid = str(request.match_info.get("source_id") or "").strip()
     cfg = await db.get_http_index_config()
     before = len(cfg.get("sources") or [])
@@ -2014,8 +2081,9 @@ async def _api_http_index_delete_source(request):
 
 async def _api_http_index_refresh(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     data = await _v_read_json(request)
     sid = str(data.get("source_id") or "").strip() or None
     res = await refresh_http_indexes(source_id=sid)
@@ -2024,8 +2092,9 @@ async def _api_http_index_refresh(request):
 
 async def _api_http_index_test(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_http_index"):
+        return web.json_response({"status": "error", "message": "HTTP Index addon is restricted on your account."}, status=403)
+    await ensure_http_index_tenant_loaded(uid)
     data = await _v_read_json(request)
     raw_q = str(data.get("query") or "").strip()
     req_type = str(data.get("type") or "movie").strip().lower()
