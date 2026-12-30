@@ -56,6 +56,8 @@ class TenantSQLiteStore:
         self.path = _SQLITE_DATA_DIR / f"tenant_{self.user_id}.db"
         self.lock = threading.RLock()
         self.has_fts5 = False
+        self._music_ver = 0
+        self._sub_cache = {}
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -73,6 +75,8 @@ class TenantSQLiteStore:
 
             c.execute("PRAGMA journal_mode=WAL;")
             c.execute("PRAGMA synchronous=NORMAL;")
+            c.execute("PRAGMA busy_timeout=30000;")
+            c.execute("PRAGMA journal_size_limit=16777216;")
             c.execute("PRAGMA temp_store=MEMORY;")
             c.execute(f"PRAGMA cache_size={cache_kb};")
             c.execute(f"PRAGMA mmap_size={mmap_b};")
@@ -150,6 +154,7 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_mt_dav_fname ON music_tracks(dav_fname);
                 CREATE INDEX IF NOT EXISTS idx_mt_artist_id ON music_tracks(artist_id);
                 CREATE INDEX IF NOT EXISTS idx_mt_album_id ON music_tracks(album_id);
+                CREATE INDEX IF NOT EXISTS idx_mt_title_l ON music_tracks(LOWER(title));
 
                 CREATE TABLE IF NOT EXISTS music_msg_refs (
                     chat_id INTEGER NOT NULL,
@@ -224,6 +229,9 @@ class TenantSQLiteStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_vs_canon ON video_subtitles(canonical_id);
                 CREATE INDEX IF NOT EXISTS idx_vs_imdb ON video_subtitles(imdb_id) WHERE imdb_id != '';
+                CREATE INDEX IF NOT EXISTS idx_vs_tmdb ON video_subtitles(tmdb_id) WHERE tmdb_id != '';
+                CREATE INDEX IF NOT EXISTS idx_vs_kitsu ON video_subtitles(kitsu_id) WHERE kitsu_id != '';
+                CREATE INDEX IF NOT EXISTS idx_vs_anilist ON video_subtitles(anilist_id) WHERE anilist_id != '';
                 CREATE INDEX IF NOT EXISTS idx_vs_source ON video_subtitles(source_key);
             """)
 
@@ -241,6 +249,13 @@ class TenantSQLiteStore:
                 self.has_fts5 = True
             except sqlite3.OperationalError:
                 self.has_fts5 = False
+            if self.has_fts5 and c.execute("SELECT 1 FROM sync_meta WHERE key = 'fts_rowid_pinned'").fetchone() is None:
+                c.execute("DELETE FROM music_fts")
+                c.execute("""
+                    INSERT INTO music_fts(rowid, track_id, title, artist, album, isrc)
+                    SELECT rowid, id, title, artist, album, isrc FROM music_tracks
+                """)
+                c.execute("INSERT OR REPLACE INTO sync_meta(key, val) VALUES ('fts_rowid_pinned', '1')")
             c.commit()
 
     def get_meta(self, key: str, default: str = "") -> str:
@@ -263,14 +278,24 @@ class TenantSQLiteStore:
             d["_webdav_filename"] = row["dav_fname_disp"]
         return d
 
-    def upsert_music_tracks(self, docs: list, source_maps: tuple = None):
+    def upsert_music_tracks(self, docs: list, source_maps: tuple = None, seen_full: dict = None, is_fresh_bulk: bool = False):
         if not docs:
             return
         by_key, by_cid = source_maps if source_maps else ({}, {})
         qual_fn = globals().get("_music_classify_quality_folder")
         ext_fn = globals().get("_music_webdav_ext")
         art_fn = globals().get("_music_format_artist")
-        seen_full = {}
+        if seen_full is None:
+            seen_full = {}
+
+        # Deduplicate in-batch by id (prevents FTS5 rowid UNIQUE collision on overlapping shards)
+        dedup_docs = {}
+        for d in docs:
+            tid_k = str(d.get("id") or "")
+            if tid_k:
+                dedup_docs[tid_k] = d
+        if not dedup_docs:
+            return
 
         rows = []
         fts_ids = []
@@ -278,7 +303,7 @@ class TenantSQLiteStore:
         ref_rows = []
 
         with self.lock:
-            for d in docs:
+            for d in dedup_docs.values():
                 tid = str(d.get("id") or "")
                 if not tid:
                     continue
@@ -325,7 +350,7 @@ class TenantSQLiteStore:
                     base_fname = f"{art_clean} - {tit_clean} ({tid[-5:]}).{ext}"
                     dav_fn_l = base_fname.lower()
                     full_norm = f"{src_l}/{qual_l}/{alb_l}/{dav_fn_l}"
-                else:
+                elif not is_fresh_bulk:
                     clash = self.conn.execute(
                         "SELECT id FROM music_tracks WHERE dav_full_norm = ? AND id != ? LIMIT 1",
                         (full_norm, tid),
@@ -365,6 +390,12 @@ class TenantSQLiteStore:
                     if chat_i and p.get("msg_id"):
                         ref_rows.append((chat_i, int(p["msg_id"]), "split", tid))
 
+            # Indexed PK lookup (~0.5us/row) — always safe even on overlapping multi-shard fresh bulk
+            if self.has_fts5 and fts_ids:
+                self.conn.executemany(
+                    "DELETE FROM music_fts WHERE rowid = (SELECT rowid FROM music_tracks WHERE id = ?)",
+                    fts_ids,
+                )
             self.conn.executemany("""
                 INSERT OR REPLACE INTO music_tracks (
                     id, source_key, chat_id, msg_id, isrc, title, artist, artist_id,
@@ -375,10 +406,10 @@ class TenantSQLiteStore:
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, rows)
             if self.has_fts5 and fts_rows:
-                self.conn.executemany("DELETE FROM music_fts WHERE track_id = ?", fts_ids)
                 self.conn.executemany(
-                    "INSERT INTO music_fts(track_id, title, artist, album, isrc) VALUES (?,?,?,?,?)",
-                    fts_rows,
+                    "INSERT INTO music_fts(rowid, track_id, title, artist, album, isrc) "
+                    "VALUES ((SELECT rowid FROM music_tracks WHERE id = ?), ?, ?, ?, ?, ?)",
+                    [(r[0], r[0], r[1], r[2], r[3], r[4]) for r in fts_rows],
                 )
             if ref_rows:
                 self.conn.executemany(
@@ -386,6 +417,8 @@ class TenantSQLiteStore:
                     ref_rows,
                 )
             self.conn.commit()
+            self._music_ver += 1
+            self._sub_cache.clear()
 
     def get_music_track(self, tid: str):
         with self.lock:
@@ -475,10 +508,11 @@ class TenantSQLiteStore:
 
     def get_random_music_tracks(self, limit: int = 25) -> list:
         with self.lock:
-            rows = self.conn.execute(
-                "SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json FROM music_tracks ORDER BY RANDOM() LIMIT ?",
-                (max(1, min(200, int(limit))),),
-            ).fetchall()
+            rows = self.conn.execute("""
+                SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                FROM music_tracks
+                WHERE rowid IN (SELECT rowid FROM music_tracks ORDER BY RANDOM() LIMIT ?)
+            """, (max(1, min(200, int(limit))),)).fetchall()
             return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
 
     def sample_music_tracks(self, limit: int = 20) -> list:
@@ -507,7 +541,7 @@ class TenantSQLiteStore:
                     rows = self.conn.execute("""
                         SELECT m.src_dir, m.qual_dir, m.alb_dir, m.dav_fname_disp, m.doc_json
                         FROM music_fts f
-                        JOIN music_tracks m ON m.id = f.track_id
+                        JOIN music_tracks m ON m.rowid = f.rowid
                         WHERE music_fts MATCH ?
                         LIMIT ?
                     """, (fts_and, int(limit))).fetchall()
@@ -516,7 +550,7 @@ class TenantSQLiteStore:
                         rows = self.conn.execute("""
                             SELECT m.src_dir, m.qual_dir, m.alb_dir, m.dav_fname_disp, m.doc_json
                             FROM music_fts f
-                            JOIN music_tracks m ON m.id = f.track_id
+                            JOIN music_tracks m ON m.rowid = f.rowid
                             WHERE music_fts MATCH ?
                             LIMIT ?
                         """, (fts_or, int(limit))).fetchall()
@@ -539,10 +573,13 @@ class TenantSQLiteStore:
         rconn.row_factory = sqlite3.Row
         try:
             rconn.execute("PRAGMA query_only=ON;")
+            rconn.execute("PRAGMA busy_timeout=30000;")
+            rconn.execute("PRAGMA cache_size=-2000;")
+            rconn.execute("PRAGMA temp_store=MEMORY;")
             cur = rconn.execute("""
                 SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
                 FROM music_tracks
-                ORDER BY src_dir_l, qual_dir, alb_dir_l, LOWER(title)
+                ORDER BY src_dir_l, qual_dir_l, alb_dir_l
             """)
             while True:
                 rows = cur.fetchmany(int(batch_size))
@@ -563,7 +600,7 @@ class TenantSQLiteStore:
     def dav_list_qualities(self, src_dir: str) -> list:
         with self.lock:
             return [r[0] for r in self.conn.execute(
-                "SELECT DISTINCT qual_dir FROM music_tracks WHERE src_dir_l = ? ORDER BY qual_dir",
+                "SELECT DISTINCT qual_dir FROM music_tracks WHERE src_dir_l = ? ORDER BY qual_dir_l",
                 (src_dir.lower(),),
             ).fetchall() if r[0]]
 
@@ -643,6 +680,9 @@ class TenantSQLiteStore:
 
     def subsonic_get_artists(self) -> list:
         with self.lock:
+            cached = self._sub_cache.get("artists")
+            if cached and cached[0] == self._music_ver:
+                return cached[1]
             rows = self.conn.execute("""
                 SELECT artist_id, artist, COUNT(DISTINCT album_id) AS alb_cnt,
                        MAX(CASE WHEN has_art = 1 THEN id ELSE NULL END) AS cov
@@ -650,7 +690,9 @@ class TenantSQLiteStore:
                 GROUP BY artist_id
                 ORDER BY LOWER(artist)
             """).fetchall()
-            return [{"id": r[0], "name": r[1], "albumCount": int(r[2] or 0), "coverArt": r[3]} for r in rows]
+            res = [{"id": r[0], "name": r[1], "albumCount": int(r[2] or 0), "coverArt": r[3]} for r in rows]
+            self._sub_cache["artists"] = (self._music_ver, res)
+            return res
 
     def subsonic_get_artist(self, artist_id: str):
         with self.lock:
@@ -680,22 +722,29 @@ class TenantSQLiteStore:
 
     def subsonic_get_albums(self, offset: int = 0, size: int = 40) -> list:
         with self.lock:
-            rows = self.conn.execute("""
-                SELECT album_id, alb_dir, MIN(artist) AS art, MIN(artist_id) AS art_id,
-                       COUNT(*) AS scnt, COALESCE(SUM(duration), 0) AS dur,
-                       MAX(CASE WHEN has_art = 1 THEN id ELSE NULL END) AS cov
-                FROM music_tracks
-                GROUP BY album_id
-                ORDER BY LOWER(alb_dir)
-                LIMIT ? OFFSET ?
-            """, (int(size), int(offset))).fetchall()
-            return [
-                {
-                    "id": r[0], "name": r[1], "artist": r[2], "artistId": r[3],
-                    "songCount": int(r[4] or 0), "duration": int(r[5] or 0), "coverArt": r[6],
-                }
-                for r in rows
-            ]
+            cached = self._sub_cache.get("albums")
+            if not (cached and cached[0] == self._music_ver):
+                rows = self.conn.execute("""
+                    SELECT album_id, alb_dir, MIN(artist) AS art, MIN(artist_id) AS art_id,
+                           COUNT(*) AS scnt, COALESCE(SUM(duration), 0) AS dur,
+                           MAX(CASE WHEN has_art = 1 THEN id ELSE NULL END) AS cov
+                    FROM music_tracks
+                    GROUP BY album_id
+                    ORDER BY LOWER(alb_dir)
+                """).fetchall()
+                all_albs = [
+                    {
+                        "id": r[0], "name": r[1], "artist": r[2], "artistId": r[3],
+                        "songCount": int(r[4] or 0), "duration": int(r[5] or 0), "coverArt": r[6],
+                    }
+                    for r in rows
+                ]
+                self._sub_cache["albums"] = (self._music_ver, all_albs)
+            else:
+                all_albs = cached[1]
+            off = max(0, int(offset))
+            sz = max(1, int(size))
+            return all_albs[off:off + sz]
 
     def subsonic_get_album(self, album_id: str):
         with self.lock:
@@ -725,17 +774,22 @@ class TenantSQLiteStore:
             return
         params = [(str(x),) for x in ids]
         with self.lock:
+            if self.has_fts5:
+                self.conn.executemany(
+                    "DELETE FROM music_fts WHERE rowid = (SELECT rowid FROM music_tracks WHERE id = ?)",
+                    params,
+                )
             self.conn.executemany("DELETE FROM music_tracks WHERE id = ?", params)
             self.conn.executemany("DELETE FROM music_msg_refs WHERE track_id = ?", params)
-            if self.has_fts5:
-                self.conn.executemany("DELETE FROM music_fts WHERE track_id = ?", params)
             self.conn.commit()
+            self._music_ver += 1
+            self._sub_cache.clear()
 
     def delete_music_by_source(self, source_key: str):
         with self.lock:
             if self.has_fts5:
                 self.conn.execute(
-                    "DELETE FROM music_fts WHERE track_id IN (SELECT id FROM music_tracks WHERE source_key = ?)",
+                    "DELETE FROM music_fts WHERE rowid IN (SELECT rowid FROM music_tracks WHERE source_key = ?)",
                     (str(source_key),),
                 )
             self.conn.execute(
@@ -744,6 +798,8 @@ class TenantSQLiteStore:
             )
             self.conn.execute("DELETE FROM music_tracks WHERE source_key = ?", (str(source_key),))
             self.conn.commit()
+            self._music_ver += 1
+            self._sub_cache.clear()
 
     def clear_music(self):
         with self.lock:
@@ -752,6 +808,8 @@ class TenantSQLiteStore:
             if self.has_fts5:
                 self.conn.execute("DELETE FROM music_fts")
             self.conn.commit()
+            self._music_ver += 1
+            self._sub_cache.clear()
 
     # ---------- VIDEO & SUBTITLES ----------
     def _decorate_video_doc(self, raw_json: str, row=None) -> dict:
@@ -761,19 +819,28 @@ class TenantSQLiteStore:
             d["_dav_filename"] = row["dav_fname_disp"]
         return d
 
-    def upsert_video_items(self, docs: list, source_maps: tuple = None):
+    def upsert_video_items(self, docs: list, source_maps: tuple = None, seen_full: dict = None, is_fresh_bulk: bool = False):
         if not docs:
             return
         by_key, by_cid, src_cats = source_maps if source_maps else ({}, {}, {})
         refine_fn = globals().get("_v_refine_media_type")
         norm_id_fn = globals().get("_v_normalize_lookup_id")
         q_bucket_fn = globals().get("_v_quality_bucket")
-        seen_full = {}
+        if seen_full is None:
+            seen_full = {}
+        dedup_docs = {}
+        for d in docs:
+            iid_k = str(d.get("id") or "")
+            if iid_k:
+                dedup_docs[iid_k] = d
+        if not dedup_docs:
+            return
+
         rows = []
         ref_rows = []
 
         with self.lock:
-            for d in docs:
+            for d in dedup_docs.values():
                 iid = str(d.get("id") or "")
                 if not iid:
                     continue
@@ -835,7 +902,7 @@ class TenantSQLiteStore:
                 fn_disp = raw_fname
                 full_norm = f"{dir_norm}/{fn_disp.lower()}"
                 clash = (full_norm in seen_full and seen_full[full_norm] != iid)
-                if not clash:
+                if not clash and not is_fresh_bulk:
                     row_c = self.conn.execute(
                         "SELECT id FROM video_items WHERE dav_full_norm = ? AND id != ? LIMIT 1",
                         (full_norm, iid),
@@ -1005,6 +1072,9 @@ class TenantSQLiteStore:
         rconn.row_factory = sqlite3.Row
         try:
             rconn.execute("PRAGMA query_only=ON;")
+            rconn.execute("PRAGMA busy_timeout=30000;")
+            rconn.execute("PRAGMA cache_size=-2000;")
+            rconn.execute("PRAGMA temp_store=MEMORY;")
             cur = rconn.execute("""
                 SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json
                 FROM video_items
@@ -1157,8 +1227,11 @@ class TenantSQLiteStore:
         if not docs:
             return
         norm_id_fn = globals().get("_v_normalize_lookup_id")
+        dedup = {str(d["id"]): d for d in docs if isinstance(d, dict) and d.get("id")}
+        if not dedup:
+            return
         rows = []
-        for d in docs:
+        for d in dedup.values():
             sid = str(d.get("id") or "")
             if not sid:
                 continue
@@ -1287,11 +1360,15 @@ class TenantSQLiteStore:
 
     def close(self):
         with self.lock:
+            self._sub_cache.clear()
+            try:
+                self.conn.execute("PRAGMA optimize;")
+            except Exception:
+                pass
             try:
                 self.conn.close()
             except Exception:
                 pass
-
 
 class SQLiteCacheManager:
     def __init__(self):
