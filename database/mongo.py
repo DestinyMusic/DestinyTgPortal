@@ -613,6 +613,10 @@ class Database:
         )
         if self._storage is not None:
             await self._storage.invalidate_user(user_id)
+        if "sqlite_cache" in globals():
+            st = sqlite_cache.get(user_id)
+            st.set_meta("music_synced", "0")
+            st.set_meta("video_synced", "0")
 
     async def add_user_mongo_shard(
         self,
@@ -661,6 +665,12 @@ class Database:
         )
         if self._storage is not None:
             await self._storage.invalidate_user(user_id, pool_type)
+        if "sqlite_cache" in globals():
+            st = sqlite_cache.get(user_id)
+            if pool_type in ("music", "shared"):
+                st.set_meta("music_synced", "0")
+            if pool_type in ("stremio", "shared"):
+                st.set_meta("video_synced", "0")
         return res.modified_count > 0
 
     async def update_user_mongo_shard_state(self, user_id, pool_type: str, shard_id: str, updates: dict):
@@ -841,6 +851,59 @@ class Database:
             await asyncio.sleep(0)
         return docs
 
+    def _effective_uid(self, user_id=None):
+        if user_id is not None:
+            return int(user_id)
+        if "get_current_tenant_uid" in globals():
+            uid = get_current_tenant_uid()
+            if uid is not None:
+                return int(uid)
+        return self.primary_owner_id() or None
+
+    async def _iter_paginated_batches(self, collection, page_size=2000, retries=4):
+        last_oid = None
+        while True:
+            query = {"_id": {"$gt": last_oid}} if last_oid is not None else {}
+            batch = None
+            for attempt in range(1, retries + 1):
+                try:
+                    cursor = collection.find(query).sort("_id", 1).limit(page_size).batch_size(page_size)
+                    batch = await cursor.to_list(length=page_size)
+                    break
+                except Exception as exc:
+                    if attempt == retries:
+                        raise
+                    logger.warning(f"MongoDB read retry {attempt}/{retries} on {collection.name}: {exc}")
+                    await asyncio.sleep(2 * attempt)
+            if not batch:
+                break
+            last_oid = batch[-1]["_id"]
+            for doc in batch:
+                doc.pop("_id", None)
+            yield batch
+            if len(batch) < page_size:
+                break
+            await asyncio.sleep(0)
+
+    async def iter_music_tracks_batches(self, user_id=None, page_size=2000):
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            async for batch in pool.iter_all_batches("music_tracks", id_field="id", page_size=page_size):
+                yield batch
+            return
+        async for batch in self._iter_paginated_batches(self.db.music_tracks, page_size=page_size):
+            yield batch
+
+    async def count_music_tracks(self, user_id=None) -> int:
+        pool = await self._resolve_pool(user_id, "music", for_write=False)
+        if pool is _EMPTY_POOL:
+            return 0
+        if pool is not None:
+            return await pool.count_all("music_tracks")
+        return int(await self.db.music_tracks.count_documents({}))
+
     async def get_all_music_tracks(self, user_id=None):
         pool = await self._resolve_pool(user_id, "music", for_write=False)
         if pool is _EMPTY_POOL:
@@ -854,8 +917,11 @@ class Database:
         pool = await self._resolve_pool(user_id, "music", for_write=True)
         if pool is not None:
             await pool.upsert_doc("music_tracks", clean, id_field="id", replace=False)
-            return
-        await self.db.music_tracks.update_one({"id": str(clean["id"])}, {"$set": clean}, upsert=True)
+        else:
+            await self.db.music_tracks.update_one({"id": str(clean["id"])}, {"$set": clean}, upsert=True)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_music_tracks, [track])
 
     async def bulk_upsert_music_tracks(self, tracks: list, user_id=None):
         if not tracks:
@@ -863,14 +929,17 @@ class Database:
         pool = await self._resolve_pool(user_id, "music", for_write=True)
         if pool is not None:
             await pool.bulk_upsert("music_tracks", tracks, id_field="id", replace=False)
-            return
-        from pymongo import UpdateOne
-        ops = [
-            UpdateOne({"id": str(t["id"])}, {"$set": {k: v for k, v in t.items() if k != "_id"}}, upsert=True)
-            for t in tracks
-        ]
-        if ops:
-            await self.db.music_tracks.bulk_write(ops, ordered=False)
+        else:
+            from pymongo import UpdateOne
+            ops = [
+                UpdateOne({"id": str(t["id"])}, {"$set": {k: v for k, v in t.items() if k != "_id"}}, upsert=True)
+                for t in tracks
+            ]
+            if ops:
+                await self.db.music_tracks.bulk_write(ops, ordered=False)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_music_tracks, tracks)
 
     async def ensure_music_indexes(self, user_id=None):
         pool = await self._resolve_pool(user_id, "music", for_write=False)
@@ -895,8 +964,11 @@ class Database:
         q = {"id": {"$in": [str(x) for x in ids]}}
         if pool is not None:
             await pool.delete_many("music_tracks", q)
-            return
-        await self.db.music_tracks.delete_many(q)
+        else:
+            await self.db.music_tracks.delete_many(q)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).delete_music_ids, ids)
 
     async def delete_music_tracks_by_source(self, source_key: str, user_id=None):
         if not source_key:
@@ -906,8 +978,11 @@ class Database:
             return
         if pool is not None:
             await pool.delete_many("music_tracks", {"source_key": str(source_key)})
-            return
-        await self.db.music_tracks.delete_many({"source_key": str(source_key)})
+        else:
+            await self.db.music_tracks.delete_many({"source_key": str(source_key)})
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).delete_music_by_source, source_key)
 
     async def clear_music_tracks(self, user_id=None):
         pool = await self._resolve_pool(user_id, "music", for_write=False)
@@ -915,8 +990,11 @@ class Database:
             return
         if pool is not None:
             await pool.delete_many("music_tracks", {})
-            return
-        await self.db.music_tracks.delete_many({})
+        else:
+            await self.db.music_tracks.delete_many({})
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).clear_music)
 
     # --- VIDEO / STREMIO ADDON PERSISTENCE (MULTI-TENANT + AUTO-OVERFLOW) ---
     async def get_video_addon_config(self, user_id=None):
@@ -943,6 +1021,36 @@ class Database:
                 await self.set_user_addon_token(eff_uid, "stremio", tok)
             await self.set_user_addon_auth_user(eff_uid, "stremio", clean.get("auth_username", ""))
 
+    async def iter_video_items_batches(self, user_id=None, page_size=2000):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            async for batch in pool.iter_all_batches("video_items", id_field="id", page_size=page_size):
+                yield batch
+            return
+        async for batch in self._iter_paginated_batches(self.db.video_items, page_size=page_size):
+            yield batch
+
+    async def iter_video_subtitles_batches(self, user_id=None, page_size=2000):
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return
+        if pool is not None:
+            async for batch in pool.iter_all_batches("video_subtitles", id_field="id", page_size=page_size):
+                yield batch
+            return
+        async for batch in self._iter_paginated_batches(self.db.video_subtitles, page_size=page_size):
+            yield batch
+
+    async def count_video_items(self, user_id=None) -> int:
+        pool = await self._resolve_pool(user_id, "stremio", for_write=False)
+        if pool is _EMPTY_POOL:
+            return 0
+        if pool is not None:
+            return await pool.count_all("video_items")
+        return int(await self.db.video_items.count_documents({}))
+
     async def get_all_video_items(self, user_id=None):
         pool = await self._resolve_pool(user_id, "stremio", for_write=False)
         if pool is _EMPTY_POOL:
@@ -956,8 +1064,11 @@ class Database:
         pool = await self._resolve_pool(user_id, "stremio", for_write=True)
         if pool is not None:
             await pool.upsert_doc("video_items", clean, id_field="id", replace=True)
-            return
-        await self.db.video_items.replace_one({"id": str(clean["id"])}, clean, upsert=True)
+        else:
+            await self.db.video_items.replace_one({"id": str(clean["id"])}, clean, upsert=True)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_items, [clean])
 
     async def bulk_upsert_video_items(self, items: list, user_id=None):
         if not items:
@@ -965,14 +1076,17 @@ class Database:
         pool = await self._resolve_pool(user_id, "stremio", for_write=True)
         if pool is not None:
             await pool.bulk_upsert("video_items", items, id_field="id", replace=True)
-            return
-        from pymongo import ReplaceOne
-        ops = [
-            ReplaceOne({"id": str(it["id"])}, {k: v for k, v in it.items() if k != "_id"}, upsert=True)
-            for it in items
-        ]
-        if ops:
-            await self.db.video_items.bulk_write(ops, ordered=False)
+        else:
+            from pymongo import ReplaceOne
+            ops = [
+                ReplaceOne({"id": str(it["id"])}, {k: v for k, v in it.items() if k != "_id"}, upsert=True)
+                for it in items
+            ]
+            if ops:
+                await self.db.video_items.bulk_write(ops, ordered=False)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_items, items)
 
     async def ensure_video_indexes(self, user_id=None):
         pool = await self._resolve_pool(user_id, "stremio", for_write=False)
@@ -1003,8 +1117,11 @@ class Database:
         q = {"id": {"$in": [str(x) for x in ids]}}
         if pool is not None:
             await pool.delete_many("video_items", q)
-            return
-        await self.db.video_items.delete_many(q)
+        else:
+            await self.db.video_items.delete_many(q)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).delete_video_ids, ids)
 
     async def delete_video_items_by_source(self, source_key: str, user_id=None):
         if not source_key:
@@ -1014,8 +1131,11 @@ class Database:
             return
         if pool is not None:
             await pool.delete_many("video_items", {"source_key": str(source_key)})
-            return
-        await self.db.video_items.delete_many({"source_key": str(source_key)})
+        else:
+            await self.db.video_items.delete_many({"source_key": str(source_key)})
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).delete_video_items_by_source, source_key)
 
     async def clear_video_items(self, user_id=None):
         pool = await self._resolve_pool(user_id, "stremio", for_write=False)
@@ -1023,8 +1143,11 @@ class Database:
             return
         if pool is not None:
             await pool.delete_many("video_items", {})
-            return
-        await self.db.video_items.delete_many({})
+        else:
+            await self.db.video_items.delete_many({})
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).clear_video)
 
     async def get_video_meta_cache(self, key: str, user_id=None):
         pool = await self._resolve_pool(user_id, "stremio", for_write=False)
@@ -1097,8 +1220,11 @@ class Database:
         pool = await self._resolve_pool(user_id, "stremio", for_write=True)
         if pool is not None:
             await pool.upsert_doc("video_subtitles", clean, id_field="id", replace=False)
-            return
-        await self.db.video_subtitles.update_one({"id": str(clean["id"])}, {"$set": clean}, upsert=True)
+        else:
+            await self.db.video_subtitles.update_one({"id": str(clean["id"])}, {"$set": clean}, upsert=True)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_subtitles, [clean])
 
     async def bulk_upsert_video_subtitles(self, subs: list, user_id=None):
         if not subs:
@@ -1106,14 +1232,17 @@ class Database:
         pool = await self._resolve_pool(user_id, "stremio", for_write=True)
         if pool is not None:
             await pool.bulk_upsert("video_subtitles", subs, id_field="id", replace=False)
-            return
-        from pymongo import UpdateOne
-        ops = [
-            UpdateOne({"id": str(s["id"])}, {"$set": {k: v for k, v in s.items() if k != "_id"}}, upsert=True)
-            for s in subs if isinstance(s, dict) and s.get("id")
-        ]
-        if ops:
-            await self.db.video_subtitles.bulk_write(ops, ordered=False)
+        else:
+            from pymongo import UpdateOne
+            ops = [
+                UpdateOne({"id": str(s["id"])}, {"$set": {k: v for k, v in s.items() if k != "_id"}}, upsert=True)
+                for s in subs if isinstance(s, dict) and s.get("id")
+            ]
+            if ops:
+                await self.db.video_subtitles.bulk_write(ops, ordered=False)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_subtitles, subs)
 
     async def delete_video_subtitles(self, ids: list, user_id=None):
         if not ids:
@@ -1124,8 +1253,11 @@ class Database:
         q = {"id": {"$in": [str(x) for x in ids]}}
         if pool is not None:
             await pool.delete_many("video_subtitles", q)
-            return
-        await self.db.video_subtitles.delete_many(q)
+        else:
+            await self.db.video_subtitles.delete_many(q)
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).delete_video_subtitles, ids)
 
     async def delete_video_subtitles_by_source(self, source_key: str, user_id=None):
         if not source_key:
@@ -1135,8 +1267,11 @@ class Database:
             return
         if pool is not None:
             await pool.delete_many("video_subtitles", {"source_key": str(source_key)})
-            return
-        await self.db.video_subtitles.delete_many({"source_key": str(source_key)})
+        else:
+            await self.db.video_subtitles.delete_many({"source_key": str(source_key)})
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).delete_video_subtitles_by_source, source_key)
 
     async def clear_video_subtitles(self, user_id=None):
         pool = await self._resolve_pool(user_id, "stremio", for_write=False)
@@ -1144,8 +1279,11 @@ class Database:
             return
         if pool is not None:
             await pool.delete_many("video_subtitles", {})
-            return
-        await self.db.video_subtitles.delete_many({})
+        else:
+            await self.db.video_subtitles.delete_many({})
+        eff_uid = self._effective_uid(user_id)
+        if eff_uid and "sqlite_cache" in globals():
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).clear_video_subtitles)
 
     # --- GOOGLE DRIVE MULTI-ACCOUNT & CATALOG PERSISTENCE ---
     async def ensure_gdrive_indexes(self, user_id=None):
