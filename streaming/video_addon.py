@@ -93,31 +93,42 @@ class _VideoLRU:
         return len(self._data)
 
 
-VIDEO_STATE = {
-    "config": {},
-    "ready": False,
-    "scanning": False,
-    "stop_requested": False,
-    "scan_task": None,
-    "active_source_key": "",
-    "active_source_title": "",
-    "current_item": "",
-    "flood_wait_until": 0.0,
-    "recent_errors": [],
-    "owner_user_id": 0,
-    "handlers_bound": set(),
-}
-VIDEO_SOURCE_CHAT_IDS = set()
-VIDEO_INDEX = []                # list[dict]
-VIDEO_BY_ID = {}                # dict[item_id, dict]
-VIDEO_BY_CANONICAL = {}         # dict[canonical_id, list[dict]]
-VIDEO_INDEXED_ZIP_MSGS = set()    # set[(chat_id, msg_id)]
-VIDEO_INDEXED_SPLIT_MSGS = set()  # set[(chat_id, msg_id)] for all parts of stitched splits
-VIDEO_SUBTITLES = []              # list[dict]
-VIDEO_SUB_BY_ID = {}              # dict[sub_id, dict]
-VIDEO_SUBS_BY_CANONICAL = {}      # dict[canonical_id, list[dict]]
-VIDEO_SUB_BYTES_CACHE = _VideoLRU(12 if _V_LOW_RAM else 30)
-VIDEO_META_CACHE = _VideoLRU(200 if _V_LOW_RAM else 500)
+_VIDEO_HANDLERS_BOUND = set()     # Global set of bound Pyrogram client IDs
+_VIDEO_CHAT_TENANTS = {}          # Global dict[chat_id, set[uid]] for realtime routing
+
+
+def _video_new_state() -> dict:
+    return {
+        "config": {},
+        "loaded": False,
+        "ready": False,
+        "scanning": False,
+        "stop_requested": False,
+        "scan_task": None,
+        "active_source_key": "",
+        "active_source_title": "",
+        "current_item": "",
+        "flood_wait_until": 0.0,
+        "recent_errors": [],
+        "owner_user_id": get_current_tenant_uid(0) or 0,
+        "handlers_bound": _VIDEO_HANDLERS_BOUND,
+        "live_last_ts": 0.0,
+        "live_flush_task": None,
+    }
+
+
+VIDEO_STATE = TenantDictProxy(_video_new_state, group="stremio")
+VIDEO_SOURCE_CHAT_IDS = set()     # Global union of all tenants' monitored chat_ids
+VIDEO_INDEX = TenantListProxy(list, group="stremio")
+VIDEO_BY_ID = TenantDictProxy(dict, group="stremio")
+VIDEO_BY_CANONICAL = TenantDictProxy(dict, group="stremio")
+VIDEO_INDEXED_ZIP_MSGS = TenantSetProxy(set, group="stremio")
+VIDEO_INDEXED_SPLIT_MSGS = TenantSetProxy(set, group="stremio")
+VIDEO_SUBTITLES = TenantListProxy(list, group="stremio")
+VIDEO_SUB_BY_ID = TenantDictProxy(dict, group="stremio")
+VIDEO_SUBS_BY_CANONICAL = TenantDictProxy(dict, group="stremio")
+VIDEO_SUB_BYTES_CACHE = TenantLRUProxy(lambda: _VideoLRU(12 if _V_LOW_RAM else 30), group="stremio")
+VIDEO_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(200 if _V_LOW_RAM else 500), group="stremio")
 
 VIDEO_SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub")
 _V_SPLIT_EXTS_RX = r"mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mts|mpg|mpeg|vob|iso|zip"
@@ -134,24 +145,21 @@ _V_COMBINED_EP_RE = re.compile(
 )
 _V_COMBINED_SEASON_RE = re.compile(r"S(?:EASON)?[\s._-]*0*(\d{1,3})", re.I)
 _V_SPLIT_SCAN_WINDOW = 20
-VIDEO_WEBDAV_MAP = {}           # dict[lower_path, item_id]
-VIDEO_WEBDAV_TREE = {}          # nested dict for 4/5-level WebDAV tree
-VIDEO_WEBDAV_DIR_LOOKUP = {}    # dict[lower_path, tuple[str, ...]]
-VIDEO_FAST_START_CACHE = _VideoLRU(1 if _V_LOW_RAM else 2)
-VIDEO_HEAD_CACHE = _VideoLRU(10 if _V_LOW_RAM else 24)
-VIDEO_TAIL_CACHE = _VideoLRU(8 if _V_LOW_RAM else 16)
-VIDEO_PREWARM_TASKS = {}
+VIDEO_WEBDAV_MAP = TenantDictProxy(dict, group="stremio")
+VIDEO_WEBDAV_TREE = TenantDictProxy(dict, group="stremio")
+VIDEO_WEBDAV_DIR_LOOKUP = TenantDictProxy(dict, group="stremio")
+VIDEO_FAST_START_CACHE = TenantLRUProxy(lambda: _VideoLRU(1 if _V_LOW_RAM else 2), group="stremio")
+VIDEO_HEAD_CACHE = TenantLRUProxy(lambda: _VideoLRU(10 if _V_LOW_RAM else 24), group="stremio")
+VIDEO_TAIL_CACHE = TenantLRUProxy(lambda: _VideoLRU(8 if _V_LOW_RAM else 16), group="stremio")
+VIDEO_PREWARM_TASKS = TenantDictProxy(dict, group="stremio")
 
-_VIDEO_CFG_LOCK = asyncio.Lock()
-_VIDEO_SYNC_LOCK = asyncio.Lock()
-_VIDEO_LIVE_INFLIGHT = set()
+_VIDEO_CFG_LOCK = TenantLockProxy(group="stremio")
+_VIDEO_SYNC_LOCK = TenantLockProxy(group="stremio")
+_VIDEO_LIVE_INFLIGHT = TenantSetProxy(set, group="stremio")
 _VIDEO_LIVE_SEM = asyncio.Semaphore(1 if _V_LOW_RAM else 2)
-_VIDEO_LIVE_QUEUE = {}          # dict[(chat_id, msg_id), tuple(client, msg, src_key)]
-_VIDEO_LIVE_LAST_TS = 0.0
-_VIDEO_LIVE_FLUSH_TASK = None
+_VIDEO_LIVE_QUEUE = TenantDictProxy(dict, group="stremio")
 _VIDEO_LIVE_DEBOUNCE_SEC = 25.0
 _VIDEO_LIVE_QUEUE_MAX = 150
-
 
 async def _v_sync_memory_async():
     async with _VIDEO_SYNC_LOCK:
@@ -195,18 +203,17 @@ def _v_is_system_busy_for_live() -> bool:
 
 
 def _v_cancel_live_queue(source_key: str = None):
-    global _VIDEO_LIVE_FLUSH_TASK
     if source_key:
-        for k in [k for k, v in _VIDEO_LIVE_QUEUE.items() if v[2] == source_key]:
+        for k in [k for k, v in list(_VIDEO_LIVE_QUEUE.items()) if v[2] == source_key]:
             _VIDEO_LIVE_QUEUE.pop(k, None)
             _VIDEO_LIVE_INFLIGHT.discard(_v_make_item_id(k[0], k[1]))
         return
     _VIDEO_LIVE_QUEUE.clear()
     _VIDEO_LIVE_INFLIGHT.clear()
-    t = _VIDEO_LIVE_FLUSH_TASK
+    t = VIDEO_STATE.get("live_flush_task")
     if t and not t.done():
         t.cancel()
-    _VIDEO_LIVE_FLUSH_TASK = None
+    VIDEO_STATE["live_flush_task"] = None
 _VIDEO_DEFAULT_ICON_BYTES = None
 _VIDEO_HTTP_SESSION = None
 _VIDEO_META_INFLIGHT = {}
@@ -2292,12 +2299,18 @@ def _v_quality_bucket(item: dict) -> str:
 
 
 def _v_refresh_source_chat_set():
-    VIDEO_SOURCE_CHAT_IDS.clear()
+    uid = get_current_tenant_uid() or int(VIDEO_STATE.get("owner_user_id") or 0)
+    for cid in list(_VIDEO_CHAT_TENANTS.keys()):
+        _VIDEO_CHAT_TENANTS[cid].discard(uid)
+        if not _VIDEO_CHAT_TENANTS[cid]:
+            _VIDEO_CHAT_TENANTS.pop(cid, None)
     cfg = VIDEO_STATE.get("config") or {}
-    for s in cfg.get("sources", []):
-        if s.get("enabled", True) and s.get("chat_id"):
-            VIDEO_SOURCE_CHAT_IDS.add(int(s["chat_id"]))
-
+    if cfg.get("enabled") and cfg.get("auto_scan_new", False):
+        for s in cfg.get("sources", []):
+            if s.get("enabled", True) and s.get("chat_id"):
+                _VIDEO_CHAT_TENANTS.setdefault(int(s["chat_id"]), set()).add(uid)
+    VIDEO_SOURCE_CHAT_IDS.clear()
+    VIDEO_SOURCE_CHAT_IDS.update(_VIDEO_CHAT_TENANTS.keys())
 
 def _v_rebuild_webdav_tree():
     new_map = {}
@@ -2574,12 +2587,13 @@ def _v_raw_msg_is_candidate(rm) -> bool:
     )
 
 async def _v_get_history_client():
-    owner_id = int(VIDEO_STATE.get("owner_user_id") or 0)
+    owner_id = get_current_tenant_uid() or int(VIDEO_STATE.get("owner_user_id") or 0)
     if owner_id:
         uclient = await ensure_user_client(owner_id)
         if uclient and getattr(uclient, "is_connected", False):
             await _v_bind_listeners()
             return uclient
+        return None
     for uid in (ADMINS or []):
         uclient = await ensure_user_client(int(uid))
         if uclient and getattr(uclient, "is_connected", False):
@@ -4608,17 +4622,13 @@ async def _video_re_enrich_unmatched():
 
 
 async def _v_is_monitored_chat(_, __, message):
-    cfg = VIDEO_STATE.get("config") or {}
-    if not cfg.get("enabled") or not cfg.get("auto_scan_new", False):
-        return False
-    return bool(message.chat and message.chat.id in VIDEO_SOURCE_CHAT_IDS)
+    return bool(message.chat and int(message.chat.id) in VIDEO_SOURCE_CHAT_IDS)
 
 
 _is_video_source_filter = filters.create(_v_is_monitored_chat)
 
 
 async def _v_live_flush_worker():
-    global _VIDEO_LIVE_FLUSH_TASK
     try:
         while _VIDEO_LIVE_QUEUE:
             # 1. Wait for quiet window after last burst message AND zero active DL/Batch/Watcher/Scan tasks
@@ -4631,7 +4641,7 @@ async def _v_live_flush_worker():
                 if _v_is_system_busy_for_live():
                     await asyncio.sleep(5.0)
                     continue
-                rem = _VIDEO_LIVE_DEBOUNCE_SEC - (time.monotonic() - _VIDEO_LIVE_LAST_TS)
+                rem = _VIDEO_LIVE_DEBOUNCE_SEC - (time.monotonic() - float(VIDEO_STATE.get("live_last_ts") or 0.0))
                 if rem > 0:
                     await asyncio.sleep(min(rem, 5.0))
                     continue
@@ -4736,14 +4746,25 @@ async def _v_live_flush_worker():
     except asyncio.CancelledError:
         pass
     finally:
-        if _VIDEO_LIVE_FLUSH_TASK is asyncio.current_task():
-            _VIDEO_LIVE_FLUSH_TASK = None
+        if VIDEO_STATE.get("live_flush_task") is asyncio.current_task():
+            VIDEO_STATE["live_flush_task"] = None
         if _VIDEO_LIVE_QUEUE and (VIDEO_STATE.get("config") or {}).get("auto_scan_new", False):
-            _VIDEO_LIVE_FLUSH_TASK = asyncio.create_task(_v_live_flush_worker())
+            VIDEO_STATE["live_flush_task"] = asyncio.create_task(_v_live_flush_worker())
 
 
 async def _video_realtime_handler(client, message):
-    global _VIDEO_LIVE_LAST_TS, _VIDEO_LIVE_FLUSH_TASK
+    if not message.chat:
+        return
+    chat_id = int(message.chat.id)
+    for t_uid in list(_VIDEO_CHAT_TENANTS.get(chat_id, ())):
+        if client is not app and client is not USER_CLIENTS.get(t_uid):
+            continue
+        create_tenant_task(t_uid, _video_realtime_handler_tenant(t_uid, client, message))
+
+
+async def _video_realtime_handler_tenant(t_uid: int, client, message):
+    if not await db.has_permission(t_uid, "allow_stremio"):
+        return
     try:
         cfg = VIDEO_STATE.get("config") or {}
         if not cfg.get("enabled") or not cfg.get("auto_scan_new", False):
@@ -4772,9 +4793,10 @@ async def _video_realtime_handler(client, message):
             return
         _VIDEO_LIVE_INFLIGHT.add(iid)
         _VIDEO_LIVE_QUEUE[(chat_id, int(message.id))] = (client, message, matched_src["key"])
-        _VIDEO_LIVE_LAST_TS = time.monotonic()
-        if _VIDEO_LIVE_FLUSH_TASK is None or _VIDEO_LIVE_FLUSH_TASK.done():
-            _VIDEO_LIVE_FLUSH_TASK = asyncio.create_task(_v_live_flush_worker())
+        VIDEO_STATE["live_last_ts"] = time.monotonic()
+        ft = VIDEO_STATE.get("live_flush_task")
+        if ft is None or ft.done():
+            VIDEO_STATE["live_flush_task"] = asyncio.create_task(_v_live_flush_worker())
     except Exception as e:
         logger.warning(f"[VideoAddon] Live enqueue error: {e}")
 
@@ -4804,12 +4826,27 @@ async def _auto_resume_video_scan(target_source_key=None):
     logger.warning("⚠️ [VideoAddon] Auto-resume skipped: Telegram User Session not ready.")
 
 
-async def init_video_addon_service():
+async def _boot_single_video_tenant(uid: int):
+    uid = int(uid)
+    perms = await db.get_user_permissions(uid)
+    set_tenant_shared_workers_flag(uid, bool(perms.get("allow_shared_workers", False)))
+    if not await db.has_permission(uid, "allow_stremio"):
+        VIDEO_STATE["ready"] = False
+        VIDEO_STATE["loaded"] = True
+        return
+
     cfg = await db.get_video_addon_config()
+    if not cfg and not perms.get("allow_core_db_fallback", False):
+        VIDEO_STATE["config"] = {"enabled": False, "sources": []}
+        VIDEO_STATE["owner_user_id"] = uid
+        VIDEO_STATE["ready"] = False
+        VIDEO_STATE["loaded"] = True
+        return
+
     changed = False
     was_interrupted = False
     if not cfg.get("url_secret"):
-        cfg["url_secret"] = os.environ.get("VIDEO_URL_SECRET", "").strip() or secrets.token_hex(6)
+        cfg["url_secret"] = (os.environ.get("VIDEO_URL_SECRET", "").strip() if db.is_owner(uid) else "") or secrets.token_hex(6)
         changed = True
     if "sources" not in cfg or not isinstance(cfg["sources"], list):
         cfg["sources"] = []
@@ -4828,15 +4865,21 @@ async def init_video_addon_service():
     if was_interrupted and not cfg.get("scan_wanted"):
         cfg["scan_wanted"] = True
         changed = True
+    cfg["owner_user_id"] = uid
     if changed:
-        await _video_save_config_safe(cfg)
+        try:
+            await _video_save_config_safe(cfg)
+        except Exception:
+            pass
 
     VIDEO_STATE["config"] = cfg
-    VIDEO_STATE["owner_user_id"] = int(cfg.get("owner_user_id") or (ADMINS[0] if ADMINS else 0))
+    VIDEO_STATE["owner_user_id"] = uid
+    VIDEO_STATE["loaded"] = True
+    register_tenant_route_keys("stremio", uid, cfg.get("url_secret", ""), cfg.get("auth_username", ""))
 
     if not cfg.get("enabled"):
         VIDEO_STATE["ready"] = False
-        VIDEO_SOURCE_CHAT_IDS.clear()
+        _v_refresh_source_chat_set()
         return
 
     stored = await db.get_all_video_items()
@@ -4849,18 +4892,78 @@ async def init_video_addon_service():
         await _v_consolidate_existing_splits()
         for s in cfg.get("sources", []):
             _v_recalc_source_counts(s)
-        logger.info(f"🎬 [VideoAddon] Loaded {len(VIDEO_INDEX)} video(s) & {len(VIDEO_SUBTITLES)} subtitle(s) from MongoDB.")
+        logger.info(f"🎬 [VideoAddon] User {uid} loaded {len(VIDEO_INDEX)} video(s) & {len(VIDEO_SUBTITLES)} subtitle(s).")
 
     _v_refresh_source_chat_set()
     VIDEO_STATE["ready"] = True
     await _v_bind_listeners()
     gd_init = globals().get("init_gdrive_addon_service")
     if gd_init:
-        await gd_init()
-    asyncio.create_task(_v_repair_existing_part_videos())
-    logger.info(f"🎬 [VideoAddon] Ready ({len(cfg['sources'])} source(s)) | /stremio/{cfg['url_secret']}/manifest.json")
+        await gd_init(user_id=uid)
+    hi_init = globals().get("init_http_index_service")
+    if hi_init:
+        await hi_init(user_id=uid)
+    create_tenant_task(uid, _v_repair_existing_part_videos())
     if cfg.get("scan_wanted"):
-        asyncio.create_task(_auto_resume_video_scan(cfg.get("scan_target_key")))
+        create_tenant_task(uid, _auto_resume_video_scan(cfg.get("scan_target_key")))
+
+
+async def ensure_video_tenant_loaded(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        if not VIDEO_STATE.get("loaded"):
+            await _boot_single_video_tenant(uid)
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def reload_user_video_state(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        VIDEO_STATE["loaded"] = False
+        VIDEO_INDEX.clear()
+        VIDEO_SUBTITLES.clear()
+        await _boot_single_video_tenant(uid)
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def unload_user_video_state(uid: int):
+    uid = int(uid)
+    tok = set_tenant_uid(uid)
+    try:
+        _v_cancel_live_queue()
+        if VIDEO_STATE.get("scanning"):
+            await stop_video_scan()
+        if "stop_gdrive_sync" in globals() and GDRIVE_STATE.get("syncing"):
+            await stop_gdrive_sync()
+        unregister_tenant_route_keys("stremio", uid)
+        for cid in list(_VIDEO_CHAT_TENANTS.keys()):
+            _VIDEO_CHAT_TENANTS[cid].discard(uid)
+            if not _VIDEO_CHAT_TENANTS[cid]:
+                _VIDEO_CHAT_TENANTS.pop(cid, None)
+        VIDEO_SOURCE_CHAT_IDS.clear()
+        VIDEO_SOURCE_CHAT_IDS.update(_VIDEO_CHAT_TENANTS.keys())
+        clear_tenant_proxies(uid, group="stremio")
+    finally:
+        reset_tenant_uid(tok)
+
+
+async def init_video_addon_service(user_id=None):
+    target_uids = [int(user_id)] if user_id is not None else await db.get_all_tenant_boot_uids()
+    for uid in target_uids:
+        if not await db.has_permission(uid, "allow_stremio"):
+            continue
+        tok = set_tenant_uid(uid)
+        try:
+            await db.ensure_video_indexes()
+            await _boot_single_video_tenant(uid)
+        except Exception as exc:
+            logger.debug(f"[VideoAddon] Boot skipped for user {uid}: {exc}")
+        finally:
+            reset_tenant_uid(tok)
 
 # ------------------------------------------------------------------------------
 # Secret Verification, Username/Password Auth & Base URL Helpers
@@ -5371,7 +5474,7 @@ async def _v_meta_handler(request):
 
 
 def _v_direct_worker_url(item: dict, count_dispatch: bool = False, ttl: int = 172800):
-    if not item or int(item.get("sizeBytes") or 0) <= 0:
+    if not item or int(item.get("sizeBytes") or 0) <= 0 or not _tenant_allows_shared_workers():
         return None
     if int(item.get("zip_outer_method") or 0) == 8 or item.get("iso_slices"):
         return None
@@ -6262,13 +6365,13 @@ async def _v_read_json(request):
 
 async def _api_video_get_config(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
-    cfg = VIDEO_STATE.get("config") or await db.get_video_addon_config()
-    VIDEO_STATE["config"] = cfg
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
+    cfg = VIDEO_STATE.get("config") or {}
     if not cfg.get("url_secret"):
         cfg["url_secret"] = secrets.token_hex(6)
-        await _video_save_config_safe(cfg)
+        VIDEO_STATE["config"] = cfg
     cfg.setdefault("sources", [])
     if VIDEO_INDEX:
         for s in cfg["sources"]:
@@ -6326,8 +6429,9 @@ async def _api_video_get_config(request):
 
 async def _api_video_save_settings(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
     data = await _v_read_json(request)
     cfg = VIDEO_STATE.get("config") or await db.get_video_addon_config()
     VIDEO_STATE["config"] = cfg
@@ -6400,7 +6504,16 @@ async def _api_video_save_settings(request):
             cfg[field] = str(data[field]).strip()
     cfg["owner_user_id"] = int(uid)
 
+    other_sec = await db.resolve_user_by_addon_token("stremio", cfg["url_secret"])
+    if other_sec and other_sec != uid:
+        return web.json_response({"status": "error", "message": "That URL secret is already in use by another user."}, status=409)
+    if cfg.get("auth_username"):
+        other_u = await db.resolve_user_by_addon_auth_user("stremio", cfg["auth_username"])
+        if other_u and other_u != uid:
+            return web.json_response({"status": "error", "message": "That WebDAV username is already taken."}, status=409)
+
     await _video_save_config_safe(cfg)
+    register_tenant_route_keys("stremio", uid, cfg.get("url_secret", ""), cfg.get("auth_username", ""))
     VIDEO_STATE["owner_user_id"] = int(uid)
     VIDEO_STATE["ready"] = bool(cfg["enabled"])
 
@@ -6424,7 +6537,7 @@ async def _api_video_save_settings(request):
         _v_cancel_live_queue()
         if VIDEO_STATE["scanning"]:
             await stop_video_scan()
-        VIDEO_SOURCE_CHAT_IDS.clear()
+        _v_refresh_source_chat_set()
         VIDEO_FAST_START_CACHE.clear()
         VIDEO_HEAD_CACHE.clear()
         VIDEO_TAIL_CACHE.clear()
@@ -6441,8 +6554,9 @@ async def _api_video_save_settings(request):
 
 async def _api_video_add_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
     data = await _v_read_json(request)
     raw_input = str(data.get("source", "")).strip()
     category = str(data.get("category", "auto")).strip().lower()
@@ -6493,8 +6607,9 @@ async def _api_video_add_source(request):
 
 async def _api_video_remove_source(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
     data = await _v_read_json(request)
     key = str(data.get("key", "")).strip()
     delete_items = bool(data.get("delete_items", True))
@@ -6525,8 +6640,9 @@ async def _api_video_remove_source(request):
 
 async def _api_video_scan_control(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
     data = await _v_read_json(request)
     action = str(data.get("action") or "resume").strip().lower()
     source_key = data.get("source_key") or None
@@ -6547,8 +6663,9 @@ async def _api_video_scan_control(request):
 
 async def _api_video_backup_download(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.Response(status=403, text="Admin access required")
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.Response(status=403, text="Stremio / Cinema server is restricted on your account.")
+    await ensure_video_tenant_loaded(uid)
     cfg = VIDEO_STATE.get("config") or await db.get_video_addon_config()
     raw_items = VIDEO_INDEX if VIDEO_INDEX else await db.get_all_video_items()
     meta_cache_docs = await db.get_all_video_meta_cache()
@@ -6572,8 +6689,9 @@ async def _api_video_backup_download(request):
 
 async def _api_video_backup_restore(request):
     uid = request["authenticated_user_id"]
-    if not await db.is_user_admin(uid):
-        return web.json_response({"status": "error", "message": "Admin access required."}, status=403)
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
     _v_cancel_live_queue()
     if VIDEO_STATE.get("scanning"):
         await stop_video_scan()
@@ -6598,6 +6716,7 @@ async def _api_video_backup_restore(request):
         rcfg = parsed["config"]
         rcfg["owner_user_id"] = int(uid)
         await db.set_video_addon_config(rcfg)
+        register_tenant_route_keys("stremio", uid, rcfg.get("url_secret", ""), rcfg.get("auth_username", ""))
         VIDEO_STATE["config"] = rcfg
         _v_refresh_source_chat_set()
 
@@ -6646,13 +6765,62 @@ async def _api_video_backup_restore(request):
 
     return web.json_response({"status": "success", "message": f"Restored {len(clean)} video item(s) & {len(VIDEO_SUBTITLES)} subtitle(s) into MongoDB!"})
 
+async def _resolve_video_request_uid(request):
+    if request.path.startswith(("/api/video/", "/api/gdrive/", "/api/http-index/")):
+        return request.get("authenticated_user_id")
+    if not request.path.startswith("/stremio/"):
+        return None
+    parts = [p for p in request.path.split("/") if p]  # ["stremio", seg, ...]
+    if len(parts) >= 2 and parts[1] != "dav":
+        sec = parts[1]
+        uid = STREMIO_SECRET_TO_UID.get(sec)
+        if uid is None:
+            uid = await db.resolve_user_by_addon_token("stremio", sec)
+            if uid is not None:
+                STREMIO_SECRET_TO_UID[sec] = uid
+        return uid
+    # Static /stremio/dav/... -> resolve by Basic Auth username
+    b_user, _ = _video_parse_basic_auth(request)
+    uname = (b_user or "").strip().lower()
+    if uname:
+        uid = STREMIO_AUTHUSER_TO_UID.get(uname)
+        if uid is None:
+            uid = await db.resolve_user_by_addon_auth_user("stremio", uname)
+            if uid is not None:
+                STREMIO_AUTHUSER_TO_UID[uname] = uid
+        return uid
+    return None
+
+
 @web.middleware
 async def _video_enabled_middleware(request, handler):
-    if request.path.startswith("/stremio/"):
-        if not (VIDEO_STATE.get("config") or {}).get("enabled", False):
-            return web.json_response({"error": "Cinema / Stremio server is currently disabled."}, status=503, headers=_v_cors_headers())
-    return await handler(request)
+    is_stremio_pub = request.path.startswith("/stremio/")
+    is_stremio_api = request.path.startswith(("/api/video/", "/api/gdrive/", "/api/http-index/"))
+    if not (is_stremio_pub or is_stremio_api):
+        return await handler(request)
+    if request.method == "OPTIONS":
+        return await handler(request)
 
+    uid = await _resolve_video_request_uid(request)
+    if is_stremio_pub:
+        if uid is None:
+            if request.path.startswith("/stremio/dav"):
+                return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers({"WWW-Authenticate": 'Basic realm="DestinyStremio WebDAV"'}))
+            return web.json_response({"error": "Unauthorized"}, status=401, headers=_v_cors_headers())
+        if not await db.is_user_approved(uid) or not await db.has_permission(uid, "allow_stremio"):
+            return web.json_response({"error": "Stremio access disabled for this account."}, status=403, headers=_v_cors_headers())
+
+    tok = set_tenant_uid(uid)
+    try:
+        if uid is not None:
+            await ensure_video_tenant_loaded(uid)
+            if is_stremio_pub and not (VIDEO_STATE.get("config") or {}).get("enabled", False):
+                return web.json_response({"error": "Cinema / Stremio server is currently disabled."}, status=503, headers=_v_cors_headers())
+        return await handler(request)
+    except (NoUserDatabaseError, AllShardsFullError) as db_err:
+        return web.json_response({"status": "error", "message": str(db_err)}, status=400)
+    finally:
+        reset_tenant_uid(tok)
 
 def register_video_addon_routes(app_web):
     app_web.middlewares.append(_video_enabled_middleware)
