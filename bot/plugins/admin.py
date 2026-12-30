@@ -1,4 +1,18 @@
-@app.on_message(filters.command(["log"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+async def _is_strict_admin_filter(_, __, update):
+    u = getattr(update, "from_user", None)
+    return bool(u and await db.is_user_admin(u.id))
+
+
+async def _is_sudo_or_admin_filter(_, __, update):
+    u = getattr(update, "from_user", None)
+    return bool(u and await db.is_user_sudo(u.id))
+
+
+strict_admin_filter = filters.create(_is_strict_admin_filter)
+sudo_or_admin_filter = filters.create(_is_sudo_or_admin_filter)
+
+
+@app.on_message(filters.command(["log"]) & strict_admin_filter)
 async def send_log_handler(client: Client, message: Message):
     try:
         if os.path.exists("bot.log"):
@@ -8,7 +22,7 @@ async def send_log_handler(client: Client, message: Message):
     except FloodWait as e:
         logger.warning(f"Blocked /log due to FloodWait: {e.value}s")
 
-@app.on_message(filters.command(["pixel"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+@app.on_message(filters.command(["pixel"]) & sudo_or_admin_filter)
 async def pixel_bypass_handler(client: Client, message: Message):
     if len(message.command) < 2:
         try:
@@ -55,7 +69,7 @@ async def pixel_bypass_handler(client: Client, message: Message):
 # --- SPEEDTEST HANDLER ---
 # ==============================================================================
 
-@app.on_message(filters.command(["speedtest"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+@app.on_message(filters.command(["speedtest"]) & sudo_or_admin_filter)
 async def speedtest_handler(client: Client, message: Message):
     try:
         status_msg = await message.reply("<i>Initiating Speedtest...</i>", parse_mode=enums.ParseMode.HTML)
@@ -113,10 +127,10 @@ async def speedtest_handler(client: Client, message: Message):
 
     except Exception as e:
         logger.error(f"Speedtest error: {e}")
-        try: await status_message.edit_text(f"❌ An error occurred: {e}")
+        try: await status_msg.edit_text(f"❌ An error occurred: {e}")
         except: pass
-        
-@app.on_message(filters.command(["status"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+
+@app.on_message(filters.command(["status"]) & sudo_or_admin_filter)
 async def status_style_handler(client, message):
     uptime_seconds = int(time.time() - BOT_START_TIME)
     uptime_str = get_readable_time(uptime_seconds)
@@ -155,7 +169,7 @@ async def status_style_handler(client, message):
     except FloodWait as e:
         logger.warning(f"Silently blocked /status reply due to FloodWait: {e.value}s")
     
-@app.on_message(filters.command(["botstats"]) & filters.user(ADMINS))
+@app.on_message(filters.command(["botstats"]) & strict_admin_filter)
 async def bot_stats_handler(client: Client, message: Message):
     try:
         wait = await message.reply("<b>📊 Generating detailed stats...</b>", parse_mode=enums.ParseMode.HTML)
@@ -169,8 +183,14 @@ async def bot_stats_handler(client: Client, message: Message):
     logged_in_list = []
     async for user in all_users_cursor:
         if user.get("session"):
-            user_id = user['id']
-            name = user.get("name") or f"User:{user_id}"
+            user_id = int(user['id'])
+            name = html.escape(str(user.get("name") or f"User:{user_id}"))
+            role = await db.get_user_role(user_id)
+            perms = await db.get_user_permissions(user_id)
+            susp_tag = " ⛔SUSPENDED" if perms.get("suspended") else ""
+            w_cnt = await db.db.watchers.count_documents({"user_id": user_id})
+            q_cnt = len(TASK_QUEUE.get(user_id, []))
+            name = f"{name} ({role}{susp_tag} | 👀{w_cnt} | ⏳{q_cnt})"
             user_tasks = ACTIVE_PROCESSES.get(user_id, {})
             
             if user_tasks:
@@ -325,7 +345,7 @@ def generate_sos_text(m_down=0, m_up=0, m_total=0, month_name=""):
         f"▬▬▬▬▬▬▬▬▬▬▬▬▬▬▬✘▬"
     )
 
-@app.on_message(filters.command(["sos"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+@app.on_message(filters.command(["sos"]) & sudo_or_admin_filter)
 async def sos_handler(client: Client, message: Message):
     try:
         status_msg = await message.reply("<i>Fetching System Stats...</i>", parse_mode=enums.ParseMode.HTML)
@@ -349,8 +369,8 @@ async def sos_handler(client: Client, message: Message):
 
 @app.on_callback_query(filters.regex("^refresh_sos$"))
 async def refresh_sos_callback(client: Client, callback_query: CallbackQuery):
-    if callback_query.from_user.id not in ADMINS and callback_query.from_user.id not in SUDOS:
-        return await callback_query.answer("❌ Admins only.", show_alert=True)
+    if not await db.is_user_sudo(callback_query.from_user.id):
+        return await callback_query.answer("❌ Admins/Sudos only.", show_alert=True)
         
     keyboard = InlineKeyboardMarkup([
         [
@@ -368,8 +388,8 @@ async def refresh_sos_callback(client: Client, callback_query: CallbackQuery):
 
 @app.on_callback_query(filters.regex("^close_sos$"))
 async def close_sos_callback(client: Client, callback_query: CallbackQuery):
-    if callback_query.from_user.id not in ADMINS and callback_query.from_user.id not in SUDOS:
-        return await callback_query.answer("❌ Admins only.", show_alert=True)
+    if not await db.is_user_sudo(callback_query.from_user.id):
+        return await callback_query.answer("❌ Admins/Sudos only.", show_alert=True)
     await callback_query.message.delete()
     await callback_query.answer()
         
@@ -405,7 +425,7 @@ async def broadcast_messages(user_id, message):
         logger.error(f"Broadcast completely failed for user {user_id}: {e}", exc_info=True)
         return False, "Error"
 
-@app.on_message(filters.command("broadcast") & filters.user(ADMINS) & filters.reply)
+@app.on_message(filters.command("broadcast") & strict_admin_filter)
 async def broadcast(bot, message):
     users = await db.get_all_users()
     b_msg = message.reply_to_message
@@ -802,7 +822,7 @@ async def full_download_http(url, file_path, task_uuid=None):
         try: remote.release()
         except Exception: pass
 
-@app.on_message(filters.command(["mediainfo", "mi"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+@app.on_message(filters.command(["mediainfo", "mi"]) & sudo_or_admin_filter)
 async def mediainfo_handler(client: Client, message: Message):
     url = None
     media_msg = None
@@ -961,7 +981,7 @@ async def mediainfo_handler(client: Client, message: Message):
             except Exception as e: logger.debug(f"MediaInfo cleanup failed: {e}")
 
 # ==============================================================================
-@app.on_message(filters.command(["spectrogram", "spec"]) & (filters.user(ADMINS) | filters.user(SUDOS)))
+@app.on_message(filters.command(["spectrogram", "spec"]) & sudo_or_admin_filter)
 async def tg_spectrogram_cmd(client: Client, message: Message):
     url = None
     media_msg = None
@@ -1069,4 +1089,142 @@ async def tg_spectrogram_cmd(client: Client, message: Message):
         import shutil
         try: shutil.rmtree(str(temp_dir), ignore_errors=True)
         except: pass
-            
+
+# ==============================================================================
+# --- ADMIN-ONLY GOD-MODE: USER MANAGEMENT, RESTRICTIONS & CROSS-USER CANCEL ---
+# ==============================================================================
+
+def _parse_admin_target_id(message: Message):
+    if len(message.command) >= 2 and message.command[1].lstrip("-").isdigit():
+        return int(message.command[1]), message.command[2:]
+    if message.reply_to_message and message.reply_to_message.from_user:
+        return int(message.reply_to_message.from_user.id), message.command[1:]
+    return None, []
+
+
+@app.on_message(filters.command(["adduser"]) & strict_admin_filter)
+async def admin_adduser_cmd(client: Client, message: Message):
+    target_id, rest = _parse_admin_target_id(message)
+    if not target_id:
+        return await message.reply(
+            "❌ **Usage:** `/adduser <user_id> [User|Sudo|Admin]`\n"
+            "*(Only Root Owners can assign `Admin`.)*"
+        )
+    role = (rest[0].strip().title() if rest else "User")
+    if role not in ("User", "Sudo", "Admin"):
+        return await message.reply("❌ Role must be `User`, `Sudo`, or `Admin`.")
+    if role == "Admin" and not db.is_owner(message.from_user.id):
+        return await message.reply("⛔ Only a Root Owner (`ADMINS` in `config.env`) can assign `Admin`.")
+    try:
+        await db.add_approved_user(target_id, role)
+        await message.reply(f"✅ User `{target_id}` approved as **{role}**.")
+    except PermissionError as exc:
+        await message.reply(f"⛔ {exc}")
+
+
+@app.on_message(filters.command(["removeuser"]) & strict_admin_filter)
+async def admin_removeuser_cmd(client: Client, message: Message):
+    target_id, rest = _parse_admin_target_id(message)
+    if not target_id:
+        return await message.reply("❌ **Usage:** `/removeuser <user_id> [purge]`")
+    if target_id == message.from_user.id or db.is_owner(target_id):
+        return await message.reply("⛔ Cannot remove yourself or a Root Owner.")
+    purge = bool(rest and rest[0].lower() == "purge")
+    try:
+        await db.remove_user_access(target_id)
+        res = await force_disconnect_user_runtime(target_id, stop_watchers=True, purge_sessions=purge)
+        await message.reply(
+            f"🚫 **User `{target_id}` Revoked & Disconnected**\n"
+            f"• Active DL Cancelled: `{res['active_cancelled']}`\n"
+            f"• Queued DL Cleared: `{res['queued_cleared']}`\n"
+            f"• Watchers Stopped: `{res['watchers_stopped']}`\n"
+            f"• Worker Bots Stopped: `{res['bots_stopped']}`"
+        )
+    except PermissionError as exc:
+        await message.reply(f"⛔ {exc}")
+
+
+@app.on_message(filters.command(["restrict"]) & strict_admin_filter)
+async def admin_restrict_cmd(client: Client, message: Message):
+    target_id, rest = _parse_admin_target_id(message)
+    if not target_id:
+        keys = ", ".join(f"`{k}`" for k in db.DEFAULT_USER_PERMISSIONS.keys())
+        return await message.reply(
+            "❌ **Usage:**\n"
+            "• View: `/restrict <user_id>`\n"
+            "• Set: `/restrict <user_id> <key> <on|off|number>`\n\n"
+            f"**Keys:** {keys}"
+        )
+    if db.is_owner(target_id):
+        return await message.reply("⛔ Cannot restrict a Root Owner.")
+
+    if len(rest) < 2:
+        perms = await db.get_user_permissions(target_id)
+        lines = [f"• `{k}`: `{v}`" for k, v in perms.items()]
+        return await message.reply(f"🔒 **Permissions for `{target_id}`:**\n\n" + "\n".join(lines))
+
+    key, raw_val = rest[0].strip(), rest[1].strip().lower()
+    if key not in db.DEFAULT_USER_PERMISSIONS:
+        return await message.reply(f"❌ Unknown permission key `{key}`.")
+
+    default_val = db.DEFAULT_USER_PERMISSIONS[key]
+    if isinstance(default_val, bool):
+        if raw_val in ("1", "true", "on", "yes", "enable"):
+            val = True
+        elif raw_val in ("0", "false", "off", "no", "disable"):
+            val = False
+        else:
+            return await message.reply("❌ Use `on` or `off` for boolean permissions.")
+    else:
+        if not raw_val.isdigit():
+            return await message.reply("❌ Provide a positive integer for quota keys.")
+        val = int(raw_val)
+
+    perms = await db.set_user_permissions(target_id, {key: val})
+    extra = ""
+    if key == "suspended" and val:
+        await force_disconnect_user_runtime(target_id, stop_watchers=True, purge_sessions=False)
+        extra = "\n⚡ User runtime immediately disconnected."
+    elif key == "allow_dl" and not val:
+        await force_cancel_all_user_tasks(target_id)
+        extra = "\n⚡ User DL/Editor tasks immediately cancelled."
+    elif key == "allow_watch" and not val:
+        await force_stop_all_user_watchers(target_id)
+        extra = "\n⚡ User watchers immediately stopped."
+
+    await message.reply(f"✅ Updated `{target_id}` → `{key} = {perms[key]}`{extra}")
+
+
+@app.on_message(filters.command(["canceluser"]) & strict_admin_filter)
+async def admin_canceluser_cmd(client: Client, message: Message):
+    target_id, rest = _parse_admin_target_id(message)
+    if not target_id:
+        return await message.reply("❌ **Usage:** `/canceluser <user_id> [dl|watch|all]`")
+    scope = (rest[0].strip().lower() if rest else "all")
+    if scope not in ("dl", "watch", "all"):
+        return await message.reply("❌ Scope must be `dl`, `watch`, or `all`.")
+
+    parts = []
+    if scope in ("dl", "all"):
+        res = await force_cancel_all_user_tasks(target_id)
+        parts.append(
+            f"• DL Active: `{res['active_cancelled']}` | Queued: `{res['queued_cleared']}` | Editor: `{res['editor_cancelled']}`"
+        )
+    if scope in ("watch", "all"):
+        stopped = await force_stop_all_user_watchers(target_id)
+        parts.append(f"• Watchers Stopped: `{stopped}`")
+
+    await message.reply(f"🛑 **Admin Cancel Executed for `{target_id}` ({scope})**\n" + "\n".join(parts))
+
+
+@app.on_message(filters.command(["killuser"]) & strict_admin_filter)
+async def admin_killuser_cmd(client: Client, message: Message):
+    target_id, _ = _parse_admin_target_id(message)
+    if not target_id:
+        return await message.reply("❌ **Usage:** `/killuser <user_id>`")
+    res = await force_disconnect_user_runtime(target_id, stop_watchers=True, purge_sessions=False)
+    await message.reply(
+        f"⚡ **Disconnected Runtime for `{target_id}`**\n"
+        f"• Active DL: `{res['active_cancelled']}` | Queued: `{res['queued_cleared']}` | Editor: `{res['editor_cancelled']}`\n"
+        f"• Watchers Stopped: `{res['watchers_stopped']}` | Worker Bots Stopped: `{res['bots_stopped']}`"
+    )            
