@@ -5215,7 +5215,7 @@ async def _v_manifest_handler(request):
         ],
         "types": ["movie", "series"],
         "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:", "httpidx_"],
-        "catalogs": _v_build_catalogs_list(),
+        "catalogs": await asyncio.to_thread(_v_build_catalogs_list),
         "behaviorHints": {"configurable": False, "configurationRequired": False},
     }
     return web.json_response(manifest, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
@@ -5227,9 +5227,10 @@ async def _v_nuvio_collection_handler(request):
     base = _video_base_url(request)
     addon_name = ((VIDEO_STATE.get("config") or {}).get("addon_name") or "Destiny TG").strip()
     manifest_url = f"{base}/manifest.json"
+    catalogs = await asyncio.to_thread(_v_build_catalogs_list)
     rows = [
         {"title": c["name"], "type": c["type"], "catalogId": c["id"], "addonManifestUrl": manifest_url}
-        for c in _v_build_catalogs_list()
+        for c in catalogs
     ]
     return web.json_response(
         {"name": f"{addon_name} Collection", "description": "Auto-generated Destiny TG catalogs for Nuvio", "rows": rows},
@@ -5330,7 +5331,7 @@ async def _v_catalog_handler(request):
         metas = http_index_catalog_metas(req_t, search_q=search_q, skip=skip, limit=60)
         return web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
 
-    entries = _v_group_catalog_entries(cat_id)
+    entries = await asyncio.to_thread(_v_group_catalog_entries, cat_id)
     if search_q:
         toks = [t for t in re.split(r"\s+", search_q) if t]
         entries = [e for e in entries if all(t in e["_search"] for t in toks)]
