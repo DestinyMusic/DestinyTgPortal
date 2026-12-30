@@ -535,20 +535,23 @@ class TenantSQLiteStore:
             return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
 
     def iter_music_tracks_ordered(self, batch_size: int = 1000):
-        offset = 0
-        while True:
-            with self.lock:
-                rows = self.conn.execute("""
-                    SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
-                    FROM music_tracks
-                    ORDER BY src_dir_l, qual_dir, alb_dir_l, LOWER(title)
-                    LIMIT ? OFFSET ?
-                """, (int(batch_size), int(offset))).fetchall()
-            if not rows:
-                break
-            offset += len(rows)
-            for r in rows:
-                yield self._decorate_music_doc(r["doc_json"], r)
+        rconn = sqlite3.connect(str(self.path), timeout=30.0)
+        rconn.row_factory = sqlite3.Row
+        try:
+            rconn.execute("PRAGMA query_only=ON;")
+            cur = rconn.execute("""
+                SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                FROM music_tracks
+                ORDER BY src_dir_l, qual_dir, alb_dir_l, LOWER(title)
+            """)
+            while True:
+                rows = cur.fetchmany(int(batch_size))
+                if not rows:
+                    break
+                for r in rows:
+                    yield self._decorate_music_doc(r["doc_json"], r)
+        finally:
+            rconn.close()
 
     # ---------- MUSIC WEBDAV QUERIES (ZERO RAM TREE) ----------
     def dav_list_sources(self) -> list:
@@ -998,20 +1001,23 @@ class TenantSQLiteStore:
                 yield self._decorate_video_doc(r["doc_json"], r)
 
     def iter_video_items_m3u(self, batch_size: int = 1000):
-        offset = 0
-        while True:
-            with self.lock:
-                rows = self.conn.execute("""
-                    SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json
-                    FROM video_items
-                    ORDER BY dav_p0_l, media_type, LOWER(title), msg_id
-                    LIMIT ? OFFSET ?
-                """, (int(batch_size), int(offset))).fetchall()
-            if not rows:
-                break
-            offset += len(rows)
-            for r in rows:
-                yield self._decorate_video_doc(r["doc_json"], r)
+        rconn = sqlite3.connect(str(self.path), timeout=30.0)
+        rconn.row_factory = sqlite3.Row
+        try:
+            rconn.execute("PRAGMA query_only=ON;")
+            cur = rconn.execute("""
+                SELECT dav_p0, dav_p1, dav_p2, dav_p3, dav_fname_disp, doc_json
+                FROM video_items
+                ORDER BY dav_p0_l, media_type, LOWER(title), msg_id
+            """)
+            while True:
+                rows = cur.fetchmany(int(batch_size))
+                if not rows:
+                    break
+                for r in rows:
+                    yield self._decorate_video_doc(r["doc_json"], r)
+        finally:
+            rconn.close()
 
     def sample_video_items(self, limit: int = 25) -> list:
         with self.lock:
