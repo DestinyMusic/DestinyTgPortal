@@ -27,8 +27,29 @@ def get_channel_info_dsp(file_path):
         return detected_format, channel_str, is_spatial
     except Exception: return "AUDIO", "2.0 Ch (Stereo)", False
 
+def _dsp_libs():
+    import numpy as np
+    from scipy.io import wavfile
+    from scipy.signal import stft
+    try:
+        import pyloudnorm as pyln
+    except ImportError:
+        pyln = None
+    return np, wavfile, stft, pyln
+
+
+def _dsp_release_ram():
+    try:
+        gc.collect()
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def analyze_mastering(data, sr):
     try:
+        np, _, _, pyln = _dsp_libs()
         if data.ndim == 1: data = np.expand_dims(data, axis=1)
         samples, channels = data.shape
 
@@ -54,7 +75,7 @@ def analyze_mastering(data, sr):
             if den > 0: correlation = np.sum(c1 * c2) / den
 
         lufs = -70.0
-        if HAS_PYLN:
+        if pyln is not None:
             meter = pyln.Meter(sr)
             lufs = meter.integrated_loudness(data)
 
@@ -77,8 +98,10 @@ def analyze_mastering(data, sr):
         return {"dc_offset": round(worst_dc, 1), "peak": round(max_peak, 2), "rms": round(avg_rms, 2), "clipping": clip_events, "correlation": round(correlation, 2), "lufs": round(lufs, 1), "dr": dr_val, "grade": grade}
     except Exception: return None
 
+
 def detect_fake_24bit(data_raw, sr):
     try:
+        np, _, _, _ = _dsp_libs()
         mono = data_raw.mean(axis=1) if data_raw.ndim > 1 else data_raw
         frame_len = sr
         n_frames = len(mono) // frame_len
@@ -95,6 +118,7 @@ def detect_fake_24bit(data_raw, sr):
         return "genuine", 0.85, f"Noise floor {noise_floor_db:.1f} dB matches 24-bit."
     except Exception: return "n/a", 0.0, "Analysis failed."
 
+
 def generate_audio_stats_dsp(wav_path, original_file_path, original_name):
     try:
         audio = MutagenFile(original_file_path, easy=True)
@@ -107,7 +131,9 @@ def generate_audio_stats_dsp(wav_path, original_file_path, original_name):
 
     format_name, channel_str, is_spatial = get_channel_info_dsp(original_file_path)
 
+    data_raw = stft_2d = None
     try:
+        np, wavfile, stft, _ = _dsp_libs()
         sr, data_raw = wavfile.read(wav_path)
         bit_verdict, bit_confidence, bit_detail = ("n/a", 0.0, "") if bit_depth != 24 else detect_fake_24bit(data_raw, sr)
         mastering = analyze_mastering(data_raw, sr)
@@ -117,9 +143,11 @@ def generate_audio_stats_dsp(wav_path, original_file_path, original_name):
             f, t, Zxx_R = stft(data_raw[:, 1], fs=sr, nperseg=8192)
             max_mag = np.maximum(np.max(np.abs(Zxx_L), axis=1), np.max(np.abs(Zxx_R), axis=1))
             stft_2d = np.maximum(np.abs(Zxx_L), np.abs(Zxx_R))
+            del Zxx_L, Zxx_R
         else:
             f, t, Zxx = stft(data_raw, fs=sr, nperseg=8192)
             max_mag, stft_2d = np.max(np.abs(Zxx), axis=1), np.abs(Zxx)
+            del Zxx
 
         psd_db = 20 * np.log10(max_mag + 1e-12)
         nyquist_hz = sr / 2.0
@@ -163,5 +191,8 @@ def generate_audio_stats_dsp(wav_path, original_file_path, original_name):
             auth_badge, auth_desc = ("🟢 Standard Lossy", "Normal brick-wall detected.") if cliff_drop >= 18.0 else ("🟢 High-Bitrate Lossy", "Gradual roll-off. Excellent quality.")
 
         return {"title": title, "artist": artist, "format": format_name, "bit_depth": bit_depth, "sample_rate": sample_rate_meta, "channel_str": channel_str, "cutoff": round(cutoff_hz/1000.0, 1), "cliff_drop": round(cliff_drop, 1), "auth_badge": auth_badge, "auth_desc": auth_desc, "mastering": mastering}
-    except Exception as e: return None
-
+    except Exception:
+        return None
+    finally:
+        del data_raw, stft_2d
+        _dsp_release_ram()
