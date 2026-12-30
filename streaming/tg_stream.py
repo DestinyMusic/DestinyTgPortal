@@ -30,6 +30,12 @@ async def get_client_msg(client, chat_id, msg_id, force_refresh: bool = False):
                 CLIENT_MSG_CACHE.pop(next(iter(CLIENT_MSG_CACHE)))
             except Exception:
                 pass
+        if len(CLIENT_MSG_LOCKS) > CLIENT_MSG_CACHE_MAX * 2:
+            for lk_key in list(CLIENT_MSG_LOCKS.keys())[:256]:
+                if lk_key != key and lk_key not in CLIENT_MSG_CACHE:
+                    lk_obj = CLIENT_MSG_LOCKS.get(lk_key)
+                    if lk_obj is not None and not lk_obj.locked():
+                        CLIENT_MSG_LOCKS.pop(lk_key, None)
         return msg
 
 from collections import deque as _tg_deque
@@ -1222,8 +1228,6 @@ async def _api_tg_stream_handler(request):
         import uuid
         client_ip = request.remote or "unknown_ip"
         lock_key = f"{user_id}_{chat_id}_{msg_id}_{client_ip}_{uuid.uuid4().hex}"
-        
-        GLOBAL_STREAM_TASKS[lock_key] = asyncio.current_task()
 
         is_large_deflate = (zip_method == 8 and virtual_size > 8 * 1024 * 1024)
         headers = {
@@ -1328,6 +1332,7 @@ async def _api_tg_stream_handler(request):
             adjusted_start = start_byte + virtual_data_offset
             gen = parallel_stream_generator(primary_client, chat_id, parts_map, adjusted_start, chunk_len, valid_pool=working_pool)
 
+        GLOBAL_STREAM_TASKS[lock_key] = asyncio.current_task()
         sid = _track_stream(request, filename, user_id)
         try:
             await response.prepare(request)
@@ -1562,7 +1567,8 @@ async def _api_subtitles_handler(request):
         # Save the fully collected buffer to RAM so rewinds and replays are instant
         if buffer:
             SUBTITLE_CACHE[cache_key] = (bytes(buffer), time.time() + SUBTITLE_CACHE_TTL)
-            if len(SUBTITLE_CACHE) > 128:
+            sub_cap = 32 if globals().get("DESTINY_RAM_TIER") == "low" else 128
+            while len(SUBTITLE_CACHE) > sub_cap:
                 oldest = min(SUBTITLE_CACHE.items(), key=lambda kv: kv[1][1])[0]
                 SUBTITLE_CACHE.pop(oldest, None)
                 
