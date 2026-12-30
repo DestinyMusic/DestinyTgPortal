@@ -1058,6 +1058,34 @@
                 grid-template-columns: repeat(3, minmax(0, 1fr));
             }
         }
+        .srv-tabs[data-srv-tabs="settings"] {
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+        }
+        @media (max-width: 640px) {
+            .srv-tabs[data-srv-tabs="settings"] {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+        }
+        .perm-grid {
+            display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+            gap: 8px; margin: 10px 0 12px;
+        }
+        .perm-chip-toggle {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            padding: 8px 10px; border-radius: 10px; font-size: 11.5px; font-weight: 700;
+            background: var(--surface-subtle); border: 1px solid var(--card-border);
+            color: var(--text); cursor: pointer;
+        }
+        .perm-chip-toggle input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+        .role-pill {
+            display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+            font-size: 10px; font-weight: 800; letter-spacing: 0.4px; text-transform: uppercase;
+        }
+        .role-pill.owner { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
+        .role-pill.admin { background: rgba(239,68,68,0.18); color: #fb7185; border: 1px solid rgba(239,68,68,0.4); }
+        .role-pill.sudo  { background: rgba(139,92,246,0.18); color: #c4b5fd; border: 1px solid rgba(139,92,246,0.4); }
+        .role-pill.user  { background: rgba(16,185,129,0.16); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+        .role-pill.susp  { background: rgba(239,68,68,0.28); color: #fecaca; border: 1px solid rgba(239,68,68,0.55); }
         .srv-tab {
             border: 1px solid transparent; background: transparent; color: var(--subtext);
             padding: 10px 6px; border-radius: 10px; font-size: 12px; font-weight: 700; cursor: pointer;
@@ -1743,6 +1771,7 @@
             <div class="menu-item" onclick="switchView('logs', 'Logs')">📋 System Logs</div>
 
             <div class="sidebar-group-label">System</div>
+            <div class="menu-item" onclick="switchView('settings', 'Settings'); switchSettingsTab('storage');">💾 Storage & Backup</div>
             <div class="menu-item" onclick="switchView('settings', 'Settings')">⚙️ Settings</div>
             <div class="menu-item" onclick="openNavCustomizer()">🧭 Customize Nav Bar</div>
             <div class="menu-item" id="nav-admin" onclick="switchView('admin', 'Admin Panel')" style="display: none; color: var(--accent); border-left-color: var(--accent);">👑 Admin Panel</div>
@@ -1751,7 +1780,10 @@
         <div class="profile-menu" id="profile-menu">
             <div class="user-info">
                 <div style="min-width: 0;">
-                    <strong id="profile-name" style="display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">User</strong>
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                        <strong id="profile-name" style="font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">User</strong>
+                        <span id="profile-role-badge" class="role-pill user" style="display: none;">USER</span>
+                    </div>
                     <span id="profile-id" style="color: var(--subtext); font-size: 11px; font-family: 'JetBrains Mono', monospace;">ID: ...</span>
                 </div>
                 <span style="display: inline-flex; align-items: center; background: rgba(16,185,129,0.14); color: #10b981; border: 1px solid rgba(16,185,129,0.35); padding: 3px 10px; border-radius: 999px; font-size: 10px; font-weight: 800; flex-shrink: 0;"><span class="live-dot on"></span>ONLINE</span>
@@ -4073,26 +4105,50 @@
                     <div id="upd-status-banner" style="display: none; margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: rgba(0,0,0,0.4); border: 1px solid var(--card-border); font-size: 12px; color: #fff; white-space: pre-wrap; font-family: monospace;"></div>
                 </div>
 
+                <!-- 🛑 GOD-MODE: ALL USERS' LIVE DL TASKS, QUEUES & WATCHERS -->
+                <div class="card" style="margin-bottom: 20px; border-color: rgba(239, 68, 68, 0.4);">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                        <div>
+                            <h3 style="margin: 0; font-size: 16px; color: var(--text);">🛑 Global Live Tasks & Watchers (God-Mode)</h3>
+                            <div style="font-size: 11.5px; color: var(--subtext); margin-top: 2px;">Inspect and cancel any user's active downloads, queued jobs, editor tasks, or live watchers.</div>
+                        </div>
+                        <button type="button" class="srv-refresh-btn" onclick="loadAdminAllTasks()">🔄 Refresh All</button>
+                    </div>
+                    <div class="srv-chips" style="margin-top: 0; margin-bottom: 12px;">
+                        <span class="srv-chip info" id="adm-cnt-active">📥 0 Active DL</span>
+                        <span class="srv-chip warn" id="adm-cnt-queued">⏳ 0 Queued</span>
+                        <span class="srv-chip purple" id="adm-cnt-editor">🛠️ 0 Editor</span>
+                        <span class="srv-chip ok" id="adm-cnt-watchers">📡 0 Watchers</span>
+                    </div>
+                    <div id="admin-global-tasks-list" style="display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow-y: auto;">
+                        <div class="srv-empty-notice" style="padding: 16px;">Loading global activity...</div>
+                    </div>
+                </div>
+
+                <!-- 👑 AUTHORIZED USERS, PERMISSIONS & KILL-SWITCH -->
                 <div class="card" style="margin-bottom: 20px;">
-                    <h3 style="margin-top: 0; font-size: 16px; color: #fff;">Authorized Users</h3>
-                    <p style="font-size: 12px; color: #94a3b8; margin-bottom: 15px;">Add Telegram User IDs to grant them access to the Bot and Web UI. Below listed users only can access, Everyone else is blocked. Admins and Sudos are always allowed.</p>
-                    
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 6px;">
+                        <h3 style="margin: 0; font-size: 16px; color: var(--text);">👑 Authorized Users & Restrictions</h3>
+                        <button type="button" class="srv-refresh-btn" onclick="loadAdminUsers()">🔄 Refresh</button>
+                    </div>
+                    <p style="font-size: 12px; color: var(--subtext); margin: 0 0 15px;">Strict 3-tier RBAC: Only Owners/Admins can add/remove users, restrict modules, or kill tasks. Sudo is strictly read-only for server ops.</p>
+
                     <div class="input-group">
-                        <label>Add User ID & Role</label>
-                        <div style="display: flex; gap: 8px;">
-                            <input type="number" id="admin-add-uid" placeholder="e.g. 123456789" style="flex: 1;">
-                            <select id="admin-add-role" style="width: 120px; cursor: pointer;">
+                        <label>Add / Update User ID & Role</label>
+                        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                            <input type="number" id="admin-add-uid" placeholder="e.g. 123456789" style="flex: 1; min-width: 150px;">
+                            <select id="admin-add-role" style="width: 125px; cursor: pointer;">
                                 <option value="User">User</option>
                                 <option value="Sudo">Sudo</option>
-                                <option value="Admin">Admin</option>
+                                <option value="Admin" id="admin-role-opt-admin">Admin</option>
                             </select>
-                            <button class="primary-btn" style="width: auto; padding: 0 24px; background: #10b981;" onclick="adminAddUser()">Add User</button>
+                            <button type="button" class="primary-btn srv-inline-btn" style="background: linear-gradient(135deg, #10b981, #059669);" onclick="adminAddUser()">➕ Add User</button>
                         </div>
                     </div>
-                    
-                    <h4 style="color: var(--accent); margin-top: 20px; margin-bottom: 10px; font-size: 13px;">Currently Approved Users</h4>
-                    <div id="admin-users-list" style="max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;">
-                        <div style="color: #64748b; font-size: 12px;">Loading...</div>
+
+                    <h4 style="color: var(--accent); margin: 18px 0 10px; font-size: 13px;">Approved Accounts & Live Quotas</h4>
+                    <div id="admin-users-list" style="max-height: 520px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;">
+                        <div style="color: var(--subtext); font-size: 12px;">Loading...</div>
                     </div>
                 </div>
             </div>
@@ -4112,6 +4168,7 @@
                     <button type="button" class="srv-tab active" data-tab="appearance" onclick="switchSettingsTab('appearance', this)">🎨 Appearance</button>
                     <button type="button" class="srv-tab" data-tab="branding" onclick="switchSettingsTab('branding', this)">🏷️ Branding</button>
                     <button type="button" class="srv-tab" data-tab="telegram" onclick="switchSettingsTab('telegram', this)">📱 Telegram & Bots</button>
+                    <button type="button" class="srv-tab" data-tab="storage" onclick="switchSettingsTab('storage', this)">💾 Storage & Backup</button>
                     <button type="button" class="srv-tab" data-tab="security" onclick="switchSettingsTab('security', this)">🔐 Security</button>
                 </div>
 
@@ -4344,7 +4401,187 @@
                     </div>
                 </div>
 
-                <!-- TAB 4: SECURITY -->
+                <!-- TAB 4: MULTI-MONGODB STORAGE POOLS & SAVED MESSAGES AUTO-BACKUP -->
+                <div id="settings-panel-storage" class="srv-panel">
+                    <!-- MULTI-MONGODB AUTO-OVERFLOW POOLS -->
+                    <div class="card" style="margin-bottom: 16px; border-color: color-mix(in srgb, var(--accent) 40%, var(--card-border));">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                            <div>
+                                <h3 style="margin: 0; font-size: 15.5px; color: var(--text);">🗄️ Multi-MongoDB Auto-Overflow Pools</h3>
+                                <div style="font-size: 11.5px; color: var(--subtext); margin-top: 2px;">Attach 1 or more free 512 MB Atlas clusters per service. When Shard 1 hits the buffer (e.g. 440 MB), it locks as Read-Only and automatically routes new data to Shard 2.</div>
+                            </div>
+                            <button type="button" class="srv-refresh-btn" onclick="refreshStoragePools()">🔄 Refresh Usage</button>
+                        </div>
+
+                        <div class="srv-toggle-list" style="margin-bottom: 14px;">
+                            <label class="srv-toggle-row master">
+                                <div class="srv-toggle-meta">
+                                    <div class="srv-toggle-title">Use One Shared Pool for Both Stremio & Music</div>
+                                    <div class="srv-toggle-desc">OFF = Dedicated Stremio & Music pools (recommended) • ON = All addons share the 'Shared' shard pool</div>
+                                </div>
+                                <span class="srv-switch"><input type="checkbox" id="st-shared-mode" onchange="setStorageSharedMode(this.checked)"><span class="srv-slider"></span></span>
+                            </label>
+                        </div>
+
+                        <div class="srv-kpi-grid" style="margin-bottom: 14px;">
+                            <div class="srv-kpi">
+                                <div class="srv-kpi-label">Configured Shards</div>
+                                <div class="srv-kpi-val" id="st-kpi-count">0</div>
+                                <div class="srv-kpi-sub" id="st-kpi-cap">Limit: 10 shards</div>
+                            </div>
+                            <div class="srv-kpi">
+                                <div class="srv-kpi-label">Total Used</div>
+                                <div class="srv-kpi-val" id="st-kpi-used">0 MB</div>
+                                <div class="srv-kpi-sub" id="st-kpi-total">of 0 MB</div>
+                            </div>
+                            <div class="srv-kpi">
+                                <div class="srv-kpi-label">Active Write</div>
+                                <div class="srv-kpi-val" id="st-kpi-active" style="color: #10b981;">0</div>
+                                <div class="srv-kpi-sub">Writable shards</div>
+                            </div>
+                            <div class="srv-kpi">
+                                <div class="srv-kpi-label">Full / Read-Only</div>
+                                <div class="srv-kpi-val" id="st-kpi-full" style="color: #fbbf24;">0</div>
+                                <div class="srv-kpi-sub">Auto-rolled over</div>
+                            </div>
+                        </div>
+
+                        <div id="storage-pools-container" style="display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px;">
+                            <div class="srv-empty-notice" style="padding: 16px;">Loading storage pools...</div>
+                        </div>
+
+                        <details class="modern-drawer" id="st-add-drawer" open>
+                            <summary>➕ Add MongoDB Cluster Shard</summary>
+                            <div class="modern-drawer-body" style="padding-top: 12px;">
+                                <div class="srv-form-grid">
+                                    <div class="input-group" style="margin-bottom: 0;">
+                                        <label>Target Pool</label>
+                                        <select id="st-add-pool">
+                                            <option value="stremio">🎬 Stremio / Cinema (Videos, Subs, GDrive, HTTP)</option>
+                                            <option value="music">🎵 Music Server (Tracks, WebDAV, Subsonic)</option>
+                                            <option value="shared">🌐 Shared Pool (Both Stremio & Music)</option>
+                                            <option value="tasks">📥 Tasks & Watchers (Optional)</option>
+                                        </select>
+                                    </div>
+                                    <div class="input-group" style="margin-bottom: 0;">
+                                        <label>Cluster Label</label>
+                                        <input type="text" id="st-add-label" placeholder="e.g. Atlas Free #1">
+                                    </div>
+                                    <div class="input-group" style="margin-bottom: 0;">
+                                        <label>Database Name (Optional — auto-generated if blank)</label>
+                                        <input type="text" id="st-add-dbname" data-no-i18n="1" placeholder="e.g. destiny_stremio">
+                                    </div>
+                                    <div class="input-group" style="margin-bottom: 0;">
+                                        <label>Cluster Limit (MB) / Rollover Buffer (MB)</label>
+                                        <div style="display: flex; gap: 6px;">
+                                            <input type="number" id="st-add-limit" value="512" min="64" placeholder="512" style="width: 50%;">
+                                            <input type="number" id="st-add-buffer" value="440" min="32" placeholder="440" style="width: 50%;">
+                                        </div>
+                                    </div>
+                                </div>
+                                <div class="input-group" style="margin-top: 10px; margin-bottom: 10px;">
+                                    <label>MongoDB Connection URI (Encrypted at rest)</label>
+                                    <input type="password" id="st-add-uri" data-no-i18n="1" autocomplete="new-password" placeholder="mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/?retryWrites=true&w=majority">
+                                </div>
+                                <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                                    <button type="button" class="srv-cmd-btn rescan" style="flex: 1; min-width: 140px;" onclick="testStorageMongoUri()">🔍 Test Connection</button>
+                                    <button type="button" id="st-add-btn" class="primary-btn" style="flex: 2; min-width: 160px;" onclick="addStorageMongoShard()">➕ Verify & Add Shard</button>
+                                </div>
+                            </div>
+                        </details>
+                    </div>
+
+                    <!-- PER-USER SAVED MESSAGES AUTO-BACKUP & RESTORE -->
+                    <div class="card" style="border-color: rgba(16, 185, 129, 0.4);">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                            <div>
+                                <h3 style="margin: 0; font-size: 15.5px; color: var(--text);">💾 Telegram Saved Messages Auto-Backup & Restore</h3>
+                                <div style="font-size: 11.5px; color: var(--subtext); margin-top: 2px;">Automatically sends compressed <code>.json.gz</code> snapshots tagged <code>#DestinyBackup</code> to your Telegram Saved Messages on your chosen schedule.</div>
+                            </div>
+                            <span class="srv-status-pill" id="bk-status-pill"><span class="live-dot idle"></span>OFF</span>
+                        </div>
+
+                        <div class="srv-toggle-list" style="margin-bottom: 12px;">
+                            <label class="srv-toggle-row master">
+                                <div class="srv-toggle-meta">
+                                    <div class="srv-toggle-title">Enable Scheduled Auto-Backup</div>
+                                    <div class="srv-toggle-desc" id="bk-last-run-desc">Never backed up yet</div>
+                                </div>
+                                <span class="srv-switch"><input type="checkbox" id="bk-enabled"><span class="srv-slider"></span></span>
+                            </label>
+                        </div>
+
+                        <div class="srv-form-grid" style="margin-bottom: 12px;">
+                            <div class="input-group" style="margin-bottom: 0;">
+                                <label>Backup Timeline (Interval in Hours)</label>
+                                <div style="display: flex; gap: 6px;">
+                                    <select id="bk-interval-preset" style="flex: 1;" onchange="if(this.value!=='custom') document.getElementById('bk-interval-hours').value=this.value;">
+                                        <option value="1">Every 1 hour</option>
+                                        <option value="2">Every 2 hours</option>
+                                        <option value="3">Every 3 hours</option>
+                                        <option value="4" selected>Every 4 hours</option>
+                                        <option value="6">Every 6 hours</option>
+                                        <option value="12">Every 12 hours</option>
+                                        <option value="24">Every 24 hours</option>
+                                        <option value="custom">Custom...</option>
+                                    </select>
+                                    <input type="number" id="bk-interval-hours" value="4" min="0.5" max="720" step="0.5" style="width: 85px;" title="Hours">
+                                </div>
+                            </div>
+                            <div class="input-group" style="margin-bottom: 0;">
+                                <label>Delivery Destination</label>
+                                <select id="bk-destination" onchange="document.getElementById('bk-custom-chat-wrap').style.display = this.value==='custom' ? 'block' : 'none';">
+                                    <option value="saved_messages">⭐ Saved Messages (User Session)</option>
+                                    <option value="bot_dm">🤖 Bot Direct Message</option>
+                                    <option value="custom">📢 Custom Channel / Group ID</option>
+                                </select>
+                            </div>
+                            <div class="input-group" id="bk-custom-chat-wrap" style="display: none; margin-bottom: 0;">
+                                <label>Custom Destination Chat ID</label>
+                                <input type="text" id="bk-custom-chat" placeholder="-1001234567890">
+                            </div>
+                            <div class="input-group" style="margin-bottom: 0;">
+                                <label>Auto-Keep Last N Snapshots (0 = Keep All)</label>
+                                <input type="number" id="bk-keep-last" value="5" min="0" max="50">
+                            </div>
+                            <div class="input-group" style="margin-bottom: 0;">
+                                <label>Origin Label (Shown in Caption)</label>
+                                <input type="text" id="bk-origin" value="DestinyPortal" maxlength="48">
+                            </div>
+                        </div>
+
+                        <div style="font-size: 11px; color: var(--subtext); font-weight: 700; margin-bottom: 6px; text-transform: uppercase;">Included Data Scopes</div>
+                        <div class="srv-chips" style="margin-top: 0; margin-bottom: 14px;">
+                            <label class="filter-checkbox" style="padding: 6px 10px; font-size: 12px;"><input type="checkbox" class="bk-scope-chk" value="stremio" checked> 🎬 Stremio</label>
+                            <label class="filter-checkbox" style="padding: 6px 10px; font-size: 12px;"><input type="checkbox" class="bk-scope-chk" value="music" checked> 🎵 Music</label>
+                            <label class="filter-checkbox" style="padding: 6px 10px; font-size: 12px;"><input type="checkbox" class="bk-scope-chk" value="gdrive" checked> ☁️ GDrive</label>
+                            <label class="filter-checkbox" style="padding: 6px 10px; font-size: 12px;"><input type="checkbox" class="bk-scope-chk" value="http_index" checked> 🌐 HTTP Index</label>
+                            <label class="filter-checkbox" style="padding: 6px 10px; font-size: 12px;"><input type="checkbox" class="bk-scope-chk" value="watchers" checked> 📡 Watchers</label>
+                        </div>
+
+                        <div class="srv-cmd-grid" style="margin-top: 0; margin-bottom: 14px;">
+                            <button type="button" class="srv-cmd-btn primary" onclick="saveBackupConfig()">💾 Save Schedule</button>
+                            <button type="button" id="bk-run-btn" class="srv-cmd-btn accent" onclick="runBackupNow()">🚀 Backup Now</button>
+                            <button type="button" class="srv-cmd-btn rescan" onclick="scanTelegramBackups()">🔎 Restore from TG</button>
+                            <button type="button" class="srv-cmd-btn" onclick="window.location.href='/api/backup/download'">📥 Download .gz</button>
+                        </div>
+
+                        <div id="bk-tg-list" style="display: none; flex-direction: column; gap: 8px; margin-bottom: 12px;"></div>
+
+                        <div style="border-top: 1px dashed var(--card-border); padding-top: 12px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;">
+                            <label style="display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--subtext); cursor: pointer;">
+                                <input type="checkbox" id="bk-clear-existing" style="accent-color: var(--accent);">
+                                Clear existing catalog before restoring
+                            </label>
+                            <div>
+                                <input type="file" id="bk-upload-file" accept=".gz,.json" style="display: none;" onchange="restoreBackupFromFile(event)">
+                                <button type="button" class="srv-refresh-btn" onclick="document.getElementById('bk-upload-file').click()">📤 Restore from Local .json.gz</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- TAB 5: SECURITY -->
                 <div id="settings-panel-security" class="srv-panel">
                     <div class="card">
                         <h3 style="margin: 0 0 6px; font-size: 15.5px; color: var(--text);">🔐 Web Portal Password</h3>
@@ -4934,10 +5171,14 @@
             if (bar) {
                 bar.querySelectorAll('.srv-tab').forEach(b => b.classList.toggle('active', b === btnEl || b.dataset.tab === tabName));
             }
-            ['appearance', 'branding', 'telegram', 'security'].forEach(t => {
+            ['appearance', 'branding', 'telegram', 'storage', 'security'].forEach(t => {
                 const panel = document.getElementById(`settings-panel-${t}`);
                 if (panel) panel.classList.toggle('active', t === tabName);
             });
+            if (tabName === 'storage') {
+                loadStoragePools();
+                loadBackupConfig();
+            }
             if (tabName === 'telegram') {
                 const qrSection = document.getElementById('tg-login-qr-section');
                 const isConnected = document.getElementById('tg-status')?.innerText.includes('Active');
@@ -5149,6 +5390,7 @@
             if (viewId === 'video') loadVideoAddonConfig();
             if (viewId === 'admin') {
                 loadAdminUsers();
+                loadAdminAllTasks();
                 loadUpdateStatus();
                 loadAdminWorkersStatus();
             }
@@ -5989,66 +6231,510 @@
 
         async function loadAdminUsers() {
             try {
-                const res = await fetch(`/api/admin/users?user_id=${currentUser}`);
+                const res = await fetch(`/api/admin/users?user_id=${currentUser}`, { cache: 'no-store' });
                 const data = await res.json();
-                if (data.status === 'success') {
-                    const list = document.getElementById('admin-users-list');
-                    if (!data.users || data.users.length === 0) {
-                        list.innerHTML = '<div style="color: #94a3b8; font-size: 12px;">No users found in database.</div>';
-                        return;
-                    }
-                    list.innerHTML = data.users.map(user => {
-                        let roleBadge = '';
-                        if (user.role === 'Admin') roleBadge = '<span style="background: rgba(239, 68, 68, 0.2); color: #ef4444; padding: 2px 6px; border-radius: 6px; font-size: 10px; margin-left: 8px; font-family: sans-serif;">ADMIN</span>';
-                        else if (user.role === 'Sudo') roleBadge = '<span style="background: rgba(245, 158, 11, 0.2); color: #f59e0b; padding: 2px 6px; border-radius: 6px; font-size: 10px; margin-left: 8px; font-family: sans-serif;">SUDO</span>';
-                        else roleBadge = '<span style="background: rgba(16, 185, 129, 0.2); color: #10b981; padding: 2px 6px; border-radius: 6px; font-size: 10px; margin-left: 8px; font-family: sans-serif;">USER</span>';
-                        
-                        return `
-                        <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.3); padding: 10px 15px; border-radius: 10px; border: 1px solid var(--card-border);">
-                            <div style="color: #fff; font-size: 14px; font-family: monospace; display: flex; align-items: center; flex-wrap: wrap;">
-                                ${user.name} <span style="color: var(--subtext); margin-left: 6px;">(${user.id})</span> ${roleBadge}
-                            </div>
-                            <button onclick="adminRemoveUser('${user.id}')" style="background: rgba(239,68,68,0.2); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); border-radius: 8px; padding: 6px 12px; font-size: 11px; font-weight: bold; cursor: pointer; flex-shrink: 0;">Remove</button>
-                        </div>
-                        `;
-                    }).join('');
+                if (data.status !== 'success') return;
+                const adminOpt = document.getElementById('admin-role-opt-admin');
+                if (adminOpt) adminOpt.disabled = !data.caller_is_owner;
+
+                const list = document.getElementById('admin-users-list');
+                if (!data.users || !data.users.length) {
+                    list.innerHTML = '<div class="srv-empty-notice" style="padding: 16px;">No users found.</div>';
+                    return;
                 }
+                const permDefs = [
+                    ['suspended', '⛔ Suspended'],
+                    ['allow_dl', '📥 Downloads'],
+                    ['allow_watch', '📡 Watchers'],
+                    ['allow_stremio', '🎬 Stremio'],
+                    ['allow_music', '🎵 Music'],
+                    ['allow_gdrive', '☁️ GDrive'],
+                    ['allow_http_index', '🌐 HTTP Index'],
+                    ['allow_auto_backup', '💾 Auto-Backup'],
+                    ['allow_shared_workers', '⚡ Shared CF Workers'],
+                    ['allow_core_db_fallback', '🗄️ Core DB Fallback'],
+                ];
+
+                list.innerHTML = data.users.map(u => {
+                    const rCls = String(u.role || 'User').toLowerCase();
+                    const p = u.permissions || {};
+                    const st = u.storage || {};
+                    const uid = String(u.id);
+                    const suspPill = u.suspended ? '<span class="role-pill susp">SUSPENDED</span>' : '';
+                    const permsPanel = u.is_owner ? '' : `
+                        <div class="wp-edit-panel" id="adm-perm-${uid}">
+                            <div class="perm-grid">
+                                ${permDefs.map(([k, lbl]) => `
+                                    <label class="perm-chip-toggle">
+                                        <span>${lbl}</span>
+                                        <input type="checkbox" id="ap-${k}-${uid}" ${p[k] ? 'checked' : ''}>
+                                    </label>
+                                `).join('')}
+                            </div>
+                            <div class="srv-form-grid" style="margin-bottom: 10px;">
+                                <div class="input-group" style="margin-bottom: 0;">
+                                    <label>Max Concurrent DL</label>
+                                    <input type="number" id="ap-max_concurrent_dl-${uid}" value="${p.max_concurrent_dl ?? 3}" min="1" max="50">
+                                </div>
+                                <div class="input-group" style="margin-bottom: 0;">
+                                    <label>Max Watchers</label>
+                                    <input type="number" id="ap-max_watchers-${uid}" value="${p.max_watchers ?? 10}" min="1" max="100">
+                                </div>
+                                <div class="input-group" style="margin-bottom: 0;">
+                                    <label>Max MongoDB Shards</label>
+                                    <input type="number" id="ap-max_db_shards-${uid}" value="${p.max_db_shards ?? 10}" min="1" max="50">
+                                </div>
+                            </div>
+                            <button type="button" class="primary-btn" style="padding: 10px;" onclick="adminSaveUserPerms('${uid}')">💾 Save Restrictions & Enforce</button>
+                        </div>
+                    `;
+                    return `
+                        <div class="srv-src-card">
+                            <div class="srv-src-head" style="align-items: center;">
+                                <div style="min-width: 0; flex: 1;">
+                                    <div class="srv-src-title" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                        <span>${_escHtml(u.name)}</span>
+                                        <span class="role-pill ${rCls}">${_escHtml(u.role)}</span>
+                                        ${suspPill}
+                                    </div>
+                                    <div class="srv-src-id">ID: ${uid} • TG: ${u.tg_session_active ? '🟢 Connected' : '⚪ Offline'}</div>
+                                </div>
+                                <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                                    ${u.is_owner ? '' : `<button type="button" class="srv-refresh-btn" onclick="document.getElementById('adm-perm-${uid}')?.classList.toggle('open')">🔒 Restrict</button>`}
+                                    <button type="button" class="srv-refresh-btn" title="Kill running DL, Watchers & Bots" onclick="adminKillUser('${uid}')">⚡ Kill</button>
+                                    ${u.is_owner ? '' : `<button type="button" class="srv-icon-btn del" title="Remove Access" onclick="adminRemoveUser('${uid}')">🗑️</button>`}
+                                </div>
+                            </div>
+                            <div class="srv-chips">
+                                <span class="srv-chip info">📥 ${u.active_tasks || 0} DL (${u.queued_tasks || 0} Q)</span>
+                                <span class="srv-chip purple">📡 ${u.watchers_count || 0} Watchers</span>
+                                <span class="srv-chip">🗄️ ${st.shard_count || 0} Shards (${st.used_mb || 0} MB)</span>
+                                <span class="srv-chip ${u.backup_enabled ? 'ok' : ''}">💾 Backup: ${u.backup_enabled ? `${u.backup_interval_hours}h` : 'OFF'}</span>
+                            </div>
+                            ${permsPanel}
+                        </div>
+                    `;
+                }).join('');
             } catch (e) { console.error(e); }
+        }
+
+        async function adminSaveUserPerms(targetId) {
+            const boolKeys = ['suspended', 'allow_dl', 'allow_watch', 'allow_stremio', 'allow_music', 'allow_gdrive', 'allow_http_index', 'allow_auto_backup', 'allow_shared_workers', 'allow_core_db_fallback'];
+            const perms = {};
+            boolKeys.forEach(k => { perms[k] = Boolean(document.getElementById(`ap-${k}-${targetId}`)?.checked); });
+            perms.max_concurrent_dl = Number(document.getElementById(`ap-max_concurrent_dl-${targetId}`)?.value || 3);
+            perms.max_watchers = Number(document.getElementById(`ap-max_watchers-${targetId}`)?.value || 10);
+            perms.max_db_shards = Number(document.getElementById(`ap-max_db_shards-${targetId}`)?.value || 10);
+
+            try {
+                const res = await fetch('/api/admin/users/permissions', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, target_id: Number(targetId), permissions: perms })
+                });
+                const d = await res.json();
+                showToast(d.status === 'success' ? `Permissions updated for ${targetId}!` : (d.message || 'Error'), d.status === 'success' ? 'success' : 'error');
+                if (d.status === 'success') { loadAdminUsers(); loadAdminAllTasks(); }
+            } catch (_) { showToast('Network error saving permissions.', 'error'); }
+        }
+
+        async function adminKillUser(targetId) {
+            if (!confirm(`Disconnect runtime & stop all tasks/watchers/bots for user ${targetId}?`)) return;
+            try {
+                const res = await fetch('/api/admin/users/kill', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, target_id: Number(targetId), stop_watchers: true })
+                });
+                const d = await res.json();
+                showToast(d.status === 'success' ? `Disconnected user ${targetId}.` : (d.message || 'Error'), d.status === 'success' ? 'success' : 'error');
+                loadAdminUsers(); loadAdminAllTasks();
+            } catch (_) { showToast('Kill request failed.', 'error'); }
+        }
+
+        async function loadAdminAllTasks() {
+            const box = document.getElementById('admin-global-tasks-list');
+            if (!box) return;
+            try {
+                const res = await fetch(`/api/admin/tasks/all?user_id=${currentUser}`, { cache: 'no-store' });
+                const d = await res.json();
+                if (d.status !== 'success') return;
+                const act = d.active_tasks || [], qd = d.queued_tasks || [], ed = d.editor_tasks || [], ws = d.watchers || [];
+                document.getElementById('adm-cnt-active').innerText = `📥 ${act.length} Active DL`;
+                document.getElementById('adm-cnt-queued').innerText = `⏳ ${qd.length} Queued`;
+                document.getElementById('adm-cnt-editor').innerText = `🛠️ ${ed.length} Editor`;
+                document.getElementById('adm-cnt-watchers').innerText = `📡 ${ws.length} Watchers`;
+
+                const rows = [];
+                act.forEach(t => rows.push(`
+                    <div class="task-row" style="margin-bottom: 0;">
+                        <div style="min-width: 0; flex: 1;">
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">📥 ${_escHtml(t.name)} <span class="srv-chip info">${(t.percent || 0).toFixed(0)}%</span></div>
+                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(t.user_name)} (<code>${t.user_id}</code>) ➔ ${_escHtml(t.dest)}</div>
+                        </div>
+                        <button type="button" class="task-kill" onclick="adminCancelAnyTask(${t.user_id}, '${_escHtml(t.task_id)}', 'dl')">Cancel DL</button>
+                    </div>
+                `));
+                qd.forEach(q => rows.push(`
+                    <div class="task-row" style="margin-bottom: 0; border-left-color: #f59e0b;">
+                        <div style="min-width: 0; flex: 1;">
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">⏳ [Q#${q.position}] ${_escHtml(q.name)}</div>
+                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(q.user_name)} (<code>${q.user_id}</code>) ➔ ${_escHtml(q.dest)}</div>
+                        </div>
+                        <button type="button" class="task-kill" onclick="adminCancelAnyTask(${q.user_id}, '${_escHtml(q.task_id)}', 'dl')">Remove</button>
+                    </div>
+                `));
+                ed.forEach(e => rows.push(`
+                    <div class="task-row" style="margin-bottom: 0; border-left-color: #8b5cf6;">
+                        <div style="min-width: 0; flex: 1;">
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">🛠️ ${_escHtml(e.file_name)} <span class="srv-chip purple">${_escHtml(e.phase)}</span></div>
+                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(e.user_name)} (<code>${e.user_id}</code>)</div>
+                        </div>
+                        <button type="button" class="task-kill" onclick="adminCancelAnyTask(${e.user_id}, '${_escHtml(e.task_id)}', 'editor')">Cancel</button>
+                    </div>
+                `));
+                ws.forEach(w => rows.push(`
+                    <div class="task-row" style="margin-bottom: 0; border-left-color: #10b981;">
+                        <div style="min-width: 0; flex: 1;">
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">📡 ${_escHtml(w.source)} ➔ ${_escHtml(w.dest)}</div>
+                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(w.user_name)} (<code>${w.user_id}</code>) • ✅ ${w.success || 0} • ❌ ${w.failed || 0}</div>
+                        </div>
+                        <button type="button" class="task-kill" onclick="adminCancelAnyWatcher(${w.user_id}, '${_escHtml(w.watcher_id)}')">Stop Watcher</button>
+                    </div>
+                `));
+
+                box.innerHTML = rows.length ? rows.join('') : '<div class="srv-empty-notice" style="padding: 16px;">No active downloads, queues, or watchers across any user.</div>';
+            } catch (_) {}
+        }
+
+        async function adminCancelAnyTask(targetUid, taskId, kind = 'dl') {
+            if (!confirm(`Cancel this ${kind} task for user ${targetUid}?`)) return;
+            const res = await fetch('/api/admin/tasks/cancel', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ user_id: currentUser, target_user_id: targetUid, task_id: taskId, kind })
+            });
+            const d = await res.json();
+            showToast(d.message || 'Done', d.status === 'success' ? 'success' : 'error');
+            loadAdminAllTasks(); loadAdminUsers();
+        }
+
+        async function adminCancelAnyWatcher(targetUid, watcherId) {
+            if (!confirm(`Stop & delete this watcher for user ${targetUid}?`)) return;
+            const res = await fetch('/api/admin/watchers/cancel', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ user_id: currentUser, target_user_id: targetUid, watcher_id: watcherId })
+            });
+            const d = await res.json();
+            showToast(d.message || 'Done', d.status === 'success' ? 'success' : 'error');
+            loadAdminAllTasks(); loadAdminUsers();
         }
 
         async function adminAddUser() {
             const targetId = document.getElementById('admin-add-uid').value;
             const targetRole = document.getElementById('admin-add-role').value;
-            
-            if (!targetId) return alert("Enter a User ID first.");
+            if (!targetId) return showToast('Enter a User ID first.', 'error');
             const btn = document.querySelector('button[onclick="adminAddUser()"]');
-            btn.disabled = true; btn.innerText = "Adding...";
+            btn.disabled = true; btn.innerText = 'Adding...';
             try {
                 const res = await fetch('/api/admin/users/add', {
-                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ user_id: currentUser, target_id: targetId, role: targetRole })
                 });
                 const data = await res.json();
-                if (data.status === 'success') {
-                    document.getElementById('admin-add-uid').value = '';
-                    loadAdminUsers();
-                } else { alert("Error: " + data.message); }
-            } catch (e) { alert("Network error."); }
-            btn.disabled = false; btn.innerText = "Add User";
+                showToast(data.message || 'Done', data.status === 'success' ? 'success' : 'error');
+                if (data.status === 'success') { document.getElementById('admin-add-uid').value = ''; loadAdminUsers(); }
+            } catch (_) { showToast('Network error.', 'error'); }
+            btn.disabled = false; btn.innerText = '➕ Add User';
         }
 
         async function adminRemoveUser(targetId) {
-            if (!confirm(`Remove access for User ID ${targetId}?`)) return;
+            if (!confirm(`Revoke access and disconnect all tasks/watchers for User ID ${targetId}?`)) return;
             try {
                 const res = await fetch('/api/admin/users/remove', {
-                    method: 'POST', headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({user_id: currentUser, target_id: targetId})
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, target_id: targetId })
                 });
                 const data = await res.json();
-                if (data.status === 'success') {
-                    loadAdminUsers();
-                } else { alert("Error: " + data.message); }
-            } catch (e) { alert("Network error."); }
+                showToast(data.message || 'Done', data.status === 'success' ? 'success' : 'error');
+                if (data.status === 'success') { loadAdminUsers(); loadAdminAllTasks(); }
+            } catch (_) { showToast('Network error.', 'error'); }
+        }
+
+        // ======================================================================
+        // 💾 PER-USER MULTI-MONGODB STORAGE POOLS CONTROLLER
+        // ======================================================================
+        function _renderStoragePools(d) {
+            const shToggle = document.getElementById('st-shared-mode');
+            if (shToggle) shToggle.checked = Boolean(d.shared_mode);
+            const pools = d.pools || {};
+            const allShards = Object.values(pools).flat();
+            const totalUsed = allShards.reduce((a, s) => a + Number(s.used_mb || 0), 0);
+            const totalLim = allShards.reduce((a, s) => a + Number(s.limit_mb || 512), 0);
+            document.getElementById('st-kpi-count').innerText = allShards.length;
+            document.getElementById('st-kpi-cap').innerText = `Limit: ${d.max_db_shards || 10} shards`;
+            document.getElementById('st-kpi-used').innerText = `${totalUsed.toFixed(1)} MB`;
+            document.getElementById('st-kpi-total').innerText = `of ${totalLim.toFixed(0)} MB`;
+            document.getElementById('st-kpi-active').innerText = allShards.filter(s => s.status === 'active').length;
+            document.getElementById('st-kpi-full').innerText = allShards.filter(s => s.status === 'full').length;
+
+            const box = document.getElementById('storage-pools-container');
+            if (!box) return;
+            const order = d.shared_mode
+                ? [['shared', '🌐 Shared Pool (Stremio + Music)']]
+                : [['stremio', '🎬 Stremio / Cinema Pool'], ['music', '🎵 Music Server Pool'], ['tasks', '📥 Tasks Pool (Optional)']];
+
+            box.innerHTML = order.map(([ptype, title]) => {
+                const shards = pools[ptype] || [];
+                const body = !shards.length
+                    ? `<div style="font-size: 12px; color: var(--subtext); padding: 8px 2px;">No MongoDB shards added for ${title}. ${d.allow_core_db_fallback ? '(Using Core DB fallback)' : 'Add a URI below to start indexing.'}</div>`
+                    : shards.map((s, idx) => {
+                        const pct = Math.min(100, Number(s.pct || 0));
+                        const barCls = s.status === 'full' || pct >= 85 ? ' crit' : (pct >= 65 ? ' warn' : '');
+                        const stChip = s.status === 'full'
+                            ? '<span class="srv-chip warn">🔒 FULL (Read-Only)</span>'
+                            : (s.status === 'offline' ? '<span class="srv-chip err">❌ Offline</span>' : '<span class="srv-chip ok">✅ Active Write</span>');
+                        return `
+                            <div class="srv-src-card" style="margin-top: 8px;">
+                                <div class="srv-src-head" style="align-items: center;">
+                                    <div style="min-width: 0; flex: 1;">
+                                        <div class="srv-src-title">#${idx + 1} ${_escHtml(s.label)} ${stChip}</div>
+                                        <div class="srv-src-id" data-no-i18n="1">${_escHtml(s.db_name)} • ${_escHtml(s.uri_masked)}</div>
+                                    </div>
+                                    <button type="button" class="srv-icon-btn del" title="Remove Shard" onclick="removeStorageShard('${ptype}', '${_escHtml(s.shard_id)}')">🗑️</button>
+                                </div>
+                                <div class="wp-bar-track"><div class="wp-bar-fill${barCls}" style="width: ${pct}%;"></div></div>
+                                <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--subtext); font-family: 'JetBrains Mono', monospace;">
+                                    <span>${s.used_mb} MB / ${s.limit_mb} MB (${pct}%)</span>
+                                    <span>Auto-Rollover @ ${s.buffer_mb} MB</span>
+                                </div>
+                            </div>
+                        `;
+                    }).join('');
+                return `<div style="background: var(--surface-subtle); border: 1px solid var(--card-border); border-radius: 14px; padding: 12px 14px;">
+                    <div style="font-size: 13px; font-weight: 800; color: var(--text);">${title}</div>
+                    ${body}
+                </div>`;
+            }).join('');
+        }
+
+        async function loadStoragePools() {
+            if (!currentUser) return;
+            try {
+                const res = await fetch('/api/storage/pools', { cache: 'no-store' });
+                const d = await res.json();
+                if (d.status === 'success') _renderStoragePools(d);
+            } catch (_) {}
+        }
+
+        async function testStorageMongoUri() {
+            const uri = (document.getElementById('st-add-uri')?.value || '').trim();
+            const db_name = (document.getElementById('st-add-dbname')?.value || '').trim();
+            if (!uri) return showToast('Paste a MongoDB URI first.', 'error');
+            showToast('Testing MongoDB cluster...', 'info');
+            try {
+                const res = await fetch('/api/storage/test', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ uri, db_name })
+                });
+                const d = await res.json();
+                if (d.status === 'success') showToast(`✅ Connected! DB: ${d.db_name} • Used: ${d.used_mb} MB`, 'success');
+                else showToast(`❌ ${d.message}`, 'error');
+            } catch (_) { showToast('Connection test failed.', 'error'); }
+        }
+
+        async function addStorageMongoShard() {
+            const uri = (document.getElementById('st-add-uri')?.value || '').trim();
+            if (!uri) return showToast('Paste a MongoDB URI first.', 'error');
+            const btn = document.getElementById('st-add-btn');
+            if (btn) { btn.disabled = true; btn.innerText = '⏳ Verifying...'; }
+            try {
+                const res = await fetch('/api/storage/add', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        pool_type: document.getElementById('st-add-pool')?.value || 'stremio',
+                        label: (document.getElementById('st-add-label')?.value || '').trim(),
+                        db_name: (document.getElementById('st-add-dbname')?.value || '').trim(),
+                        limit_mb: Number(document.getElementById('st-add-limit')?.value || 512),
+                        buffer_mb: Number(document.getElementById('st-add-buffer')?.value || 440),
+                        uri,
+                    })
+                });
+                const d = await res.json();
+                showToast(d.message || 'Done', d.status === 'success' ? 'success' : 'error');
+                if (d.status === 'success') {
+                    document.getElementById('st-add-uri').value = '';
+                    document.getElementById('st-add-label').value = '';
+                    _renderStoragePools(d);
+                }
+            } catch (_) { showToast('Failed to add shard.', 'error'); }
+            if (btn) { btn.disabled = false; btn.innerText = '➕ Verify & Add Shard'; }
+        }
+
+        async function removeStorageShard(poolType, shardId) {
+            if (!confirm('Disconnect this MongoDB shard from your pool? (Your data inside MongoDB is NOT deleted.)')) return;
+            const res = await fetch('/api/storage/remove', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pool_type: poolType, shard_id: shardId })
+            });
+            const d = await res.json();
+            showToast(d.message || 'Removed', d.status === 'success' ? 'success' : 'error');
+            if (d.status === 'success') _renderStoragePools(d);
+        }
+
+        async function setStorageSharedMode(sharedMode) {
+            const res = await fetch('/api/storage/mode', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ shared_mode: Boolean(sharedMode) })
+            });
+            const d = await res.json();
+            if (d.status === 'success') { _renderStoragePools(d); showToast('Storage mode updated.', 'success'); }
+        }
+
+        async function refreshStoragePools() {
+            showToast('Checking live dbStats across all shards...', 'info');
+            const res = await fetch('/api/storage/refresh', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+            const d = await res.json();
+            showToast(d.message || 'Refreshed', d.status === 'success' ? 'success' : 'error');
+            if (d.status === 'success') _renderStoragePools(d);
+        }
+
+        // ======================================================================
+        // 💾 PER-USER SAVED MESSAGES AUTO-BACKUP & RESTORE CONTROLLER
+        // ======================================================================
+        async function loadBackupConfig() {
+            if (!currentUser) return;
+            try {
+                const res = await fetch('/api/backup/config', { cache: 'no-store' });
+                const d = await res.json();
+                if (d.status !== 'success' || !d.backup) return;
+                const b = d.backup;
+                document.getElementById('bk-enabled').checked = Boolean(b.enabled);
+                document.getElementById('bk-interval-hours').value = b.interval_hours || 4;
+                const pre = document.getElementById('bk-interval-preset');
+                if (pre) {
+                    const known = ['1', '2', '3', '4', '6', '12', '24'];
+                    pre.value = known.includes(String(b.interval_hours)) ? String(b.interval_hours) : 'custom';
+                }
+                document.getElementById('bk-destination').value = b.destination || 'saved_messages';
+                document.getElementById('bk-custom-chat-wrap').style.display = (b.destination === 'custom') ? 'block' : 'none';
+                document.getElementById('bk-custom-chat').value = b.custom_chat_id || '';
+                document.getElementById('bk-keep-last').value = b.keep_last ?? 5;
+                document.getElementById('bk-origin').value = b.origin_label || 'DestinyPortal';
+                const scopes = new Set(b.scopes || []);
+                document.querySelectorAll('.bk-scope-chk').forEach(cb => { cb.checked = scopes.has(cb.value); });
+
+                const pill = document.getElementById('bk-status-pill');
+                if (pill) {
+                    pill.innerHTML = b.enabled
+                        ? `<span class="live-dot on"></span><span style="color:#10b981;">Every ${b.interval_hours}h</span>`
+                        : `<span class="live-dot idle"></span>OFF`;
+                }
+                const desc = document.getElementById('bk-last-run-desc');
+                if (desc) {
+                    desc.innerText = b.last_backup_at
+                        ? `Last backup: ${new Date(b.last_backup_at * 1000).toLocaleString()} • ${b.last_backup_status || 'OK'}`
+                        : 'No snapshots sent yet';
+                }
+            } catch (_) {}
+        }
+
+        async function saveBackupConfig() {
+            const scopes = Array.from(document.querySelectorAll('.bk-scope-chk')).filter(c => c.checked).map(c => c.value);
+            const payload = {
+                enabled: Boolean(document.getElementById('bk-enabled')?.checked),
+                interval_hours: Number(document.getElementById('bk-interval-hours')?.value || 4),
+                destination: document.getElementById('bk-destination')?.value || 'saved_messages',
+                custom_chat_id: (document.getElementById('bk-custom-chat')?.value || '').trim() || null,
+                keep_last: Number(document.getElementById('bk-keep-last')?.value || 5),
+                origin_label: (document.getElementById('bk-origin')?.value || 'DestinyPortal').trim(),
+                scopes,
+            };
+            const res = await fetch('/api/backup/config', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+            });
+            const d = await res.json();
+            showToast(d.message || 'Saved', d.status === 'success' ? 'success' : 'error');
+            loadBackupConfig();
+        }
+
+        async function runBackupNow() {
+            const btn = document.getElementById('bk-run-btn');
+            if (btn) { btn.disabled = true; btn.innerText = '⏳ Backing up...'; }
+            try {
+                const scopes = Array.from(document.querySelectorAll('.bk-scope-chk')).filter(c => c.checked).map(c => c.value);
+                const res = await fetch('/api/backup/run', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scopes })
+                });
+                const d = await res.json();
+                showToast(d.status === 'success' ? `✅ Snapshot sent to ${d.destination} (${(d.size_bytes / 1024).toFixed(1)} KB)` : (d.message || 'Backup failed'), d.status === 'success' ? 'success' : 'error');
+                loadBackupConfig();
+            } catch (_) { showToast('Backup request failed.', 'error'); }
+            if (btn) { btn.disabled = false; btn.innerText = '🚀 Backup Now'; }
+        }
+
+        async function scanTelegramBackups() {
+            const box = document.getElementById('bk-tg-list');
+            if (!box) return;
+            box.style.display = 'flex';
+            box.innerHTML = '<div style="font-size: 12px; color: var(--accent);">⏳ Scanning your Saved Messages for #DestinyBackup snapshots...</div>';
+            try {
+                const res = await fetch('/api/backup/telegram/list', { cache: 'no-store' });
+                const d = await res.json();
+                if (d.status !== 'success') {
+                    box.innerHTML = `<div style="font-size: 12px; color: #fb7185;">❌ ${_escHtml(d.message || 'Failed')}</div>`;
+                    return;
+                }
+                if (!d.backups || !d.backups.length) {
+                    box.innerHTML = '<div class="srv-empty-notice" style="padding: 14px;">No #DestinyBackup .json.gz snapshots found in Saved Messages.</div>';
+                    return;
+                }
+                box.innerHTML = d.backups.map(b => `
+                    <div class="srv-src-card" style="padding: 10px 12px;">
+                        <div class="srv-src-head" style="align-items: center;">
+                            <div style="min-width: 0; flex: 1;">
+                                <div class="srv-src-title" style="font-size: 12.5px;" data-no-i18n="1">📦 ${_escHtml(b.filename)}</div>
+                                <div class="srv-src-id">${_escHtml(b.date)} • ${(b.size_bytes / (1024 * 1024)).toFixed(2)} MB</div>
+                            </div>
+                            <button type="button" class="primary-btn srv-inline-btn" style="background: linear-gradient(135deg, #10b981, #059669);" onclick="restoreBackupFromTelegram(${b.msg_id})">♻️ Restore</button>
+                        </div>
+                    </div>
+                `).join('');
+            } catch (_) {
+                box.innerHTML = '<div style="font-size: 12px; color: #fb7185;">❌ Failed to scan Saved Messages.</div>';
+            }
+        }
+
+        async function restoreBackupFromTelegram(msgId) {
+            if (!confirm(`Restore snapshot #${msgId} from Saved Messages into your active MongoDB pool?`)) return;
+            const clear_existing = Boolean(document.getElementById('bk-clear-existing')?.checked);
+            const scopes = Array.from(document.querySelectorAll('.bk-scope-chk')).filter(c => c.checked).map(c => c.value);
+            showToast('Restoring snapshot from Telegram...', 'info');
+            try {
+                const res = await fetch('/api/backup/restore', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ msg_id: msgId, scopes, clear_existing })
+                });
+                const d = await res.json();
+                showToast(d.status === 'success' ? `✅ Restored! ${JSON.stringify(d.restored)}` : (d.message || 'Restore failed'), d.status === 'success' ? 'success' : 'error');
+                loadStoragePools();
+            } catch (_) { showToast('Restore failed.', 'error'); }
+        }
+
+        async function restoreBackupFromFile(event) {
+            const file = event.target.files?.[0];
+            if (!file) return;
+            if (!confirm(`Restore local snapshot "${file.name}" into your MongoDB pool?`)) { event.target.value = ''; return; }
+            const fd = new FormData();
+            fd.append('file', file);
+            fd.append('clear_existing', document.getElementById('bk-clear-existing')?.checked ? 'true' : 'false');
+            const scopes = Array.from(document.querySelectorAll('.bk-scope-chk')).filter(c => c.checked).map(c => c.value);
+            fd.append('scopes', scopes.join(','));
+            showToast('Uploading & restoring snapshot...', 'info');
+            try {
+                const res = await fetch('/api/backup/restore', { method: 'POST', body: fd });
+                const d = await res.json();
+                showToast(d.status === 'success' ? `✅ Restored! ${JSON.stringify(d.restored)}` : (d.message || 'Restore failed'), d.status === 'success' ? 'success' : 'error');
+                loadStoragePools();
+            } catch (_) { showToast('Restore failed.', 'error'); }
+            finally { event.target.value = ''; }
         }
 
         function _setBranchOptions(branches, selectedBranch) {
@@ -6302,9 +6988,20 @@
                     renderPortalDock();
                 } else if (data.is_admin) {
                     document.getElementById('nav-admin').style.display = 'flex';
+                } else {
+                    isAdminGlobal = false;
+                    const admNav = document.getElementById('nav-admin');
+                    if (admNav) admNav.style.display = 'none';
                 }
 
                 if (data.user_name) document.getElementById('profile-name').innerText = data.user_name;
+                const roleBadge = document.getElementById('profile-role-badge');
+                if (roleBadge && data.role) {
+                    const rLow = String(data.role).toLowerCase();
+                    roleBadge.className = `role-pill ${rLow}`;
+                    roleBadge.innerText = data.role;
+                    roleBadge.style.display = 'inline-flex';
+                }
                 document.getElementById('uptime').innerText = data.uptime;
                 document.getElementById('active-tasks').innerText = data.active_tasks;
                 document.getElementById('active-watchers').innerText = data.active_watchers;
@@ -6454,6 +7151,22 @@
                     `;
                 });
                 
+                if (Array.isArray(data.queued_tasks) && data.queued_tasks.length) {
+                    if (!data.tasks.length) newDlHtml = '';
+                    newDlHtml += `<div style="font-size: 11px; font-weight: 800; color: #fbbf24; text-transform: uppercase; letter-spacing: 0.6px; margin: 14px 0 8px;">⏳ Queued Downloads (${data.queued_tasks.length})</div>`;
+                    data.queued_tasks.forEach((q, idx) => {
+                        newDlHtml += `
+                            <div class="task-row" style="border-left-color: #f59e0b;">
+                                <div style="min-width: 0; flex: 1;">
+                                    <div style="font-weight: 700; color: var(--text); font-size: 13px; word-break: break-all;">#${idx + 1} • ${_escHtml(q.name)}</div>
+                                    <div style="font-size: 11px; color: var(--subtext); margin-top: 3px;">Queued ➔ ${_escHtml(q.dest)}</div>
+                                </div>
+                                <button class="task-kill" onclick="cancelTask('${_escHtml(q.id)}')">REMOVE</button>
+                            </div>
+                        `;
+                    });
+                }
+
                 if (dlList.innerHTML !== newDlHtml) {
                     dlList.innerHTML = newDlHtml;
                 }
