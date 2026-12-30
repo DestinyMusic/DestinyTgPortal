@@ -395,6 +395,49 @@ class MultiMongoPool:
                         unkeyed.append(doc)
         return list(merged_by_id.values()) + unkeyed
 
+    async def iter_all_batches(self, col_name: str, id_field: str = "id", page_size: int = 2000, retries: int = 4):
+        """Streams documents shard-by-shard in bounded batches (zero full-catalog RAM spike)."""
+        for sh in self.shards:
+            col = sh.db[col_name]
+            last_oid = None
+            while True:
+                query = {"_id": {"$gt": last_oid}} if last_oid is not None else {}
+                batch = None
+                for attempt in range(1, retries + 1):
+                    try:
+                        cursor = col.find(query).sort("_id", 1).limit(page_size).batch_size(page_size)
+                        batch = await cursor.to_list(length=page_size)
+                        break
+                    except Exception as exc:
+                        if attempt == retries:
+                            logger.warning(f"[MultiMongo] Batch read failed on shard '{sh.label}' ({col_name}): {exc}")
+                            batch = []
+                            break
+                        await asyncio.sleep(1.5 * attempt)
+                if not batch:
+                    break
+                last_oid = batch[-1]["_id"]
+                cleaned = []
+                for doc in batch:
+                    doc.pop("_id", None)
+                    did = doc.get(id_field)
+                    if did is not None:
+                        self._id_map[(col_name, str(did))] = sh.shard_id
+                    cleaned.append(doc)
+                yield cleaned
+                if len(batch) < page_size:
+                    break
+                await asyncio.sleep(0)
+
+    async def count_all(self, col_name: str) -> int:
+        if not self.shards:
+            return 0
+        counts = await asyncio.gather(
+            *(sh.db[col_name].count_documents({}) for sh in self.shards),
+            return_exceptions=True,
+        )
+        return sum(int(c) for c in counts if isinstance(c, int))
+
     async def find_one(self, col_name: str, query: dict, projection: Optional[dict] = None) -> Optional[dict]:
         if not self.shards:
             return None
