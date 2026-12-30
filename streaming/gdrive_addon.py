@@ -1073,19 +1073,20 @@ async def _gd_sync_single_account(account: dict):
                     seen_sids.add(fid)
                     filtered_subs.append(f)
 
-        # 2. Group split parts & diff against cached videos/subtitles FIRST
+        # 2. Group split parts & diff against SQLite-cached videos/subtitles FIRST
         filtered_videos = _gd_group_split_files(filtered_videos)
+        _vstore = _video_store()
+        existing_source_videos = await asyncio.to_thread(_vstore.list_video_items_by_source, source_key)
+        existing_video_ids = [v["id"] for v in existing_source_videos]
         existing_by_anchor = {}
-        for v in VIDEO_INDEX:
-            if v.get("source_key") == source_key:
-                ak = str(v.get("gdrive_anchor_file_id") or v.get("gdrive_file_id") or "")
-                if ak:
-                    existing_by_anchor.setdefault(ak, []).append(v)
+        for v in existing_source_videos:
+            ak = str(v.get("gdrive_anchor_file_id") or v.get("gdrive_file_id") or "")
+            if ak:
+                existing_by_anchor.setdefault(ak, []).append(v)
 
-        existing_sub_by_id = {
-            s["id"]: s for s in VIDEO_SUBTITLES if s.get("source_key") == source_key
-        }
-        new_items = []
+        existing_source_subs = await asyncio.to_thread(_vstore.list_video_subtitles_by_source, source_key)
+        existing_sub_by_id = {s["id"]: s for s in existing_source_subs}
+
         seen_ids = set()
         dirty_videos = []
         for f in filtered_videos:
@@ -1102,13 +1103,11 @@ async def _gd_sync_single_account(account: dict):
             ):
                 for ex in prev_list:
                     seen_ids.add(ex["id"])
-                    new_items.append(ex)
                 GDRIVE_STATE["progress"]["scanned"] += 1
                 GDRIVE_STATE["progress"]["indexed"] += len(prev_list)
             else:
                 dirty_videos.append(f)
 
-        new_subs = []
         seen_sub_ids = set()
         dirty_subs = []
         for sf in filtered_subs:
@@ -1118,10 +1117,10 @@ async def _gd_sync_single_account(account: dict):
             sf_name = str(sf.get("name") or f"sub_{sf_id}.srt").strip()
             if existing_sub and str(existing_sub.get("fileName") or "").strip() == sf_name:
                 seen_sub_ids.add(sid)
-                new_subs.append(existing_sub)
                 GDRIVE_STATE["progress"]["subtitles"] += 1
             else:
                 dirty_subs.append(sf)
+        del existing_source_videos, existing_by_anchor, existing_source_subs
 
         # Lazily resolve parent folders ONLY for new/changed videos & subtitles
         if not selected_folders and (dirty_videos or dirty_subs):
@@ -1162,7 +1161,6 @@ async def _gd_sync_single_account(account: dict):
                     continue
                 for it in res:
                     seen_ids.add(it["id"])
-                    new_items.append(it)
                     added_v_count += 1
                     GDRIVE_STATE["progress"]["indexed"] += 1
                     batch_upsert.append(_v_strip_internal(it))
@@ -1178,10 +1176,7 @@ async def _gd_sync_single_account(account: dict):
 
         stale_ids = []
         if not GDRIVE_STATE["stop_requested"]:
-            stale_ids = [
-                v["id"] for v in VIDEO_INDEX
-                if v.get("source_key") == source_key and v["id"] not in seen_ids
-            ]
+            stale_ids = [vid for vid in existing_video_ids if vid not in seen_ids]
             if stale_ids:
                 await db.delete_video_items(stale_ids)
 
@@ -1208,7 +1203,6 @@ async def _gd_sync_single_account(account: dict):
             for sub_doc in s_results:
                 if isinstance(sub_doc, dict) and sub_doc:
                     seen_sub_ids.add(sub_doc["id"])
-                    new_subs.append(sub_doc)
                     sub_upsert.append(_v_strip_internal(sub_doc))
                     GDRIVE_STATE["progress"]["subtitles"] += 1
 
@@ -1221,23 +1215,14 @@ async def _gd_sync_single_account(account: dict):
             if stale_sub_ids:
                 await db.delete_video_subtitles(stale_sub_ids)
 
-        # 5. Rebuild in-memory Stremio/WebDAV structures off-thread ONLY if anything actually changed
-        any_changes = bool(added_v_count or stale_ids or sub_upsert or stale_sub_ids)
-        if any_changes and not GDRIVE_STATE["stop_requested"]:
-            VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v.get("source_key") != source_key]
-            VIDEO_INDEX.extend(new_items)
-            VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s.get("source_key") != source_key]
-            VIDEO_SUBTITLES.extend(new_subs)
-            await asyncio.to_thread(_v_sync_memory_structures)
-
         await db.update_gdrive_account(acc_id, {
-            "item_count": len(new_items),
+            "item_count": len(seen_ids),
             "last_sync_at": int(time.time()),
             "last_error": "",
         })
         logger.info(
-            f"☁️ [GDrive] Synced '{acc_label}': {len(new_items)} video(s) (+{added_v_count}/-{len(stale_ids)}), "
-            f"{len(new_subs)} subtitle(s) (+{len(sub_upsert)}/-{len(stale_sub_ids)})."
+            f"☁️ [GDrive] Synced '{acc_label}': {len(seen_ids)} video(s) (+{added_v_count}/-{len(stale_ids)}), "
+            f"{len(seen_sub_ids)} subtitle(s) (+{len(sub_upsert)}/-{len(stale_sub_ids)})."
         )
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -1764,14 +1749,17 @@ async def _api_gdrive_status(request):
     uid = request["authenticated_user_id"]
     if not await db.has_permission(uid, "allow_gdrive"):
         return web.json_response({"status": "error", "message": "Google Drive addon is restricted on your account."}, status=403)
+    if "ensure_video_tenant_loaded" in globals():
+        await ensure_video_tenant_loaded(uid)
     await ensure_gdrive_tenant_loaded(uid)
     cfg = await db.get_gdrive_addon_config()
     GDRIVE_STATE["config"] = cfg
     accounts = await db.get_all_gdrive_accounts()
+    _vstore = _video_store(uid)
     safe_accounts = []
     for a in accounts:
         skey = f"gdrive:{a['id']}"
-        live_count = sum(1 for v in VIDEO_INDEX if v.get("source_key") == skey)
+        live_count = _vstore.count_video(skey)[0]
         safe_accounts.append({
             "id": a["id"],
             "label": a.get("label") or a["id"],
@@ -1790,7 +1778,7 @@ async def _api_gdrive_status(request):
             "download_pickle_url": f"/api/gdrive/accounts/{a['id']}/download-pickle",
         })
 
-    gd_items = [v for v in VIDEO_INDEX if v.get("provider") == "gdrive"]
+    gd_stats = _vstore.gdrive_video_stats()
     return web.json_response({
         "status": "success",
         "config": cfg,
@@ -1800,15 +1788,8 @@ async def _api_gdrive_status(request):
         "active_account_label": GDRIVE_STATE["active_account_label"],
         "current_item": GDRIVE_STATE["current_item"],
         "progress": GDRIVE_STATE["progress"],
-        "stats": {
-            "total": len(gd_items),
-            "movies": sum(1 for v in gd_items if v.get("media_type") == "movie"),
-            "series": sum(1 for v in gd_items if v.get("media_type") == "series"),
-            "anime": sum(1 for v in gd_items if v.get("media_type") == "anime"),
-            "asian_dramas": sum(1 for v in gd_items if v.get("media_type") == "asian_drama"),
-        },
+        "stats": gd_stats,
     })
-
 
 async def _api_gdrive_save_config(request):
     uid = request["authenticated_user_id"]
@@ -2136,10 +2117,6 @@ async def _api_gdrive_delete_account(request):
         await stop_gdrive_sync()
     ok = await db.delete_gdrive_account(acc_id)
     _GD_TOKEN_CACHE.pop(acc_id, None)
-    skey = f"gdrive:{acc_id}"
-    VIDEO_INDEX[:] = [v for v in VIDEO_INDEX if v.get("source_key") != skey]
-    VIDEO_SUBTITLES[:] = [s for s in VIDEO_SUBTITLES if s.get("source_key") != skey]
-    _v_sync_memory_structures()
     if not ok:
         return web.json_response({"status": "error", "message": "Account not found."}, status=404)
     return web.json_response({"status": "success", "message": "Google Drive account & its catalog items removed."})
