@@ -3978,7 +3978,7 @@ async def _music_search_handler(request):
     except ValueError:
         target_dur = None
 
-    matches, scored = _music_search_tracks(q, prefers_atmos=prefers_atmos, target_dur=target_dur)
+    matches, scored = await asyncio.to_thread(_music_search_tracks, q, prefers_atmos, target_dur)
     if scored and scored[0][0] >= 200:
         asyncio.create_task(_music_prewarm_preamble(scored[0][1]["id"]))
 
@@ -4648,7 +4648,7 @@ async def _music_subsonic_handler(request):
         q = (request.query.get("query") or "").strip().strip('"')
         song_count = min(int(request.query.get("songCount", 50) or 50), 500)
         song_offset = int(request.query.get("songOffset", 0) or 0)
-        matches, _ = _music_search_tracks(q)
+        matches, _ = await asyncio.to_thread(_music_search_tracks, q)
         songs = [_subsonic_song_obj(t) for t in matches[song_offset:song_offset + song_count]]
         key = "searchResult3" if endpoint == "search3" else "searchResult2"
         return _subsonic_envelope(request, {key: {"artist": [], "album": [], "song": songs}})
