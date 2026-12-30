@@ -1671,7 +1671,8 @@ async def _api_speedtest_handler(request):
 
     def run_speedtest_sync():
         try:
-            st = speedtest.Speedtest(secure=True)
+            import speedtest as _speedtest
+            st = _speedtest.Speedtest(secure=True)
             st.get_best_server()
             st.download()
             st.upload()
@@ -2700,22 +2701,27 @@ async def _refresh_catalog_dcs(pool: str, clients: list, uid: int) -> bool:
     state_name = "VIDEO_STATE" if pool == "stream" else "MUSIC_STATE"
     if not (globals().get(state_name) or {}).get("ready"):
         return False
-    catalog_name = "VIDEO_BY_ID" if pool == "stream" else "MUSIC_TRACK_BY_ID"
-    catalog = globals().get(catalog_name)
-    if not isinstance(catalog, dict) or not catalog:
+    if "sqlite_cache" not in globals():
         return False
-
-    cur_len = len(catalog)
     cache = _DC_CATALOG_CACHE[pool]
-    if cache["count"] == cur_len and cache["dcs"]:
-        return False
+    st = sqlite_cache.get(uid)
+    if pool == "music":
+        cur_len = st.count_music()[0]
+        if not cur_len or (cache["count"] == cur_len and cache["dcs"]):
+            return False
+        sample_items = await asyncio.to_thread(st.sample_music_tracks, 25)
+    else:
+        cur_len = st.count_video()[0]
+        if not cur_len or (cache["count"] == cur_len and cache["dcs"]):
+            return False
+        sample_items = await asyncio.to_thread(st.sample_video_items, 25)
 
     from pyrogram.file_id import FileId
 
     found_dcs = set()
     chat_mids = defaultdict(list)
 
-    for idx, item in enumerate(list(catalog.values())):
+    for idx, item in enumerate(sample_items):
         if idx and idx % 10000 == 0:
             await asyncio.sleep(0)
         dc = _extract_item_dc(item, FileId.decode)
@@ -3506,9 +3512,10 @@ def _live_classify_request(request):
         raw_name = unquote(path.rsplit("/", 1)[-1]).strip()
         filename = raw_name or "Music WebDAV Stream"
         media_key = raw_name.lower()
-        if "MUSIC_WEBDAV_MAP" in globals():
+        if "_music_dav_track_id_from_path" in globals() and "MUSIC_TRACK_BY_ID" in globals():
             dav_rel = unquote(path.split("/dav/", 1)[-1]).strip("/")
-            tr = MUSIC_WEBDAV_MAP.get(dav_rel)
+            tid = _music_dav_track_id_from_path(dav_rel)
+            tr = MUSIC_TRACK_BY_ID.get(tid) if tid else None
             if isinstance(tr, dict):
                 artist = (tr.get("artist") or "").strip()
                 title = (tr.get("title") or raw_name).strip()
@@ -5817,7 +5824,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
     async def _api_backup_get_config(request):
         uid = request["authenticated_user_id"]
         cfg = await db.get_user_backup_config(uid)
-        return web.json_response({"status": "success", "backup": cfg})
+        live = get_user_backup_live_state(uid) if "get_user_backup_live_state" in globals() else {}
+        return web.json_response({"status": "success", "backup": cfg, "live": live})
 
     async def _api_backup_set_config(request):
         uid = request["authenticated_user_id"]
@@ -5827,8 +5835,15 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
 
     async def _api_backup_run_now(request):
         uid = request["authenticated_user_id"]
+        if not await db.has_permission(uid, "allow_auto_backup"):
+            return web.json_response({"status": "error", "message": "Auto-Backup is disabled on your account."}, status=403)
         data = request.get("json_payload") or (await request.json() if request.body_exists else {})
         scopes = data.get("scopes") if isinstance(data, dict) else None
+        if "start_user_backup_background" in globals():
+            started = start_user_backup_background(uid, scopes=scopes, trigger="manual")
+            if not started:
+                return web.json_response({"status": "success", "running": True, "message": "Backup is already running..."})
+            return web.json_response({"status": "success", "running": True, "message": "Backup started in background..."})
         try:
             res = await run_user_backup_now(uid, scopes=scopes, trigger="manual")
             return web.json_response(res)
