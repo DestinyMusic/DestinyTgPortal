@@ -378,6 +378,9 @@ class Database:
         self._access_cache_time = now
         return self._access_cache
 
+    def primary_owner_id(self) -> int:
+        return int(ADMINS[0]) if ADMINS else 0
+
     def is_owner(self, user_id) -> bool:
         return int(user_id) in ADMINS
 
@@ -478,7 +481,7 @@ class Database:
                 **self.DEFAULT_USER_PERMISSIONS,
                 "suspended": False,
                 "allow_shared_workers": True,
-                "allow_core_db_fallback": True,
+                "allow_core_db_fallback": (user_id == self.primary_owner_id()),
                 "max_concurrent_dl": 999,
                 "max_watchers": 999,
                 "max_db_shards": 999,
@@ -569,7 +572,8 @@ class Database:
         return int(doc["_id"]) if doc else None
 
     async def get_all_tenant_boot_uids(self) -> list:
-        uids = set(int(x) for x in ADMINS)
+        primary = self.primary_owner_id()
+        uids = {primary} if primary else set()
         async for doc in self.db.user_storage_pools.find({}, {"_id": 1}):
             uids.add(int(doc["_id"]))
         async for doc in self.db.user_addon_tokens.find({}, {"_id": 1}):
