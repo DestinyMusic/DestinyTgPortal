@@ -127,7 +127,10 @@ def _is_quota_error(exc: Exception) -> bool:
     return False
 
 
-def _build_motor_client(uri: str, max_pool_size: int = 20, timeout_ms: int = 25000):
+def _build_motor_client(uri: str, max_pool_size: int = None, timeout_ms: int = 25000):
+    if max_pool_size is None:
+        tier = os.environ.get("DESTINY_RAM_TIER", "").strip().lower()
+        max_pool_size = 6 if tier == "low" else (12 if tier == "medium" else 20)
     kwargs: Dict[str, Any] = {
         "serverSelectionTimeoutMS": timeout_ms,
         "connectTimeoutMS": min(timeout_ms, 20000),
@@ -352,11 +355,13 @@ class MultiMongoPool:
             if not batch:
                 break
             last_oid = batch[-1]["_id"]
+            track_map = len(self.shards) > 1
             for doc in batch:
                 doc.pop("_id", None)
-                doc_id = doc.get(id_field)
-                if doc_id is not None:
-                    self._id_map[(col_name, str(doc_id))] = shard.shard_id
+                if track_map and len(self._id_map) < 25000:
+                    doc_id = doc.get(id_field)
+                    if doc_id is not None:
+                        self._id_map[(col_name, str(doc_id))] = shard.shard_id
                 docs.append(doc)
             if len(batch) < page_size:
                 break
@@ -397,6 +402,7 @@ class MultiMongoPool:
 
     async def iter_all_batches(self, col_name: str, id_field: str = "id", page_size: int = 2000, retries: int = 4):
         """Streams documents shard-by-shard in bounded batches (zero full-catalog RAM spike)."""
+        track_map = len(self.shards) > 1
         for sh in self.shards:
             col = sh.db[col_name]
             last_oid = None
@@ -411,8 +417,7 @@ class MultiMongoPool:
                     except Exception as exc:
                         if attempt == retries:
                             logger.warning(f"[MultiMongo] Batch read failed on shard '{sh.label}' ({col_name}): {exc}")
-                            batch = []
-                            break
+                            raise
                         await asyncio.sleep(1.5 * attempt)
                 if not batch:
                     break
@@ -420,9 +425,10 @@ class MultiMongoPool:
                 cleaned = []
                 for doc in batch:
                     doc.pop("_id", None)
-                    did = doc.get(id_field)
-                    if did is not None:
-                        self._id_map[(col_name, str(did))] = sh.shard_id
+                    if track_map and len(self._id_map) < 25000:
+                        did = doc.get(id_field)
+                        if did is not None:
+                            self._id_map[(col_name, str(did))] = sh.shard_id
                     cleaned.append(doc)
                 yield cleaned
                 if len(batch) < page_size:
