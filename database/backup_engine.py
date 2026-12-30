@@ -435,9 +435,9 @@ async def restore_user_backup_bytes(user_id: int, gz_bytes: bytes, scopes=None, 
         v_subs = st.get("video_subtitles") or []
         v_meta = st.get("video_meta_cache") or []
         if v_items:
-            await db.bulk_upsert_video_items(v_items, user_id=uid)
+            await db.bulk_upsert_video_items(v_items, user_id=uid, sync_sqlite=False)
         if v_subs:
-            await db.bulk_upsert_video_subtitles(v_subs, user_id=uid)
+            await db.bulk_upsert_video_subtitles(v_subs, user_id=uid, sync_sqlite=False)
         if v_meta:
             await db.bulk_upsert_video_meta_cache(v_meta, user_id=uid)
         restored["stremio"] = {"videos": len(v_items), "subtitles": len(v_subs), "meta_cache": len(v_meta)}
@@ -451,7 +451,7 @@ async def restore_user_backup_bytes(user_id: int, gz_bytes: bytes, scopes=None, 
             await db.set_music_addon_config(mu["config"], user_id=uid)
         m_tracks = mu.get("music_tracks") or []
         if m_tracks:
-            await db.bulk_upsert_music_tracks(m_tracks, user_id=uid)
+            await db.bulk_upsert_music_tracks(m_tracks, user_id=uid, sync_sqlite=False)
         restored["music"] = {"tracks": len(m_tracks)}
 
     if "gdrive" in req_scopes and isinstance(data.get("gdrive"), dict):
@@ -498,28 +498,41 @@ async def restore_user_backup_bytes(user_id: int, gz_bytes: bytes, scopes=None, 
             w_count += 1
         restored["watchers"] = {"count": w_count}
 
-    # Mark local SQLite cache stale so post-restore reload re-hydrates cleanly
-    if "sqlite_cache" in globals():
+    snap_date = snap.get("created_at", "")
+    del snap, data
+    import gc as _bk_gc
+    _bk_gc.collect()
+
+    # Reload ONLY the scopes that were actually restored
+    if "stremio" in req_scopes and callable(globals().get("reload_user_video_state")):
         try:
-            st_cache = sqlite_cache.get(uid)
-            if "stremio" in req_scopes:
-                st_cache.set_meta("video_synced", "0")
-            if "music" in req_scopes:
-                st_cache.set_meta("music_synced", "0")
-        except Exception:
-            pass
-
-    # Reload user's in-memory addon caches if Stage 3 hooks are mounted
-    for hook_name in ("reload_user_video_state", "reload_user_music_state", "reload_user_http_index_state"):
-        fn = globals().get(hook_name)
-        if callable(fn):
+            await reload_user_video_state(uid)
+        except Exception as exc:
+            logger.warning(f"[Backup] Post-restore hook reload_user_video_state failed for {uid}: {exc}")
+    elif "gdrive" in req_scopes and callable(globals().get("ensure_gdrive_tenant_loaded")):
+        try:
+            tok = set_tenant_uid(uid)
             try:
-                await fn(uid)
-            except Exception as exc:
-                logger.warning(f"[Backup] Post-restore hook {hook_name} failed for {uid}: {exc}")
+                GDRIVE_STATE["initialized"] = False
+            finally:
+                reset_tenant_uid(tok)
+            await ensure_gdrive_tenant_loaded(uid)
+        except Exception as exc:
+            logger.warning(f"[Backup] Post-restore GDrive refresh failed for {uid}: {exc}")
 
-    return {"status": "success", "restored": restored, "snapshot_date": snap.get("created_at", "")}
+    if "music" in req_scopes and callable(globals().get("reload_user_music_state")):
+        try:
+            await reload_user_music_state(uid)
+        except Exception as exc:
+            logger.warning(f"[Backup] Post-restore hook reload_user_music_state failed for {uid}: {exc}")
 
+    if "http_index" in req_scopes and callable(globals().get("reload_user_http_index_state")):
+        try:
+            await reload_user_http_index_state(uid)
+        except Exception as exc:
+            logger.warning(f"[Backup] Post-restore hook reload_user_http_index_state failed for {uid}: {exc}")
+
+    return {"status": "success", "restored": restored, "snapshot_date": snap_date}
 
 async def restore_user_backup_from_telegram(user_id: int, msg_id: int = None, scopes=None, clear_existing: bool = False) -> dict:
     """Downloads a #DestinyBackup snapshot from the user's Saved Messages and restores it."""
