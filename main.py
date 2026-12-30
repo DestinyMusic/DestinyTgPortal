@@ -319,15 +319,15 @@ def get_transmission_kwargs(workers: int = 8, is_bot: bool = False) -> dict:
     env_val = os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "").strip()
     if env_val.isdigit() and int(env_val) > 0:
         val = int(env_val)
-    elif _total_ram_gb <= 1.0:
+    elif _DETECTED_RAM_GB <= 1.0:
         val = 64
     else:
         val = 256
 
     return {"max_concurrent_transmissions": val}
 
-# 🟢 FIX: Scale Pyrogram workers down drastically if server lacks RAM
-bot_workers = 6 if _total_ram_gb <= 1.0 else min(16, max(6, _cpu_cores * 4))
+# 🟢 FIX: Scale Pyrogram workers down drastically if container lacks RAM
+bot_workers = 6 if _DETECTED_RAM_GB <= 1.0 else min(16, max(6, _cpu_cores * 4))
 
 app = Client(
     name="RestrictedBot",
@@ -517,6 +517,7 @@ async def wait_for_access(client_to_use, dest_chat_id, user_id, error_str, task_
 import builtins as _tg_builtins
 
 _TG_SESSION_RESET_LOCKS = {}
+_TG_SESSION_RESET_TS = {}
 
 def _is_tg_conn_error(exc) -> bool:
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
@@ -541,8 +542,13 @@ async def _reset_tg_client_session(client):
     """
     if client is None:
         return
-    lock = _TG_SESSION_RESET_LOCKS.setdefault(id(client), asyncio.Lock())
+    cid = id(client)
+    lock = _TG_SESSION_RESET_LOCKS.setdefault(cid, asyncio.Lock())
     async with lock:
+        now_m = time.monotonic()
+        if (now_m - _TG_SESSION_RESET_TS.get(cid, 0.0)) < 10.0:
+            return
+        _TG_SESSION_RESET_TS[cid] = now_m
         # 1. Evict all cached DC media_sessions (handles single Session or list/pool values)
         ms = getattr(client, "media_sessions", None)
         cleared = 0
@@ -856,11 +862,7 @@ async def force_disconnect_user_runtime(target_user_id: int, stop_watchers: bool
                 except Exception:
                     pass
 
-    # Close Multi-MongoDB clients, SQLite cache & unload per-user addon caches (Stage 3 hooks)
-    if "user_storage" in globals() and user_storage is not None:
-        await user_storage.invalidate_user(uid)
-    if "sqlite_cache" in globals() and sqlite_cache is not None:
-        sqlite_cache.close_user(uid)
+    # Stop active addon scans/states FIRST, then close SQLite & Multi-MongoDB pools
     for hook_name in ("unload_user_video_state", "unload_user_music_state", "unload_user_http_index_state"):
         fn = globals().get(hook_name)
         if callable(fn):
@@ -868,6 +870,10 @@ async def force_disconnect_user_runtime(target_user_id: int, stop_watchers: bool
                 await fn(uid)
             except Exception:
                 pass
+    if "sqlite_cache" in globals() and sqlite_cache is not None:
+        sqlite_cache.close_user(uid)
+    if "user_storage" in globals() and user_storage is not None:
+        await user_storage.invalidate_user(uid)
 
     if purge_sessions:
         await db.set_session(uid, None)
@@ -1133,14 +1139,12 @@ async def main():
         bg_tasks.append(asyncio.create_task(run_user_backup_scheduler()))
         bg_tasks.append(asyncio.create_task(run_storage_keepalive_loop()))
 
-    # Boot Music Addon (creates indexes, loads cached tracks from MongoDB & binds live listener)
+    # Boot Music Addon (creates per-tenant indexes, hydrates SQLite & binds live listener)
     if db_ready and "init_music_addon_service" in globals():
-        asyncio.create_task(db.ensure_music_indexes())
         asyncio.create_task(init_music_addon_service())
 
     # Boot Video / Stremio Cinema Addon
     if db_ready and "init_video_addon_service" in globals():
-        asyncio.create_task(db.ensure_video_indexes())
         asyncio.create_task(init_video_addon_service())
     
     # ==========================================
