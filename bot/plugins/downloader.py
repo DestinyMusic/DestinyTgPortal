@@ -111,24 +111,32 @@ async def send_start(client: Client, message: Message):
 @app.on_message(filters.command(["help"]) & (filters.private | filters.group))
 async def send_help(client: Client, message: Message):
     user_id = message.from_user.id
-    
-    # 1. The bot checks if the user is an Admin
-    is_admin = user_id in ADMINS or user_id in SUDOS
+    is_admin = await db.is_user_admin(user_id)
+    is_sudo = await db.is_user_sudo(user_id)
 
     try:
-        # 2. It sends the normal help guide to everyone
         await client.send_message(
-            message.chat.id, 
+            message.chat.id,
             text=HELP_TXT,
             parse_mode=enums.ParseMode.HTML,
             disable_web_page_preview=True
         )
-        
-        # 3. IF the user is an admin, it sends this secret menu too!
-        if is_admin:
+
+        if is_sudo:
+            extra_admin = ""
+            if is_admin:
+                extra_admin = (
+                    "\n\n<b>👑 OWNER / ADMIN-ONLY CONTROLS</b>\n"
+                    "• <code>/adduser &lt;id&gt; [User|Sudo|Admin]</code> — Approve user or set role\n"
+                    "• <code>/removeuser &lt;id&gt; [purge]</code> — Revoke &amp; disconnect user\n"
+                    "• <code>/restrict &lt;id&gt; [key] [on|off|num]</code> — View/edit user restrictions\n"
+                    "• <code>/canceluser &lt;id&gt; [dl|watch|all]</code> — Cancel any user's tasks/watchers\n"
+                    "• <code>/killuser &lt;id&gt;</code> — Disconnect user's runtime &amp; bots\n"
+                    "• <code>/update</code> &amp; <code>/restart</code> — Pull updates &amp; reboot"
+                )
             await client.send_message(
-                message.chat.id, 
-                text=ADMIN_HELP_TXT,  # <--- Here is where your text gets used!
+                message.chat.id,
+                text=ADMIN_HELP_TXT + extra_admin,
                 parse_mode=enums.ParseMode.HTML,
                 disable_web_page_preview=True
             )
@@ -248,60 +256,43 @@ async def cancel_callback(client: Client, query):
         return
 
     if data == "cancel_all":
-        user_tasks = list(ACTIVE_PROCESSES.get(user_id, {}).keys())
-        queued_count = len(TASK_QUEUE.pop(user_id, []))
-        if not user_tasks and not queued_count:
+        has_any = bool(ACTIVE_PROCESSES.get(user_id) or TASK_QUEUE.get(user_id))
+        if not has_any:
             await query.answer("No active tasks to cancel.", show_alert=True)
             try: await query.message.delete()
             except: pass
             return
-            
-        for tid in user_tasks:
-            CANCEL_FLAGS[tid] = True
-        batch_temp.IS_BATCH[user_id] = True
-        
-        # 🟢 [DB WIPE] Failsafe: instantly remove from auto-resume DB
-        try: await db.db.active_tasks.delete_many({"user_id": user_id})
-        except: pass
-        
-        if user_tasks:
+
+        res = await force_cancel_all_user_tasks(user_id)
+        if res["active_cancelled"] or res["editor_cancelled"]:
             cancel_all_text = (
-                "🛑 **Cancelling ALL Active Tasks...**\n\n"
-                f"Removed `{queued_count}` queued task(s).\n\n"
-                "Active downloads will stop after their current operation."
+                "🛑 **Cancelled ALL Active Tasks!**\n\n"
+                f"• Active DL stopped: `{res['active_cancelled']}`\n"
+                f"• Queued DL removed: `{res['queued_cleared']}`\n"
+                f"• Editor tasks stopped: `{res['editor_cancelled']}`"
             )
         else:
-            cancel_all_text = f"✅ Removed `{queued_count}` queued task(s). No active tasks were running."
+            cancel_all_text = f"✅ Removed `{res['queued_cleared']}` queued task(s). No active tasks were running."
         try: await query.message.edit(cancel_all_text)
         except Exception: pass
         return
 
     if data.startswith("cancel_task:"):
-        task_uuid = data.split(":",1)[1]
+        task_uuid = data.split(":", 1)[1]
         user_tasks = ACTIVE_PROCESSES.get(user_id, {})
         if task_uuid not in user_tasks:
             await query.answer("Task not found or already finished.", show_alert=True)
             try: await query.message.delete()
             except: pass
             return
-            
-        CANCEL_FLAGS[task_uuid] = True
-        task_obj = ACTIVE_TASK_OBJECTS.pop(task_uuid, None)
-        if task_obj and not task_obj.done():
-            task_obj.cancel() # 🟢 Hard cancel the running task
-            
-        task_name = user_tasks[task_uuid].get('item','Unknown Task')
-        cleanup_task_memory(user_id, task_uuid) # 🟢 Purge immediately from memory & UI
-        
-        # 🟢 [DB WIPE] Failsafe: instantly remove this specific task from DB
-        try: await db.remove_active_task(task_uuid)
-        except: pass
-        
+
+        task_name = user_tasks[task_uuid].get('item', 'Unknown Task')
+        await force_cancel_user_task(user_id, task_uuid)
+
         cancel_single_text = (
             f"🛑 **Task Cancelled Successfully!**\n\n"
             f"**Target:** `{task_name}`\n\n"
-            f"**What happens now?**\n"
-            f"The current file chunk will finish, and then the process will cleanly abort. Your other queued tasks (if any) will now speed up!"
+            f"Task aborted and cleaned up. Your remaining queued tasks (if any) will continue normally."
         )
         try: await query.message.edit(cancel_single_text)
         except Exception: pass
@@ -415,24 +406,16 @@ async def confirm_logout_cb(client, query):
             except Exception as e:
                 logger.debug(f"Logout disconnect cleanup failed for {user_id}: {e}")
 
-    # Shut down the running Pyrogram client if it's currently actively listening
+    # Cleanly stop user's Pyrogram session, active/queued DL tasks, and live watchers
     runtime_client = USER_CLIENTS.pop(user_id, None)
     if runtime_client:
         try:
             await runtime_client.stop()
-        except Exception: pass
+        except Exception:
+            pass
 
-    # 🟢 Cancel all active batch tasks in memory
-    user_tasks = list(ACTIVE_PROCESSES.get(user_id, {}).keys())
-    for tid in user_tasks:
-        CANCEL_FLAGS[tid] = True
-    batch_temp.IS_BATCH[user_id] = True
-
-    # 🟢 Wipe auto-resume tasks from the database so they don't resurrect
-    try:
-        await db.db.active_tasks.delete_many({"user_id": user_id})
-    except Exception:
-        pass
+    await force_cancel_all_user_tasks(user_id)
+    await force_stop_all_user_watchers(user_id)
 
     # Clear the database
     await db.set_session(user_id, session=None)
@@ -672,16 +655,44 @@ import json
 from update import run_git_update, get_current_commit, get_upstream_config
 
 async def _trigger_clean_restart():
-    """Closes web server socket cleanly and replaces the running Python process."""
+    """Closes web server, Pyrogram clients, and DB pools cleanly before restarting."""
     await asyncio.sleep(1.2)
     try:
-        from web.server import WEB_RUNNER
-        if WEB_RUNNER:
-            await WEB_RUNNER.cleanup()
+        if "stop_music_scan" in globals() and MUSIC_STATE.get("scanning"):
+            await stop_music_scan(preserve_resume=True)
+        if "stop_video_scan" in globals() and VIDEO_STATE.get("scanning"):
+            await stop_video_scan(preserve_resume=True)
+        if "stop_gdrive_sync" in globals() and GDRIVE_STATE.get("syncing"):
+            await stop_gdrive_sync()
+    except Exception:
+        pass
+    try:
+        runner = globals().get("WEB_RUNNER")
+        if runner:
+            await runner.cleanup()
+    except Exception:
+        pass
+    for c in [app] + list(USER_CLIENTS.values()):
+        try:
+            if getattr(c, "is_connected", False):
+                await asyncio.wait_for(c.stop(), timeout=3.0)
+        except Exception:
+            pass
+    for pool_map in (globals().get("USER_STREAM_BOTS") or {}, globals().get("USER_MUSIC_BOTS") or {}, globals().get("USER_TASK_BOTS") or {}):
+        for bots in list(pool_map.values()):
+            for b in list(bots):
+                try:
+                    if getattr(b, "is_connected", False):
+                        await asyncio.wait_for(b.stop(), timeout=3.0)
+                except Exception:
+                    pass
+    try:
+        if "user_storage" in globals() and user_storage is not None:
+            for pool in list(user_storage._pools.values()):
+                pool.close()
     except Exception:
         pass
     os.execl(sys.executable, sys.executable, *sys.argv)
-
 
 @app.on_message(filters.command(["update", "restart"]) & (filters.private | filters.group))
 async def admin_update_restart_cmd(client: Client, message: Message):
@@ -849,6 +860,12 @@ async def save(client: Client, message: Message):
     if not link_text or "https://t.me/" not in link_text:
         return
 
+    if not await db.has_permission(user_id, "allow_dl"):
+        try:
+            return await message.reply("⛔ **Downloads are restricted on your account by the Administrator.**", quote=True)
+        except FloodWait:
+            return
+
     try:
         wait_msg = await message.reply("🔎 **Analyzing Link...**", quote=True)
     except FloodWait as e:
@@ -896,6 +913,8 @@ async def capture_task_thumbnail(client: Client, message: Message):
 @app.on_callback_query(filters.regex("^dest_remux$"))
 async def remux_tg_callback(client: Client, query):
     user_id = query.from_user.id
+    if not await db.has_permission(user_id, "allow_dl"):
+        return await query.answer("⛔ Downloads/Remux are restricted on your account.", show_alert=True)
     if user_id not in PENDING_TASKS: return await query.answer("Expired.", show_alert=True)
     link = PENDING_TASKS[user_id]["link"]
     
@@ -1143,17 +1162,13 @@ async def chats_cmd(client: Client, message: Message):
         return await message.reply("❌ **Invalid argument.** Please use: `all`, `group`, `channel`, `bot`, or `user`.")
 
     uclient = USER_CLIENTS.get(user_id)
-    
-    # 🟢 3. DYNAMIC WAKE-UP FOR INTERRUPTED SESSIONS
+
     if not uclient or not uclient.is_connected:
         status = await message.reply("🔄 <b>Connecting your Telegram session...</b>", parse_mode=enums.ParseMode.HTML)
         try:
-            api_id = await db.get_api_id(user_id) or API_ID
-            api_hash = await db.get_api_hash(user_id) or API_HASH
-            uclient = Client(f"User_{user_id}", session_string=session_str, api_id=api_id, api_hash=api_hash, workers=4, ipv6=False)
-            uclient.add_handler(MessageHandler(user_watcher_handler, is_watched_chat))
-            await uclient.start()
-            USER_CLIENTS[user_id] = uclient
+            uclient = await ensure_user_client(user_id)
+            if not uclient:
+                return await status.edit("❌ <b>Session missing or invalid.</b> Please run <code>/login</code>.")
             await status.edit("🔄 <b>Session Active! Fetching your dialogs...</b>", parse_mode=enums.ParseMode.HTML)
         except Exception as e:
             return await status.edit(f"❌ <b>Session Expired or Broken:</b> <code>{e}</code>\nPlease run <code>/logout</code> and <code>/login</code> again.")
@@ -1315,6 +1330,11 @@ async def chats_cmd(client: Client, message: Message):
 @app.on_message(filters.command(["dl"]) & (filters.private | filters.group))
 async def dl_handler(client: Client, message: Message):
     user_id = message.from_user.id
+    if not await db.has_permission(user_id, "allow_dl"):
+        try:
+            return await message.reply("⛔ **Downloads are restricted on your account by the Administrator.**", quote=True)
+        except FloodWait:
+            return
     link_text = ""
     
     reply = message.reply_to_message
@@ -1469,39 +1489,42 @@ async def filter_keywords_cb(client, query):
         "`exclude: sample, trailer`\n\n"
         "Include matches any listed word. Exclude skips any listed word. Send `skip` for no rules."
     )
-    @app.on_callback_query(filters.regex("^filter_thumbnail$"))
-    async def filter_thumbnail_cb(client, query):
-        user_id = query.from_user.id
-        task_data = PENDING_TASKS.get(user_id)
-        if not task_data:
-            return await query.answer("Expired.", show_alert=True)
-        if task_data.get("thumb_file_id"):
-            task_data.pop("thumb_file_id", None)
-            await show_filter_menu(query, user_id)
-            return await query.answer("Custom thumbnail cleared.")
-        task_data["status"] = "waiting_task_thumbnail"
-        await query.message.edit_text(
-            "🖼 Send a photo to use as the thumbnail for this task.\n\n"
-            "It will be applied to files that are re-uploaded; normal fast-copied files keep their original thumbnail.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("Use original thumbnails", callback_data="filter_thumbnail_clear")],
-                [InlineKeyboardButton("❌ Cancel Setup", callback_data="cancel_setup")],
-            ]),
-        )
-        await query.answer()
-
-    @app.on_callback_query(filters.regex("^filter_thumbnail_clear$"))
-    async def filter_thumbnail_clear_cb(client, query):
-        user_id = query.from_user.id
-        if user_id not in PENDING_TASKS:
-            return await query.answer("Expired.", show_alert=True)
-        PENDING_TASKS[user_id].pop("thumb_file_id", None)
-        await show_filter_menu(query, user_id)
-        await query.answer("Using original thumbnails.")
     await query.message.edit_text(text, reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Cancel Setup", callback_data="cancel_setup")]
     ]))
     await query.answer()
+
+
+@app.on_callback_query(filters.regex("^filter_thumbnail$"))
+async def filter_thumbnail_cb(client, query):
+    user_id = query.from_user.id
+    task_data = PENDING_TASKS.get(user_id)
+    if not task_data:
+        return await query.answer("Expired.", show_alert=True)
+    if task_data.get("thumb_file_id"):
+        task_data.pop("thumb_file_id", None)
+        await show_filter_menu(query, user_id)
+        return await query.answer("Custom thumbnail cleared.")
+    task_data["status"] = "waiting_task_thumbnail"
+    await query.message.edit_text(
+        "🖼 Send a photo to use as the thumbnail for this task.\n\n"
+        "It will be applied to files that are re-uploaded; normal fast-copied files keep their original thumbnail.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("Use original thumbnails", callback_data="filter_thumbnail_clear")],
+            [InlineKeyboardButton("❌ Cancel Setup", callback_data="cancel_setup")],
+        ]),
+    )
+    await query.answer()
+
+
+@app.on_callback_query(filters.regex("^filter_thumbnail_clear$"))
+async def filter_thumbnail_clear_cb(client, query):
+    user_id = query.from_user.id
+    if user_id not in PENDING_TASKS:
+        return await query.answer("Expired.", show_alert=True)
+    PENDING_TASKS[user_id].pop("thumb_file_id", None)
+    await show_filter_menu(query, user_id)
+    await query.answer("Using original thumbnails.")
 
 @app.on_callback_query(filters.regex("^filter_toggle:(.+)"))
 async def filter_toggle_cb(client, query):
@@ -1741,30 +1764,30 @@ async def finalize_watcher_setup(client, message, data, delay, user_id=None):
     delay = max(3, min(int(delay or 3), 3600))
     if user_id is None:
         user_id = message.from_user.id if message.from_user else message.chat.id
+
+    if not await db.has_permission(user_id, "allow_watch"):
+        try:
+            return await message.reply("⛔ **Watchers are restricted on your account by the Administrator.**")
+        except Exception:
+            return
+
+    if not await db.is_user_admin(user_id):
+        perms = await db.get_user_permissions(user_id)
+        max_w = int(perms.get("max_watchers", 10))
+        cur_w = await db.db.watchers.count_documents({"user_id": int(user_id)})
+        if cur_w >= max_w:
+            try:
+                return await message.reply(f"⛔ **Watcher limit reached (`{max_w}` max).** Remove an existing watcher first.")
+            except Exception:
+                return
+
     src_link = data["link"]
 
     user_session = await db.get_session(user_id)
-    
-    api_id = await db.get_api_id(user_id) or API_ID
-    api_hash = await db.get_api_hash(user_id) or API_HASH
-
     if user_session and user_id not in USER_CLIENTS:
         status_msg = await message.reply("🔄 **Starting your Listener Client...**")
         try:
-            u_api = api_id or API_ID
-            u_hash = api_hash or API_HASH
-
-            new_client = Client(
-                f"User_{user_id}",
-                session_string=user_session,
-                api_id=u_api,
-                api_hash=u_hash,
-                workers=6,
-                ipv6=False
-            )
-            new_client.add_handler(MessageHandler(user_watcher_handler, is_watched_chat))
-            await new_client.start()
-            USER_CLIENTS[user_id] = new_client
+            await ensure_user_client(user_id)
             await status_msg.delete()
         except Exception as e:
             return await status_msg.edit(f"❌ **Session Error:** `{e}`\n\nTry /logout and /login again.")
