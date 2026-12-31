@@ -5,6 +5,14 @@ import asyncio
 from urllib.parse import quote, unquote
 from aiohttp import web
 
+
+def _transcode_low_prio():
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+
+
 async def _api_stream_handler(request):
     """
     Dynamic adaptive stream pipeline:
@@ -281,12 +289,12 @@ async def _api_stream_handler(request):
 
         if copy_video and not video_codec:
             # MKV container allows unknown codecs (like VVC) to be packaged without crashing
-            cmd += ["-max_muxing_queue_size", "9999", "-f", "matroska", "pipe:1"]
+            cmd += ["-max_muxing_queue_size", "1024", "-f", "matroska", "pipe:1"]
             mime_type = "video/x-matroska"
         else:
             cmd += [
                 "-avoid_negative_ts", "make_zero",
-                "-max_muxing_queue_size", "9999",
+                "-max_muxing_queue_size", "1024",
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof",
                 "-muxdelay", "0",
                 "-f", "mp4", "pipe:1"
@@ -302,7 +310,8 @@ async def _api_stream_handler(request):
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
-        stderr=sys.stderr
+        stderr=sys.stderr,
+        preexec_fn=_transcode_low_prio,
     )
 
     # --- 6. RANGE & STREAM RESPONSE DISPATCH ---
@@ -356,11 +365,12 @@ async def _api_stream_handler(request):
         pass
     finally:
         _untrack_stream(sid)
-        try:
-            proc.kill()
-            await proc.wait()
-        except Exception:
-            pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
 
     return response
 
