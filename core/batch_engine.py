@@ -75,7 +75,7 @@ async def cleanup_watchdog():
 
                     folder_time = task_folder.stat().st_mtime
                     if (current_time - folder_time) > max_age:
-                        shutil.rmtree(task_folder, ignore_errors=True)
+                        await asyncio.to_thread(shutil.rmtree, task_folder, True)
                         await send_log(f"🧹 **Auto-Cleanup:** Deleted stuck folder `{user_folder.name}/{task_folder.name}` (Older than 2h)")
         except Exception as e:
             logger.error(f"Watchdog Error: {e}", exc_info=True)
@@ -190,10 +190,15 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
         connected_workers = [wb for wb in worker_bots if getattr(wb, "is_connected", False)]
         if connected_workers:
             loads = globals().get("_HYPER_WORK_LOADS") or {}
+            wz_map = globals().get("_TG_WZ_ACTIVE") or {}
             rr = int(msgid) % len(connected_workers)
             best_i = min(
                 range(len(connected_workers)),
-                key=lambda i: (loads.get(id(connected_workers[i]), 0), (i - rr) % len(connected_workers)),
+                key=lambda i: (
+                    loads.get(id(connected_workers[i]), 0) + wz_map.get(id(connected_workers[i]), 0),
+                    loads.get(id(connected_workers[i]), 0),
+                    (i - rr) % len(connected_workers),
+                ),
             )
             upload_client = connected_workers[best_i]
 
@@ -447,30 +452,39 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
 
             total_count = max(1, toID - fromID + 1)
 
-            user_data = await db.get_session(user_id)
             acc = None
             is_temp_acc = False
-            
-            if user_data:
-                api_id = await db.get_api_id(user_id) or API_ID
-                api_hash = await db.get_api_hash(user_id) or API_HASH
-                
-                user_workers = 8
-                
-                acc = Client(
-                    name=f"temp_acc_{user_id}_{uuid.uuid4().hex}", 
-                    in_memory=True,
-                    session_string=user_data, 
-                    api_hash=api_hash, 
-                    api_id=api_id, 
-                    no_updates=True,
-                    workers=user_workers,
-                    sleep_threshold=120, # 🟢 Increased
-                    ipv6=False,
-                    **get_transmission_kwargs(workers=user_workers, is_bot=False) # 🟢 Force 1 concurrent
-                )
-                await acc.start()
-                is_temp_acc = True
+            existing_uc = USER_CLIENTS.get(user_id) if "USER_CLIENTS" in globals() else None
+            if existing_uc and getattr(existing_uc, "is_connected", False):
+                acc = existing_uc
+            elif "ensure_user_client" in globals():
+                try:
+                    ensured_uc = await ensure_user_client(user_id)
+                    if ensured_uc and getattr(ensured_uc, "is_connected", False):
+                        acc = ensured_uc
+                except Exception:
+                    pass
+
+            if acc is None:
+                user_data = await db.get_session(user_id)
+                if user_data:
+                    api_id = await db.get_api_id(user_id) or API_ID
+                    api_hash = await db.get_api_hash(user_id) or API_HASH
+                    user_workers = 4 if globals().get("DESTINY_RAM_TIER") == "low" else 8
+                    acc = Client(
+                        name=f"temp_acc_{user_id}_{uuid.uuid4().hex}",
+                        in_memory=True,
+                        session_string=user_data,
+                        api_hash=api_hash,
+                        api_id=api_id,
+                        no_updates=True,
+                        workers=user_workers,
+                        sleep_threshold=120,
+                        ipv6=False,
+                        **get_transmission_kwargs(workers=user_workers, is_bot=False),
+                    )
+                    await acc.start()
+                    is_temp_acc = True
 
             # 🟢 THE FIX: Define the fetcher variable BEFORE we try to use it!
             fetcher = acc if acc else client
@@ -588,12 +602,13 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
             last_update_time = time.time()
             # 🟢 Deleted the old hardcoded inner_header line here!
 
-            all_ids = list(range(fromID, toID + 1))
             chunk_size = 100
             global_index = 1
+            last_db_tick_ts = 0.0
+            skips_since_db_tick = 0
             
-            for chunk_start in range(0, len(all_ids), chunk_size):
-                chunk_ids = all_ids[chunk_start : chunk_start + chunk_size]
+            for chunk_start in range(fromID, toID + 1, chunk_size):
+                chunk_ids = list(range(chunk_start, min(chunk_start + chunk_size, toID + 1)))
                 
                 if batch_temp.IS_BATCH.get(user_id) or (task_uuid and CANCEL_FLAGS.get(task_uuid)):
                     was_cancelled = True
@@ -636,9 +651,6 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                     index = global_index
                     global_index += 1
                     loop_start_time = time.time()
-                    
-                    # 🟢 [DB UPDATE] Tick progress so if server crashes, it resumes here
-                    await db.update_task_progress(task_uuid, msgid)
 
                     if task_uuid in ACTIVE_PROCESSES.get(user_id, {}):
                         ACTIVE_PROCESSES[user_id][task_uuid]["current"] = index
@@ -650,17 +662,23 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                     # --- ALBUM SKIP LOGIC ---
                     if msgid in batch_temp.SKIP_IDS.get(task_uuid, set()):
                         skipped_count += 1
+                        skips_since_db_tick += 1
                         log_file_result(
                             "batch", user_id, task_uuid, ACTUAL_CHAT_ID, msgid,
                             media_filename(msg_dict.get(msgid), msgid), "SKIPPED",
                             "duplicate member of an already processed media group",
                         )
+                        if skips_since_db_tick >= 25 or (time.monotonic() - last_db_tick_ts) >= 3.0:
+                            await db.update_task_progress(task_uuid, msgid)
+                            last_db_tick_ts = time.monotonic()
+                            skips_since_db_tick = 0
                         continue 
                     # ------------------------
 
                     # ⚡ LIGHTNING-FAST SKIP: If chunk loaded but ID isn't in it, it's deleted.
                     if chunk_success and msgid not in msg_dict:
                         skipped_count += 1
+                        skips_since_db_tick += 1
                         log_file_result(
                             "batch", user_id, task_uuid, ACTUAL_CHAT_ID, msgid,
                             media_filename(None, msgid), "SKIPPED", "source message missing or deleted",
@@ -670,7 +688,16 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                                 "current": index, "success": success_count,
                                 "skipped": skipped_count, "failed": failed_count
                             })
+                        if skips_since_db_tick >= 25 or (time.monotonic() - last_db_tick_ts) >= 3.0:
+                            await db.update_task_progress(task_uuid, msgid)
+                            last_db_tick_ts = time.monotonic()
+                            skips_since_db_tick = 0
                         continue
+
+                    # 🟢 [DB UPDATE] Checkpoint every real message before processing
+                    await db.update_task_progress(task_uuid, msgid)
+                    last_db_tick_ts = time.monotonic()
+                    skips_since_db_tick = 0
 
                     # Grab the pre-loaded message
                     pre_fetched_msg = msg_dict.get(msgid)
@@ -818,7 +845,7 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
             try:
                 task_tmp = Path(f"./downloads_{INSTANCE_ID}/{user_id}/{task_uuid}")
                 if task_tmp.exists():
-                    shutil.rmtree(task_tmp, ignore_errors=True)
+                    await asyncio.to_thread(shutil.rmtree, task_tmp, True)
             except Exception:
                 pass
 
