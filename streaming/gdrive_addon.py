@@ -1102,6 +1102,16 @@ async def _gd_sync_single_account(account: dict):
         existing_source_subs = await asyncio.to_thread(_vstore.list_video_subtitles_by_source, source_key)
         existing_sub_by_id = {s["id"]: s for s in existing_source_subs}
 
+        skip_meta_key = f"gd_skip_zips:{acc_id}"
+        try:
+            skipped_zips = json.loads(_vstore.get_meta(skip_meta_key) or "{}")
+            if not isinstance(skipped_zips, dict):
+                skipped_zips = {}
+        except Exception:
+            skipped_zips = {}
+        skip_dirty = False
+        active_fids = {str(f["id"]) for f in filtered_videos}
+
         seen_ids = set()
         dirty_videos = []
         for f in filtered_videos:
@@ -1109,6 +1119,9 @@ async def _gd_sync_single_account(account: dict):
             prev_list = existing_by_anchor.get(anchor_fid) or []
             raw_nm = str(f.get("_gd_raw_name") or f.get("name") or f"{anchor_fid}.mkv").strip()
             raw_sz = int(f.get("size") or 0)
+            if not prev_list and skipped_zips.get(anchor_fid) == raw_sz:
+                GDRIVE_STATE["progress"]["scanned"] += 1
+                continue
             if (
                 prev_list
                 and all(x.get("gdrive_folder_path") for x in prev_list)
@@ -1170,9 +1183,15 @@ async def _gd_sync_single_account(account: dict):
                 f"{str(slice_v[0].get('name') or '')[:44]}"
             )
             results = await asyncio.gather(*(_process_video(f) for f in slice_v), return_exceptions=True)
-            for res in results:
+            for f_obj, res in zip(slice_v, results):
                 GDRIVE_STATE["progress"]["scanned"] += 1
-                if isinstance(res, Exception) or not res:
+                if isinstance(res, Exception):
+                    continue
+                if not res:
+                    fn_low = str(f_obj.get("name") or "").lower()
+                    if f_obj.get("_gd_is_zip") or fn_low.endswith(".zip"):
+                        skipped_zips[str(f_obj["id"])] = int(f_obj.get("size") or 0)
+                        skip_dirty = True
                     continue
                 for it in res:
                     seen_ids.add(it["id"])
@@ -1188,6 +1207,14 @@ async def _gd_sync_single_account(account: dict):
         if batch_upsert:
             await db.bulk_upsert_video_items(batch_upsert)
             batch_upsert.clear()
+
+        if not GDRIVE_STATE["stop_requested"]:
+            pruned = {k: v for k, v in skipped_zips.items() if k in active_fids}
+            if len(pruned) != len(skipped_zips):
+                skipped_zips = pruned
+                skip_dirty = True
+        if skip_dirty:
+            _vstore.set_meta(skip_meta_key, json.dumps(skipped_zips, separators=(",", ":")))
 
         stale_ids = []
         if not GDRIVE_STATE["stop_requested"]:
