@@ -3497,7 +3497,7 @@ async def _music_deflate_stream_generator(primary, chat_id, parts_map, zip_offse
 
 async def _music_prewarm_preamble(track_id):
     tid = str(track_id)
-    tr_check = MUSIC_TRACK_BY_ID.get(tid)
+    tr_check = await asyncio.to_thread(_music_store().get_music_track, tid)
     if tr_check and _music_direct_worker_url(tr_check, count_dispatch=False):
         return
     existing = MUSIC_FAST_START_CACHE.get(tid)
@@ -3508,7 +3508,7 @@ async def _music_prewarm_preamble(track_id):
 
     async def _worker():
         try:
-            track = MUSIC_TRACK_BY_ID.get(tid)
+            track = tr_check or await asyncio.to_thread(_music_store().get_music_track, tid)
             if not track:
                 return
             chat_id, msg_id = int(track["chat_id"]), int(track["msg_id"])
@@ -4025,7 +4025,7 @@ async def _music_stream_meta_handler(request):
     if not _music_check_secret(request):
         return web.json_response({"error": "Unauthorized"}, status=401, headers=_music_cors_headers())
     tid = str(request.match_info.get("id", ""))
-    track = MUSIC_TRACK_BY_ID.get(tid)
+    track = await asyncio.to_thread(_music_store().get_music_track, tid)
     if not track:
         return web.json_response({"error": "Track not found"}, status=404, headers=_music_cors_headers())
 
@@ -4067,7 +4067,7 @@ async def _music_fetch_artwork_bytes(tid):
     cached = MUSIC_ARTWORK_CACHE.get(tid)
     if cached:
         return cached
-    track = MUSIC_TRACK_BY_ID.get(str(tid))
+    track = await asyncio.to_thread(_music_store().get_music_track, str(tid))
     if not track:
         return None
     chat_id, msg_id = int(track["chat_id"]), int(track["msg_id"])
@@ -4119,7 +4119,7 @@ async def _music_artwork_handler(request):
         raw_jpg = await _music_fetch_artwork_bytes(tid)
         if not raw_jpg:
             return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
-        track = MUSIC_TRACK_BY_ID.get(tid) or {}
+        track = (await asyncio.to_thread(_music_store().get_music_track, tid)) or {}
         art_mime = track.get("zip_cover_mime") or (
             "image/png" if raw_jpg[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
         )
@@ -4133,7 +4133,7 @@ async def _music_artwork_handler(request):
 
 async def _music_stream_audio(track_id, request):
     tid = str(track_id)
-    track = MUSIC_TRACK_BY_ID.get(tid)
+    track = await asyncio.to_thread(_music_store().get_music_track, tid)
     if not track:
         return web.Response(status=404, text="Track not found", headers=_music_cors_headers())
 
@@ -4445,64 +4445,67 @@ async def _music_webdav_handler(request):
     secret = request.match_info.get("secret", "")
     base_prefix = f"/music/{secret}/dav" if secret else "/music/dav"
     subpath = unquote(request.match_info.get("subpath", "")).strip("/")
+    segs_raw = [s.strip() for s in subpath.split("/") if s] if subpath else []
+    segs_lower = [s.lower() for s in segs_raw]
     depth = request.headers.get("Depth", "1")
 
     store = _music_store()
     if method == "PROPFIND":
         def _build_dav_xml():
-            is_inf = depth.lower() == "infinity"
+            # Prevent 500k-entry XML dumps when a client sends Depth: infinity at root or top-level bucket
+            is_inf = (depth.lower() == "infinity" and len(segs_lower) >= 2)
             parts = ['<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n']
 
-            def _append_album_files(s_dir, q_dir, a_dir):
-                for t in store.dav_list_files(s_dir, q_dir, a_dir):
-                    fn = t.get("_webdav_filename") or f"{t['id']}.{_music_webdav_ext(t)}"
-                    parts.append(_music_dav_file_xml(_music_dav_href(base_prefix, s_dir, q_dir, a_dir, fn), fn, t))
+            def _emit_cover_xml(dir_t: tuple, cov_tid: str):
+                parts.append(
+                    f"  <D:response><D:href>{_music_dav_href(base_prefix, *dir_t, 'cover.jpg')}</D:href><D:propstat><D:prop>"
+                    f"<D:resourcetype/><D:displayname>cover.jpg</D:displayname>"
+                    f"<D:getcontentlength>32768</D:getcontentlength>"
+                    f"<D:getcontenttype>image/jpeg</D:getcontenttype>"
+                    f"<D:getetag>&quot;{cov_tid}-art&quot;</D:getetag>"
+                    f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
+                )
 
-            def _append_quality_children(s_dir, q_dir, recursive):
-                for a_dir in store.dav_list_albums(s_dir, q_dir):
-                    parts.append(_music_dav_collection_xml(_music_dav_href(base_prefix, s_dir, q_dir, a_dir, is_dir=True), a_dir))
-                    if recursive:
-                        _append_album_files(s_dir, q_dir, a_dir)
+            def _emit_dir_children(sl: list, dir_t: tuple, recursive: bool, rec_depth: int = 0):
+                _, cdirs, cfiles, cov_tid = store.dav_catalog_list_dir(sl)
+                if cov_tid:
+                    _emit_cover_xml(dir_t, cov_tid)
+                if cdirs:
+                    for dname in cdirs:
+                        nxt_t = dir_t + (dname,)
+                        parts.append(_music_dav_collection_xml(_music_dav_href(base_prefix, *nxt_t, is_dir=True), dname))
+                        if recursive and rec_depth < 2:
+                            _emit_dir_children(sl + [dname.lower()], nxt_t, True, rec_depth + 1)
+                if cfiles:
+                    for f in cfiles:
+                        parts.append(_music_dav_file_xml(_music_dav_href(base_prefix, *dir_t, f["fname"]), f["fname"], f))
 
-            def _append_source_children(s_dir, recursive):
-                for q_dir in store.dav_list_qualities(s_dir):
-                    parts.append(_music_dav_collection_xml(_music_dav_href(base_prefix, s_dir, q_dir, is_dir=True), q_dir))
-                    if recursive:
-                        _append_quality_children(s_dir, q_dir, True)
-
-            if not subpath:
-                parts.append(_music_dav_collection_xml(f"{base_prefix}/", "DestinyMusic Library"))
+            dir_tuple, _, _, _ = store.dav_catalog_list_dir(segs_lower)
+            if dir_tuple is not None:
+                parts.append(_music_dav_collection_xml(
+                    _music_dav_href(base_prefix, *dir_tuple, is_dir=True),
+                    dir_tuple[-1] if dir_tuple else "DestinyMusic Library",
+                ))
                 if depth != "0":
-                    for s_dir in store.dav_list_sources():
-                        parts.append(_music_dav_collection_xml(_music_dav_href(base_prefix, s_dir, is_dir=True), s_dir))
-                        if is_inf:
-                            _append_source_children(s_dir, True)
+                    _emit_dir_children(segs_lower, dir_tuple, is_inf)
                 parts.append("</D:multistatus>")
                 return 207, "".join(parts)
 
-            segs_lower = [s.strip().lower() for s in subpath.split("/") if s]
-            dir_tuple = store.dav_resolve_dir(segs_lower)
-            if dir_tuple:
-                parts.append(_music_dav_collection_xml(_music_dav_href(base_prefix, *dir_tuple, is_dir=True), dir_tuple[-1]))
-                if depth != "0":
-                    if len(dir_tuple) == 1:
-                        _append_source_children(dir_tuple[0], is_inf)
-                    elif len(dir_tuple) == 2:
-                        _append_quality_children(dir_tuple[0], dir_tuple[1], is_inf)
-                    elif len(dir_tuple) == 3:
-                        _append_album_files(dir_tuple[0], dir_tuple[1], dir_tuple[2])
-                parts.append("</D:multistatus>")
-                return 207, "".join(parts)
+            # Single-file PROPFIND (cover.jpg or audio track)
+            if segs_lower and segs_lower[-1] == "cover.jpg":
+                p_tuple, _, _, cov_tid = store.dav_catalog_list_dir(segs_lower[:-1])
+                if p_tuple is not None and cov_tid:
+                    _emit_cover_xml(p_tuple, cov_tid)
+                    parts.append("</D:multistatus>")
+                    return 207, "".join(parts)
+                return 404, "Not found"
 
             tid = store.dav_resolve_track_id(segs_lower)
             track = store.get_music_track(tid) if tid else None
             if not track:
                 return 404, "Not found"
-            s_dir = track.get("_webdav_source") or "Music Library"
-            q_dir = track.get("_webdav_quality") or _music_classify_quality_folder(track)
-            a_dir = _music_webdav_album(track)
-            fname = track.get("_webdav_filename") or f"{track['id']}.{_music_webdav_ext(track)}"
-            parts.append(_music_dav_file_xml(_music_dav_href(base_prefix, s_dir, q_dir, a_dir, fname), fname, track))
+            fname = segs_raw[-1] if segs_raw else (track.get("_webdav_filename") or f"{track['id']}.{_music_webdav_ext(track)}")
+            parts.append(_music_dav_file_xml(_music_dav_href(base_prefix, *segs_raw), fname, track))
             parts.append("</D:multistatus>")
             return 207, "".join(parts)
 
@@ -4514,26 +4517,42 @@ async def _music_webdav_handler(request):
         return resp
 
     if method in ("GET", "HEAD"):
-        if not subpath:
+        if not segs_lower:
             tot = (await asyncio.to_thread(store.count_music))[0]
             return web.Response(
                 status=200,
                 text="" if method == "HEAD" else f"DestinyMusic WebDAV active ({tot} tracks).",
                 headers=_music_cors_headers(),
             )
-        tid = await asyncio.to_thread(_music_dav_track_id_from_path, subpath)
+        if segs_lower[-1] == "cover.jpg":
+            _, _, _, cov_tid = await asyncio.to_thread(store.dav_catalog_list_dir, segs_lower[:-1])
+            if not cov_tid:
+                return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
+            raw_jpg = await _music_fetch_artwork_bytes(cov_tid)
+            if not raw_jpg:
+                return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
+            art_mime = "image/png" if raw_jpg[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+            return web.Response(
+                body=b"" if method == "HEAD" else raw_jpg,
+                content_type=art_mime,
+                headers=_music_cors_headers({
+                    "Content-Length": str(len(raw_jpg)),
+                    "Cache-Control": "public, max-age=86400, immutable",
+                    "ETag": f'"{cov_tid}-art"',
+                }),
+            )
+        tid = await asyncio.to_thread(store.dav_resolve_track_id, segs_lower)
         if not tid or not await asyncio.to_thread(store.has_music_track, tid):
             return web.Response(status=404, text="File not found", headers=_music_cors_headers())
         return await _music_stream_audio(tid, request)
 
     return web.Response(status=405, text="Method Not Allowed", headers=_music_cors_headers({"Allow": "OPTIONS, GET, HEAD, PROPFIND"}))
 
-
 # ------------------------------------------------------------------------------
 # OpenSubsonic / Subsonic REST Adapter (Symfonium, Feishin, Tempo, Amperfy, DSub)
 # ------------------------------------------------------------------------------
 
-def _subsonic_envelope(request, body_dict=None, status="ok", error=None):
+def _subsonic_envelope(request, body_dict=None, status="ok", error=None, fmt_override=None):
     payload = {
         "status": status,
         "version": "1.16.1",
@@ -4546,13 +4565,12 @@ def _subsonic_envelope(request, body_dict=None, status="ok", error=None):
     if body_dict:
         payload.update(body_dict)
 
-    fmt = (request.query.get("f") or "xml").lower()
+    fmt = str(fmt_override or request.query.get("f") or "xml").lower()
     if fmt == "json":
         resp = web.json_response({"subsonic-response": payload}, headers=_music_cors_headers())
         resp.enable_compression()
         return resp
 
-    # Minimal XML envelope for legacy ping/license checks
     if error:
         xml = (
             f'<?xml version="1.0" encoding="UTF-8"?>'
@@ -4573,15 +4591,18 @@ def _subsonic_envelope(request, body_dict=None, status="ok", error=None):
 def _subsonic_song_obj(t):
     alb = _music_webdav_album(t)
     art = t.get("artist") or "Unknown Artist"
+    alb_id = f"alb_{hashlib.md5(alb.encode()).hexdigest()[:10]}"
+    art_id = f"art_{hashlib.md5(art.encode()).hexdigest()[:10]}"
     return {
         "id": str(t["id"]),
-        "parent": f"alb_{hashlib.md5(alb.encode()).hexdigest()[:10]}",
+        "parent": alb_id,
         "isDir": False,
+        "isVideo": False,
         "title": t.get("title") or "Untitled",
         "album": alb,
         "artist": art,
-        "albumId": f"alb_{hashlib.md5(alb.encode()).hexdigest()[:10]}",
-        "artistId": f"art_{hashlib.md5(art.encode()).hexdigest()[:10]}",
+        "albumId": alb_id,
+        "artistId": art_id,
         "size": int(t.get("sizeBytes") or 0),
         "contentType": "audio/mp4" if t.get("isAtmos") else (t.get("mimeType") or "audio/flac"),
         "suffix": _music_webdav_ext(t),
@@ -4589,12 +4610,14 @@ def _subsonic_song_obj(t):
         "bitRate": int(t.get("bitrate") or 1000),
         "samplingRate": int(t.get("sampleRate") or 44100),
         "bitDepth": int(t.get("bitDepth") or 16),
+        "channelCount": 6 if t.get("isAtmos") else 2,
         "coverArt": str(t["id"]) if t.get("hasArtwork") else None,
         "genre": re.sub(r"^\d+\s*-\s*", "", t.get("_webdav_quality") or _music_classify_quality_folder(t)),
         "path": f"{t.get('_webdav_source') or 'Library'}/{t.get('_webdav_quality') or 'Audio'}/{alb}/{t.get('_webdav_filename') or t['id']}",
         "type": "music",
         "mediaType": "song",
     }
+
 
 async def _music_subsonic_handler(request):
     endpoint = re.sub(r"\.view$", "", request.match_info.get("endpoint", ""), flags=re.I)
@@ -4607,40 +4630,79 @@ async def _music_subsonic_handler(request):
                     params[k] = v
         except Exception:
             pass
+    fmt = params.get("f")
+
+    def _ok(body=None):
+        return _subsonic_envelope(request, body, fmt_override=fmt)
+
+    def _err(code: int, message: str):
+        return _subsonic_envelope(request, status="failed", error={"code": code, "message": message}, fmt_override=fmt)
+
+    def _int_p(key: str, default: int, lo: int = 0, hi: int = 500) -> int:
+        try:
+            val = int(params.get(key, default))
+        except (TypeError, ValueError):
+            val = default
+        return max(lo, min(hi, val))
+
     if _music_is_rate_limited(request):
-        return _subsonic_envelope(request, status="failed", error={"code": 40, "message": "Too many failed attempts. Wait 60s."})
+        return _err(40, "Too many failed attempts. Wait 60s.")
     if not _music_check_subsonic_auth(request, params):
         _music_note_auth_result(request, False)
-        return _subsonic_envelope(request, status="failed", error={"code": 40, "message": "Wrong username or password"})
+        return _err(40, "Wrong username or password")
     _music_note_auth_result(request, True)
 
     if endpoint in ("ping", "getLicense"):
-        extra = {"license": {"valid": True}} if endpoint == "getLicense" else {}
-        return _subsonic_envelope(request, extra)
+        return _ok({"license": {"valid": True}} if endpoint == "getLicense" else {})
 
     if endpoint == "getOpenSubsonicExtensions":
-        return _subsonic_envelope(request, {"openSubsonicExtensions": [{"name": "apiKeyAuthentication", "versions": [1]}]})
+        return _ok({"openSubsonicExtensions": [
+            {"name": "apiKeyAuthentication", "versions": [1]},
+            {"name": "formPost", "versions": [1]},
+        ]})
+
+    if endpoint == "getUser":
+        uname = str(params.get("username") or params.get("u") or (MUSIC_STATE.get("config") or {}).get("auth_username") or "admin")
+        return _ok({"user": {
+            "username": uname, "scrobblingEnabled": False, "adminRole": True,
+            "settingsRole": True, "downloadRole": True, "uploadRole": False,
+            "playlistRole": False, "coverArtRole": False, "commentRole": False,
+            "podcastRole": False, "streamRole": True, "jukeboxRole": False,
+            "shareRole": False, "folder": [1],
+        }})
+
+    if endpoint in ("scrobble", "getBookmarks", "getNowPlaying"):
+        return _ok({})
+
+    if endpoint == "getPlaylists":
+        return _ok({"playlists": {"playlist": []}})
+
+    if endpoint == "getStarred":
+        return _ok({"starred": {"artist": [], "album": [], "song": []}})
+
+    if endpoint == "getStarred2":
+        return _ok({"starred2": {"artist": [], "album": [], "song": []}})
 
     store = _music_store()
 
     if endpoint == "getMusicFolders":
         src_names = await asyncio.to_thread(store.dav_list_sources)
         folders = [{"id": i, "name": name} for i, name in enumerate(src_names, start=1)] or [{"id": 1, "name": "Telegram Music"}]
-        return _subsonic_envelope(request, {"musicFolders": {"musicFolder": folders}})
+        return _ok({"musicFolders": {"musicFolder": folders}})
 
     if endpoint == "getIndexes":
         src_names = await asyncio.to_thread(store.dav_list_sources)
-        folder_id = request.query.get("musicFolderId")
+        folder_id = params.get("musicFolderId")
         if folder_id and str(folder_id).isdigit() and 1 <= int(folder_id) <= len(src_names):
             chosen_src = src_names[int(folder_id) - 1]
             quals = await asyncio.to_thread(store.dav_list_qualities, chosen_src)
             items = [{"id": _music_dir_id("dir_q", chosen_src, q), "name": q} for q in quals]
         else:
             items = [{"id": _music_dir_id("dir_src", s), "name": s} for s in src_names]
-        return _subsonic_envelope(request, {"indexes": {"lastModified": int(time.time() * 1000), "index": [{"name": "#", "artist": items}]}})
+        return _ok({"indexes": {"lastModified": int(time.time() * 1000), "index": [{"name": "#", "artist": items}]}})
 
     if endpoint == "getMusicDirectory":
-        dir_id = str(request.query.get("id", ""))
+        dir_id = str(params.get("id", ""))
 
         def _load_dir():
             di = store.subsonic_resolve_dir(dir_id)
@@ -4661,42 +4723,87 @@ async def _music_subsonic_handler(request):
 
         dinfo, children = await asyncio.to_thread(_load_dir)
         if not dinfo:
-            return _subsonic_envelope(request, status="failed", error={"code": 70, "message": "Directory not found"})
-        return _subsonic_envelope(request, {"directory": {"id": dir_id, "parent": dinfo.get("parent"), "name": dinfo["name"], "child": children}})
+            return _err(70, "Directory not found")
+        return _ok({"directory": {"id": dir_id, "parent": dinfo.get("parent"), "name": dinfo["name"], "child": children}})
 
     if endpoint in ("stream", "download"):
-        tid = request.query.get("id", "")
-        return await _music_stream_audio(tid, request)
+        return await _music_stream_audio(str(params.get("id", "")), request)
 
     if endpoint == "getCoverArt":
-        tid = request.query.get("id", "")
-        try:
-            raw_jpg = await _music_fetch_artwork_bytes(tid)
-            if raw_jpg:
-                return web.Response(body=raw_jpg, content_type="image/jpeg", headers=_music_cors_headers({"Cache-Control": "public, max-age=86400"}))
-        except Exception:
-            pass
+        raw_cid = str(params.get("id", ""))
+        tid = await asyncio.to_thread(store.subsonic_resolve_cover_tid, raw_cid)
+        if tid:
+            try:
+                raw_jpg = await _music_fetch_artwork_bytes(tid)
+                if raw_jpg:
+                    art_mime = "image/png" if raw_jpg[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+                    return web.Response(body=raw_jpg, content_type=art_mime, headers=_music_cors_headers({"Cache-Control": "public, max-age=86400"}))
+            except Exception:
+                pass
         return await _music_icon_handler(request)
 
     if endpoint == "getSong":
-        t = await asyncio.to_thread(store.get_music_track, str(request.query.get("id", "")))
+        t = await asyncio.to_thread(store.get_music_track, str(params.get("id", "")))
         if not t:
-            return _subsonic_envelope(request, status="failed", error={"code": 70, "message": "Song not found"})
-        return _subsonic_envelope(request, {"song": _subsonic_song_obj(t)})
+            return _err(70, "Song not found")
+        return _ok({"song": _subsonic_song_obj(t)})
+
+    if endpoint == "getGenres":
+        genres = await asyncio.to_thread(store.subsonic_get_genres)
+        return _ok({"genres": {"genre": genres}})
+
+    if endpoint == "getSongsByGenre":
+        genre = str(params.get("genre") or "").strip()
+        count = _int_p("count", 50, 1, 500)
+        offset = _int_p("offset", 0, 0, 500000)
+        tracks = await asyncio.to_thread(store.subsonic_get_songs_by_genre, genre, offset, count)
+        return _ok({"songsByGenre": {"song": [_subsonic_song_obj(t) for t in tracks]}})
+
+    if endpoint == "getTopSongs":
+        artist_q = str(params.get("artist") or "").strip()
+        count = _int_p("count", 50, 1, 200)
+        tracks = await asyncio.to_thread(store.subsonic_get_top_songs, artist_q, count)
+        return _ok({"topSongs": {"song": [_subsonic_song_obj(t) for t in tracks]}})
+
+    if endpoint in ("getSimilarSongs", "getSimilarSongs2"):
+        iid = str(params.get("id") or "").strip()
+        count = _int_p("count", 50, 1, 200)
+        tracks = await asyncio.to_thread(store.subsonic_get_similar_songs, iid, count)
+        key = "similarSongs2" if endpoint == "getSimilarSongs2" else "similarSongs"
+        return _ok({key: {"song": [_subsonic_song_obj(t) for t in tracks]}})
 
     if endpoint in ("search3", "search2"):
-        q = (request.query.get("query") or "").strip().strip('"')
-        song_count = min(int(request.query.get("songCount", 50) or 50), 500)
-        song_offset = int(request.query.get("songOffset", 0) or 0)
-        matches, _ = await asyncio.to_thread(_music_search_tracks, q)
-        songs = [_subsonic_song_obj(t) for t in matches[song_offset:song_offset + song_count]]
+        q = str(params.get("query") or "").strip().strip('"').strip()
+        artist_count = _int_p("artistCount", 20, 0, 500)
+        artist_offset = _int_p("artistOffset", 0, 0, 500000)
+        album_count = _int_p("albumCount", 20, 0, 500)
+        album_offset = _int_p("albumOffset", 0, 0, 500000)
+        song_count = _int_p("songCount", 50, 0, 500)
+        song_offset = _int_p("songOffset", 0, 0, 500000)
+
+        art_hits, alb_hits = await asyncio.to_thread(
+            store.subsonic_search_artists_albums, q, artist_offset, artist_count, album_offset, album_count
+        )
+        if song_count == 0:
+            songs = []
+        elif not q or q == "*":
+            # Supports Symfonium / Tempo full-library paginated sync (query="")
+            tracks = await asyncio.to_thread(store.subsonic_list_songs_paged, song_offset, song_count)
+            songs = [_subsonic_song_obj(t) for t in tracks]
+        else:
+            matches, _ = await asyncio.to_thread(_music_search_tracks, q)
+            songs = [_subsonic_song_obj(t) for t in matches[song_offset:song_offset + song_count]]
         key = "searchResult3" if endpoint == "search3" else "searchResult2"
-        return _subsonic_envelope(request, {key: {"artist": [], "album": [], "song": songs}})
+        return _ok({key: {"artist": art_hits, "album": alb_hits, "song": songs}})
 
     if endpoint == "getRandomSongs":
-        size = min(int(request.query.get("size", 25) or 25), 200)
-        sample = await asyncio.to_thread(store.get_random_music_tracks, size)
-        return _subsonic_envelope(request, {"randomSongs": {"song": [_subsonic_song_obj(t) for t in sample]}})
+        size = _int_p("size", 25, 1, 200)
+        genre = str(params.get("genre") or "").strip()
+        if genre:
+            sample = await asyncio.to_thread(store.subsonic_get_songs_by_genre, genre, 0, size)
+        else:
+            sample = await asyncio.to_thread(store.get_random_music_tracks, size)
+        return _ok({"randomSongs": {"song": [_subsonic_song_obj(t) for t in sample]}})
 
     if endpoint == "getArtists":
         artists = await asyncio.to_thread(store.subsonic_get_artists)
@@ -4705,39 +4812,41 @@ async def _music_subsonic_handler(request):
             ch = a["name"][0].upper() if a["name"] and a["name"][0].isalpha() else "#"
             grouped.setdefault(ch, []).append(a)
         indexes = [{"name": k, "artist": v} for k, v in sorted(grouped.items())]
-        return _subsonic_envelope(request, {"artists": {"ignoredArticles": "The El La Los Las Le Les", "index": indexes}})
+        return _ok({"artists": {"ignoredArticles": "The El La Los Las Le Les", "index": indexes}})
 
     if endpoint == "getArtist":
-        art = await asyncio.to_thread(store.subsonic_get_artist, request.query.get("id", ""))
+        art = await asyncio.to_thread(store.subsonic_get_artist, str(params.get("id", "")))
         if not art:
-            return _subsonic_envelope(request, status="failed", error={"code": 70, "message": "Artist not found"})
-        return _subsonic_envelope(request, {"artist": art})
+            return _err(70, "Artist not found")
+        return _ok({"artist": art})
 
     if endpoint in ("getAlbumList2", "getAlbumList"):
-        size = min(int(request.query.get("size", 40) or 40), 500)
-        offset = int(request.query.get("offset", 0) or 0)
-        albs = await asyncio.to_thread(store.subsonic_get_albums, offset, size)
+        size = _int_p("size", 40, 1, 500)
+        offset = _int_p("offset", 0, 0, 500000)
+        list_type = str(params.get("type") or "alphabeticalByName")
+        genre = str(params.get("genre") or "").strip()
+        albs = await asyncio.to_thread(store.subsonic_get_albums, offset, size, list_type, genre)
         key = "albumList2" if endpoint == "getAlbumList2" else "albumList"
-        return _subsonic_envelope(request, {key: {"album": albs}})
+        return _ok({key: {"album": albs}})
 
     if endpoint == "getAlbum":
-        alb = await asyncio.to_thread(store.subsonic_get_album, request.query.get("id", ""))
+        alb = await asyncio.to_thread(store.subsonic_get_album, str(params.get("id", "")))
         if not alb:
-            return _subsonic_envelope(request, status="failed", error={"code": 70, "message": "Album not found"})
+            return _err(70, "Album not found")
         songs = [_subsonic_song_obj(t) for t in alb.pop("tracks", [])]
         alb["song"] = songs
-        return _subsonic_envelope(request, {"album": alb})
+        return _ok({"album": alb})
 
     if endpoint == "getScanStatus":
         cnt = (await asyncio.to_thread(store.count_music))[0]
-        return _subsonic_envelope(request, {"scanStatus": {"scanning": MUSIC_STATE["scanning"], "count": cnt}})
+        return _ok({"scanStatus": {"scanning": MUSIC_STATE["scanning"], "count": cnt}})
 
     if endpoint == "startScan":
         await run_music_scan_queue(mode="resume")
         cnt = (await asyncio.to_thread(store.count_music))[0]
-        return _subsonic_envelope(request, {"scanStatus": {"scanning": MUSIC_STATE["scanning"], "count": cnt}})
+        return _ok({"scanStatus": {"scanning": MUSIC_STATE["scanning"], "count": cnt}})
 
-    return _subsonic_envelope(request, {})
+    return _ok({})
 
 # ------------------------------------------------------------------------------
 # Dashboard Authenticated Admin APIs (/api/music/*) + Backup & Restore
@@ -5139,9 +5248,15 @@ async def _resolve_music_request_uid(request):
             if uid is not None:
                 MUSIC_SECRET_TO_UID[sec] = uid
         return uid
-    # Static /music/dav/... or /music/rest/... -> resolve by Basic Auth or ?u= username
+    # Static /music/dav/... or /music/rest/... -> resolve by Basic Auth, ?u=, or POST form body
     b_user, _ = _music_parse_basic_auth(request)
     uname = (b_user or request.query.get("u") or "").strip().lower()
+    if not uname and request.method == "POST" and "/rest/" in request.path:
+        try:
+            post_data = await request.post()
+            uname = str(post_data.get("u") or "").strip().lower()
+        except Exception:
+            pass
     if uname:
         uid = MUSIC_AUTHUSER_TO_UID.get(uname)
         if uid is None:
