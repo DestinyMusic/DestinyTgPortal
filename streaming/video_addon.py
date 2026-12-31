@@ -26,6 +26,7 @@ try:
 except Exception:
     _v_rfuzz = None
 from datetime import datetime as _v_dt, timezone as _v_tz
+from email.utils import formatdate as _v_http_date
 from urllib.parse import quote, unquote, parse_qs
 
 import aiohttp
@@ -187,6 +188,78 @@ VIDEO_SUBS_BY_CANONICAL = _SQLiteVideoSubsCanonicalMap()
 
 _V_FS_CAP = 2 if _V_RAM_TIER == "low" else (3 if _V_RAM_TIER == "medium" else 6)
 _V_CATALOG_CACHE = TenantDictProxy(dict, group="stremio")
+_V_DAV_INDEX_CACHE = TenantDictProxy(dict, group="stremio")
+_V_IMDB_LISTS = {
+    "popular_movie": {},
+    "popular_series": {},
+    "top_movie": {},
+    "top_series": {},
+    "fetched_at": 0.0,
+    "ver": 0,
+}
+_V_IMDB_REFRESH_TASK = None
+
+
+async def _v_refresh_imdb_lists(force: bool = False):
+    """Fetches free IMDb Popular & Top Rated IDs from Cinemeta (refreshes every 6h, <50 KB RAM)."""
+    now = time.time()
+    if not force and _V_IMDB_LISTS["fetched_at"] and (now - _V_IMDB_LISTS["fetched_at"]) < 21600:
+        return
+    try:
+        sess = await _video_http()
+        endpoints = [
+            ("popular_movie", "https://v3-cinemeta.strem.io/catalog/movie/top.json", 0),
+            ("popular_movie", "https://v3-cinemeta.strem.io/catalog/movie/top/skip=100.json", 100),
+            ("popular_movie", "https://v3-cinemeta.strem.io/catalog/movie/top/skip=200.json", 200),
+            ("popular_series", "https://v3-cinemeta.strem.io/catalog/series/top.json", 0),
+            ("popular_series", "https://v3-cinemeta.strem.io/catalog/series/top/skip=100.json", 100),
+            ("top_movie", "https://v3-cinemeta.strem.io/catalog/movie/imdbRating.json", 0),
+            ("top_series", "https://v3-cinemeta.strem.io/catalog/series/imdbRating.json", 0),
+        ]
+
+        async def _pull(bucket, url, base_rank):
+            try:
+                async with sess.get(url, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                    if r.status != 200:
+                        return bucket, {}
+                    metas = (await r.json()).get("metas") or []
+                    out = {}
+                    for idx, m in enumerate(metas):
+                        iid = str(m.get("imdb_id") or m.get("id") or "").strip().lower()
+                        if iid.startswith("tt"):
+                            out[iid] = base_rank + idx + 1
+                    return bucket, out
+            except Exception:
+                return bucket, {}
+
+        results = await asyncio.gather(*(_pull(b, u, br) for b, u, br in endpoints))
+        merged = {"popular_movie": {}, "popular_series": {}, "top_movie": {}, "top_series": {}}
+        for bucket, d in results:
+            for iid, rnk in d.items():
+                if iid not in merged[bucket] or rnk < merged[bucket][iid]:
+                    merged[bucket][iid] = rnk
+
+        if any(merged.values()):
+            for k, v in merged.items():
+                if v:
+                    _V_IMDB_LISTS[k] = v
+            _V_IMDB_LISTS["fetched_at"] = time.time()
+            _V_IMDB_LISTS["ver"] += 1
+            logger.info(
+                f"⭐ [VideoAddon] IMDb lists synced: "
+                f"{len(_V_IMDB_LISTS['popular_movie'])} pop movies, "
+                f"{len(_V_IMDB_LISTS['popular_series'])} pop series."
+            )
+    except Exception as exc:
+        logger.debug(f"[VideoAddon] IMDb list refresh skipped: {exc}")
+
+
+def _v_ensure_imdb_lists_bg():
+    global _V_IMDB_REFRESH_TASK
+    if (time.time() - _V_IMDB_LISTS["fetched_at"]) < 21600:
+        return
+    if _V_IMDB_REFRESH_TASK is None or _V_IMDB_REFRESH_TASK.done():
+        _V_IMDB_REFRESH_TASK = asyncio.create_task(_v_refresh_imdb_lists())
 _V_HEAD_CAP = 6 if _V_RAM_TIER == "low" else (20 if _V_RAM_TIER == "medium" else 64)
 _V_TAIL_CAP = 4 if _V_RAM_TIER == "low" else (14 if _V_RAM_TIER == "medium" else 48)
 _V_SUB_CAP = 6 if _V_RAM_TIER == "low" else (24 if _V_RAM_TIER == "medium" else 64)
@@ -4867,6 +4940,7 @@ async def unload_user_video_state(uid: int):
         reset_tenant_uid(tok)
 
 async def init_video_addon_service(user_id=None):
+    _v_ensure_imdb_lists_bg()
     target_uids = [int(user_id)] if user_id is not None else await db.get_all_tenant_boot_uids()
     for uid in target_uids:
         if not await db.has_permission(uid, "allow_stremio"):
@@ -5117,9 +5191,9 @@ def _v_build_catalogs_list():
     gd_prefix = (gd_cfg.get("catalog_prefix") or "GDrive").strip()
     auto_en = bool(cfg.get("auto_catalogs_enabled", True))
     hi_cfg = (globals().get("HTTP_INDEX_STATE") or {}).get("config") or {}
-    hi_ready = bool(hi_cfg.get("enabled") and globals().get("_HI_ROOT_CACHE"))
+    hi_ready = bool(hi_cfg.get("enabled") and (hi_cfg.get("sources") or []))
     store = _video_store()
-    ck = ("manifest_cats", store._video_ver, addon_name, gd_enabled, gd_sep, gd_prefix, auto_en, hi_ready)
+    ck = ("manifest_cats", store._video_ver, _V_IMDB_LISTS["ver"], addon_name, gd_enabled, gd_sep, gd_prefix, auto_en, hi_ready)
     hit = _V_CATALOG_CACHE.get(ck)
     if hit is not None:
         return hit
@@ -5189,13 +5263,16 @@ def _v_build_catalogs_list():
             catalogs.append({"type": "series", "id": "gdrive_asian_dramas", "name": f"{gd_label} Asian Dramas", "extra": gd_extra_g})
 
     if auto_en and has_any:
+        if _V_IMDB_LISTS.get("popular_movie"):
+            catalogs.append({"type": "movie", "id": "imdb_popular_m", "name": "🔥 Popular on IMDb Movies", "extra": base_extra})
+        if _V_IMDB_LISTS.get("popular_series"):
+            catalogs.append({"type": "series", "id": "imdb_popular_s", "name": "🔥 Popular on IMDb Series", "extra": base_extra})
         for cid, label in _V_AUTO_CAT_DEFS:
             if cid in populated_m:
                 catalogs.append({"type": "movie", "id": f"{cid}_m", "name": f"{label} Movies", "extra": base_extra})
             if cid in populated_s:
                 catalogs.append({"type": "series", "id": f"{cid}_s", "name": f"{label} Series", "extra": base_extra})
-    hi_cfg = (globals().get("HTTP_INDEX_STATE") or {}).get("config") or {}
-    if hi_cfg.get("enabled") and globals().get("_HI_ROOT_CACHE"):
+    if hi_ready:
         catalogs.append({"type": "movie", "id": "httpidx_movies", "name": f"{addon_name} HTTP Movies", "extra": base_extra})
         catalogs.append({"type": "series", "id": "httpidx_series", "name": f"{addon_name} HTTP Series", "extra": base_extra})
     if len(_V_CATALOG_CACHE) > 48:
@@ -5266,7 +5343,7 @@ def _v_group_catalog_entries(cat_id: str):
     gd_en = bool(gd_cfg.get("enabled", True))
     gd_sep = gd_en and bool(gd_cfg.get("show_separate_catalogs", True))
     store = _video_store()
-    ck = ("cat", cat_id, store._video_ver, gd_en, gd_sep)
+    ck = ("cat", cat_id, store._video_ver, _V_IMDB_LISTS["ver"], gd_en, gd_sep)
     hit = _V_CATALOG_CACHE.get(ck)
     if hit is not None:
         return hit
@@ -5305,6 +5382,12 @@ def _v_group_catalog_entries(cat_id: str):
                 continue
             elif cat_id == "destiny_asian_dramas" and mtype != "asian_drama":
                 continue
+        elif cat_id in ("imdb_popular_m", "imdb_popular_s"):
+            want_mov = cat_id == "imdb_popular_m"
+            pop_map = _V_IMDB_LISTS["popular_movie"] if want_mov else _V_IMDB_LISTS["popular_series"]
+            iid_l = str(item.get("imdb_id") or "").lower()
+            if is_mov != want_mov or not iid_l or iid_l not in pop_map:
+                continue
         elif cat_id.startswith("auto_"):
             want_mov = cat_id.endswith("_m")
             tag_key = cat_id[:-2] if cat_id.endswith(("_m", "_s")) else cat_id
@@ -5315,6 +5398,15 @@ def _v_group_catalog_entries(cat_id: str):
         if cid not in groups:
             stremio_type = "movie" if (mtype == "movie" or is_ani_mov) else "series"
             prov_lbl = "Google Drive" if is_gd else "Telegram"
+            pop_rank = 0
+            if cat_id in ("imdb_popular_m", "imdb_popular_s"):
+                pmap = _V_IMDB_LISTS["popular_movie"] if cat_id == "imdb_popular_m" else _V_IMDB_LISTS["popular_series"]
+                pop_rank = int(pmap.get(str(item.get("imdb_id") or "").lower(), 9999))
+            elif cat_id in ("auto_top_rated_m", "auto_top_rated_s"):
+                try:
+                    pop_rank = -round(float(item.get("rating") or 0) * 100)
+                except Exception:
+                    pop_rank = 0
             groups[cid] = {
                 "id": cid,
                 "type": stremio_type,
@@ -5326,6 +5418,7 @@ def _v_group_catalog_entries(cat_id: str):
                 "imdbRating": item.get("rating") or None,
                 "genres": item.get("genres") or [],
                 "_added": int(item.get("added_at") or item.get("msg_id") or 0),
+                "_rank": pop_rank,
                 "_search": f"{item.get('title', '')} {item.get('clean_title', '')} {item.get('fileName', '')} {item.get('gdrive_folder_path', '')}".lower(),
             }
         else:
@@ -5359,9 +5452,10 @@ async def _v_catalog_handler(request):
     except ValueError:
         skip = 0
 
-    if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas" in globals():
+    _v_ensure_imdb_lists_bg()
+    if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas_async" in globals():
         req_t = "movie" if cat_id == "httpidx_movies" else "series"
-        metas = http_index_catalog_metas(req_t, search_q=search_q, skip=skip, limit=60)
+        metas = await http_index_catalog_metas_async(req_t, search_q=search_q, skip=skip, limit=40)
         resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
         resp.enable_compression()
         return resp
@@ -5373,7 +5467,10 @@ async def _v_catalog_handler(request):
     if genre_f:
         entries = [e for e in entries if any(g.lower() == genre_f for g in (e.get("genres") or []))]
 
-    entries.sort(key=lambda x: x["_added"], reverse=True)
+    if cat_id in ("imdb_popular_m", "imdb_popular_s", "auto_top_rated_m", "auto_top_rated_s"):
+        entries = sorted(entries, key=lambda x: (x.get("_rank", 9999), -x["_added"]))
+    else:
+        entries = sorted(entries, key=lambda x: x["_added"], reverse=True)
     page = entries[skip:skip + 60]
     metas = [{k: v for k, v in e.items() if not k.startswith("_") and v is not None} for e in page]
     resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
@@ -5709,25 +5806,22 @@ async def _v_subtitles_handler(request):
     return web.json_response({"subtitles": out}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
 
 
-async def _v_sub_file_handler(request):
-    if not _video_check_secret(request):
-        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
-    sid = str(request.match_info.get("sub_id", ""))
-    sub = VIDEO_SUB_BY_ID.get(sid)
+async def _v_fetch_subtitle_bytes(sid: str):
+    sub = await asyncio.to_thread(_video_store().get_video_subtitle, str(sid))
     if not sub:
-        return web.Response(status=404, text="Subtitle not found", headers=_v_cors_headers())
+        return None, None, 404
     raw_bytes = VIDEO_SUB_BYTES_CACHE.get(sid)
     if raw_bytes is None:
         if sub.get("provider") == "gdrive":
             gd_fetch = globals().get("gdrive_fetch_file_bytes")
             if not gd_fetch:
-                return web.Response(status=503, text="GDrive engine unavailable", headers=_v_cors_headers())
+                return sub, None, 503
             try:
                 raw_bytes = await gd_fetch(sub["gdrive_account_id"], sub["gdrive_file_id"])
                 if raw_bytes:
                     VIDEO_SUB_BYTES_CACHE.set(sid, raw_bytes)
             except Exception:
-                return web.Response(status=502, text="Failed to fetch GDrive subtitle", headers=_v_cors_headers())
+                return sub, None, 502
         else:
             owner_id = int(VIDEO_STATE.get("owner_user_id") or 0)
             pool, _ = await _get_working_tg_pool(owner_id, int(sub["chat_id"]), int(sub["msg_id"]))
@@ -5739,10 +5833,20 @@ async def _v_sub_file_handler(request):
                 if raw_bytes:
                     VIDEO_SUB_BYTES_CACHE.set(sid, raw_bytes)
             except Exception:
-                return web.Response(status=502, text="Failed to fetch subtitle", headers=_v_cors_headers())
+                return sub, None, 502
+    return sub, (raw_bytes or b""), 200
+
+
+async def _v_sub_file_handler(request):
+    if not _video_check_secret(request):
+        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
+    sid = str(request.match_info.get("sub_id", ""))
+    sub, raw_bytes, status = await _v_fetch_subtitle_bytes(sid)
+    if status != 200:
+        return web.Response(status=status, text="Subtitle unavailable", headers=_v_cors_headers())
     ext = (sub.get("ext") or ".srt").lower()
     ctype = "text/vtt; charset=utf-8" if ext == ".vtt" else "text/plain; charset=utf-8"
-    return web.Response(body=raw_bytes or b"", headers=_v_cors_headers({"Content-Type": ctype, "Cache-Control": "public, max-age=86400"}))
+    return web.Response(body=raw_bytes, headers=_v_cors_headers({"Content-Type": ctype, "Cache-Control": "public, max-age=86400"}))
 
 # ------------------------------------------------------------------------------
 # High-Speed HTTP 206 Video Streamer (Parallel Worker Pool + Head/Tail RAM Cache)
@@ -6177,19 +6281,475 @@ def _v_dav_col_xml(href, name):
         f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
     )
 
-
-def _v_dav_file_xml(href, fname, item):
-    sz = int(item.get("sizeBytes") or 0)
-    mime = item.get("mimeType") or "video/x-matroska"
+def _v_dav_file_xml(href, fname, item, mtime_ts: int = 0):
+    sz = int(item.get("sizeBytes") or item.get("size_bytes") or 0)
+    mime = item.get("mimeType") or item.get("mime") or "video/x-matroska"
+    etag_id = item.get("id") or hashlib.md5(fname.encode("utf-8")).hexdigest()[:12]
+    lm_xml = f"<D:getlastmodified>{_v_http_date(int(mtime_ts), usegmt=True)}</D:getlastmodified>" if mtime_ts else ""
     return (
         f"  <D:response><D:href>{href}</D:href><D:propstat><D:prop>"
         f"<D:resourcetype/><D:displayname>{_html.escape(fname)}</D:displayname>"
         f"<D:getcontentlength>{sz}</D:getcontentlength>"
         f"<D:getcontenttype>{mime}</D:getcontenttype>"
-        f"<D:getetag>&quot;{item['id']}-{sz}&quot;</D:getetag>"
+        f"<D:getetag>&quot;{etag_id}-{sz}&quot;</D:getetag>"
+        f"{lm_xml}"
         f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
     )
 
+
+def _v_dav_clean_label(name: str) -> str:
+    s = _v_decode_percent(name or "")
+    s = re.sub(r"\s*:\s*", " - ", s)
+    return re.sub(r"\s+", " ", re.sub(r'[/\\?%*|"<>]', "_", s)).strip() or "Untitled"
+
+
+_V_DAV_REGION_LABELS = {
+    "auto_telugu": "Telugu", "auto_tamil": "Tamil", "auto_malayalam": "Malayalam",
+    "auto_kannada": "Kannada", "auto_south_indian": "South Indian",
+    "auto_bollywood": "Bollywood", "auto_hollywood": "Hollywood",
+    "auto_kdrama": "K-Drama", "auto_cdrama": "C-Drama",
+    "auto_jdrama": "J-Drama", "auto_thai_drama": "Thai Drama",
+}
+
+
+def _v_build_dav_catalog_index():
+    """
+    Builds a compact, version-cached flat-movie + 2-level-series WebDAV index (~2 MB RAM for 5.6k videos).
+    Automatically invalidates whenever SQLite _video_ver, GDrive enabled, HTTP Index ver, or IMDb Popular ver changes.
+    """
+    store = _video_store()
+    gd_cfg = (globals().get("GDRIVE_STATE") or {}).get("config") or {}
+    gd_en = bool(gd_cfg.get("enabled", True))
+    hi_cfg = (globals().get("HTTP_INDEX_STATE") or {}).get("config") or {}
+    hi_en = bool(hi_cfg.get("enabled", False) and (hi_cfg.get("sources") or []))
+    hi_ver = (globals().get("_HI_CACHE_VER") or [0])[0]
+    ck = (store._video_ver, gd_en, hi_en, hi_ver, _V_IMDB_LISTS["ver"])
+    hit = _V_DAV_INDEX_CACHE.get("idx")
+    if hit and hit["ck"] == ck:
+        return hit
+
+    pop_m = _V_IMDB_LISTS.get("popular_movie") or {}
+    pop_s = _V_IMDB_LISTS.get("popular_series") or {}
+    top_m = _V_IMDB_LISTS.get("top_movie") or {}
+    top_s = _V_IMDB_LISTS.get("top_series") or {}
+    cur_year = _v_dt.now(_v_tz.utc).year
+
+    # Group sidecar subtitles by (canonical_id, season, episode)
+    subs_by_key = {}
+    for raw_sj in store.iter_raw_json("video_subtitles", batch_size=1000):
+        try:
+            sd = json.loads(raw_sj)
+        except Exception:
+            continue
+        cid_k = str(sd.get("canonical_id") or "").lower()
+        if not cid_k:
+            continue
+        sk = (cid_k, int(sd.get("season") or 0), int(sd.get("episode") or 0))
+        subs_by_key.setdefault(sk, []).append(sd)
+
+    tree = {}         # tuple(lower_segs) -> {"name": str, "dirs": OrderedDict[low, disp], "files": list[dict], "nfo": item_or_None}
+    fname_to_id = {}  # flat_fname_lower -> item_id
+    sub_to_id = {}    # sub_fname_lower -> sub_id
+    used_fnames = set()
+
+    def _ensure_dir(path_tuple: tuple):
+        low_t = tuple(s.lower() for s in path_tuple)
+        node = tree.get(low_t)
+        if node is None:
+            node = {"name": path_tuple[-1] if path_tuple else "DestinyCinema", "dirs": {}, "files": [], "file_seen": set(), "nfo": None}
+            tree[low_t] = node
+            if path_tuple:
+                parent = _ensure_dir(path_tuple[:-1])
+                parent["dirs"][low_t[-1]] = path_tuple[-1]
+        return node
+
+    def _add_file(dir_tuple: tuple, f_entry: dict, mtime_override: int = 0):
+        node = _ensure_dir(dir_tuple)
+        fl = f_entry["fname"].lower()
+        if fl not in node["file_seen"]:
+            node["file_seen"].add(fl)
+            node["files"].append((f_entry, mtime_override or f_entry["added_at"]))
+
+    def _add_series_show(root_tuple: tuple, rec: dict, mtime_override: int = 0):
+        show_tuple = root_tuple + (rec["title_dir"],)
+        s_node = _ensure_dir(show_tuple)
+        if s_node["nfo"] is None and rec["matched"]:
+            s_node["nfo"] = rec["item"]
+        _add_file(show_tuple + (rec["season_dir"],), rec, mtime_override=mtime_override)
+        for sub_e in rec["subs"]:
+            _add_file(show_tuple + (rec["season_dir"],), sub_e, mtime_override=mtime_override)
+
+    def _add_movie_flat(dir_tuple: tuple, rec: dict, mtime_override: int = 0):
+        _add_file(dir_tuple, rec, mtime_override=mtime_override)
+        for sub_e in rec["subs"]:
+            _add_file(dir_tuple, sub_e, mtime_override=mtime_override)
+
+    _ensure_dir(())
+    all_recs = []
+
+    for item in store.iter_video_items(batch_size=1000):
+        prov = str(item.get("provider") or "telegram").lower()
+        is_gd = (prov == "gdrive")
+        if is_gd and not gd_en:
+            continue
+        iid = str(item["id"])
+        mtype = str(item.get("media_type") or "movie").lower()
+        is_ani_mov = bool(item.get("is_anime_movie"))
+        is_mov = (mtype == "movie") or is_ani_mov
+
+        title = _v_dav_clean_label(item.get("title") or item.get("clean_title") or "Untitled")
+        yr = int(item.get("year") or 0)
+        title_dir = f"{title} ({yr})" if yr else title
+        raw_fn = str(item.get("fileName") or f"{iid}.mkv")
+        ext = raw_fn.rsplit(".", 1)[-1].lower() if "." in raw_fn else "mkv"
+        if ext not in VIDEO_FILE_EXTS:
+            ext = "mkv"
+
+        res = str(item.get("resolution") or "").strip()
+        hdr = str(item.get("hdr") or "").strip()
+        rip = str(item.get("rip") or "").strip()
+        tech = " ".join(x for x in [res if res and res != "SD" else "", hdr, rip] if x)
+        prov_tag = "GDrive" if is_gd else "TG"
+
+        s_num = int(item.get("season") or 1) if not is_mov else 0
+        e1 = int(item.get("episode") or 1) if not is_mov else 0
+        e2 = int(item.get("episode_end") or 0) if not is_mov else 0
+
+        if is_mov:
+            seg = int(item.get("segment_part") or 0)
+            part_s = f" - Part {seg}" if seg else ""
+            stem = f"{title_dir}{part_s} - {tech} [{prov_tag}]" if tech else f"{title_dir}{part_s} [{prov_tag}]"
+        else:
+            se_s = f"S{s_num:02d}E{e1:02d}-E{e2:02d}" if (e2 and e2 > e1) else f"S{s_num:02d}E{e1:02d}"
+            stem = f"{title_dir} - {se_s} - {tech} [{prov_tag}]" if tech else f"{title_dir} - {se_s} [{prov_tag}]"
+
+        flat_name = f"{stem}.{ext}"
+        if flat_name.lower() in used_fnames:
+            sz_tag = _v_pretty_size(int(item.get("sizeBytes") or 0)).replace(" ", "")
+            cand = f"{stem} ({sz_tag}).{ext}"
+            flat_name = cand if cand.lower() not in used_fnames else f"{stem} ({iid[-4:]}).{ext}"
+        used_fnames.add(flat_name.lower())
+        fname_to_id[flat_name.lower()] = iid
+
+        # Attach matching sidecar subtitles using the exact video stem so Infuse auto-loads them
+        cid_l = str(item.get("canonical_id") or "").lower()
+        base_stem = flat_name.rsplit(".", 1)[0]
+        sub_entries = []
+        for idx_s, sd in enumerate(subs_by_key.get((cid_l, s_num, e1)) or []):
+            lcode = str(sd.get("lang_code") or "und").lower()
+            sext = str(sd.get("ext") or ".srt").lower()
+            sname = f"{base_stem}.{lcode}{sext}" if idx_s == 0 else f"{base_stem}.{lcode}.{idx_s + 1}{sext}"
+            if sname.lower() not in sub_to_id:
+                sub_to_id[sname.lower()] = str(sd["id"])
+                sub_entries.append({
+                    "is_sub": True, "id": str(sd["id"]), "fname": sname,
+                    "sizeBytes": 16384, "mimeType": "text/vtt" if sext == ".vtt" else "text/plain",
+                    "added_at": int(sd.get("added_at") or item.get("added_at") or 0),
+                })
+
+        try:
+            rating_f = float(item.get("rating") or 0.0)
+        except Exception:
+            rating_f = 0.0
+
+        rec = {
+            "is_sub": False, "id": iid, "fname": flat_name,
+            "sizeBytes": int(item.get("sizeBytes") or 0),
+            "mimeType": item.get("mimeType") or VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
+            "added_at": int(item.get("added_at") or item.get("msg_id") or 0),
+            "mtype": mtype, "is_mov": is_mov, "is_ani_mov": is_ani_mov, "is_gd": is_gd,
+            "title_dir": title_dir, "season_dir": f"Season {s_num:02d}" if not is_mov else "",
+            "src_dir": _v_dav_clean_label(item.get("sourceFolder") or ("GDrive" if is_gd else "Telegram")),
+            "imdb_id": str(item.get("imdb_id") or "").lower(),
+            "year": yr, "rating": rating_f, "res": res, "hdr": hdr,
+            "genres": [g for g in (item.get("genres") or []) if g],
+            "network": str(item.get("network") or "").strip(),
+            "tags": _v_item_auto_tags(item),
+            "matched": bool(item.get("matched")),
+            "item": item, "subs": sub_entries,
+        }
+        all_recs.append(rec)
+
+        # 1. Global + Provider-Specific Primary Views
+        prov_root = ("03 - GDrive",) if is_gd else ("02 - Telegram",)
+        by_src_dir = prov_root + ("06 - By Account" if is_gd else "06 - By Channel", rec["src_dir"])
+
+        if is_mov:
+            cat_sub = "04 - Anime Movies" if is_ani_mov else "01 - Movies"
+            _add_movie_flat(("01 - Global", cat_sub), rec)
+            _add_movie_flat(prov_root + (cat_sub,), rec)
+            _add_movie_flat(by_src_dir, rec)
+            if res == "2160p" or bool(hdr):
+                _add_movie_flat(("01 - Global", "10 - 4K UHD & HDR"), rec)
+        else:
+            cat_sub = "03 - Anime" if mtype == "anime" else ("05 - Asian Dramas" if mtype == "asian_drama" else "02 - Series")
+            _add_series_show(("01 - Global", cat_sub), rec)
+            _add_series_show(prov_root + (cat_sub,), rec)
+            _add_series_show(by_src_dir, rec)
+
+        # 2. Smart IMDb Popular (uses synthetic descending mtime so Infuse 'Sort by Date' = exact IMDb rank)
+        now_ts = int(time.time())
+        if is_mov and rec["imdb_id"] in pop_m:
+            rank_ts = now_ts - int(pop_m[rec["imdb_id"]]) * 60
+            _add_movie_flat(("01 - Global", "06 - Popular on IMDb", "01 - Movies"), rec, mtime_override=rank_ts)
+        elif not is_mov and rec["imdb_id"] in pop_s:
+            rank_ts = now_ts - int(pop_s[rec["imdb_id"]]) * 60
+            _add_series_show(("01 - Global", "06 - Popular on IMDb", "02 - Series"), rec, mtime_override=rank_ts)
+
+        # 3. Top Rated IMDb (7.5+ or in Cinemeta imdbRating)
+        if is_mov and (rating_f >= 7.5 or rec["imdb_id"] in top_m):
+            rate_ts = now_ts - max(0, int((10.0 - rating_f) * 3600))
+            _add_movie_flat(("01 - Global", "07 - Top Rated IMDb", "01 - Movies"), rec, mtime_override=rate_ts)
+        elif not is_mov and (rating_f >= 7.5 or rec["imdb_id"] in top_s):
+            rate_ts = now_ts - max(0, int((10.0 - rating_f) * 3600))
+            _add_series_show(("01 - Global", "07 - Top Rated IMDb", "02 - Series"), rec, mtime_override=rate_ts)
+
+        # 4. Latest Releases (current & previous year)
+        if yr >= cur_year - 1:
+            if is_mov:
+                _add_movie_flat(("01 - Global", "08 - Latest Releases", "01 - Movies"), rec)
+            else:
+                _add_series_show(("01 - Global", "08 - Latest Releases", "02 - Series"), rec)
+
+        # 5. Languages & Regions, Genres, OTT Networks (movies flat + series folders directly inside)
+        for tkey, rlabel in _V_DAV_REGION_LABELS.items():
+            if tkey in rec["tags"]:
+                if is_mov:
+                    _add_movie_flat(("01 - Global", "11 - Languages & Regions", rlabel), rec)
+                else:
+                    _add_series_show(("01 - Global", "11 - Languages & Regions", rlabel), rec)
+
+        for g in rec["genres"][:3]:
+            g_clean = _v_dav_clean_label(g)
+            if is_mov:
+                _add_movie_flat(("01 - Global", "12 - Genres", g_clean), rec)
+            else:
+                _add_series_show(("01 - Global", "12 - Genres", g_clean), rec)
+
+        if rec["network"]:
+            n_clean = _v_dav_clean_label(rec["network"])
+            if is_mov:
+                _add_movie_flat(("01 - Global", "13 - OTT Networks", n_clean), rec)
+            else:
+                _add_series_show(("01 - Global", "13 - OTT Networks", n_clean), rec)
+
+    # 6. Recently Added (flat latest 150 items across TG + GDrive)
+    for rec in sorted(all_recs, key=lambda r: r["added_at"], reverse=True)[:150]:
+        _add_file(("01 - Global", "09 - Recently Added"), rec, mtime_override=rec["added_at"])
+
+    # 7. Merge loose HTTP Index movies flat into 01 - Global/01 - Movies & advertise 04 - HTTP Index
+    if hi_en and "http_index_dav_loose_movies" in globals():
+        _ensure_dir(("04 - HTTP Index",))
+        for hrec in http_index_dav_loose_movies():
+            hf = {
+                "is_sub": False, "is_http": True, "id": f"hi_{hashlib.md5(hrec['url'].encode()).hexdigest()[:10]}",
+                "fname": hrec["display_name"], "sizeBytes": hrec["size_bytes"],
+                "mimeType": hrec["mime"], "added_at": int(time.time()),
+            }
+            _add_file(("01 - Global", "01 - Movies"), hf)
+            if hrec.get("resolution") == "2160p" or hrec.get("hdr"):
+                _add_file(("01 - Global", "10 - 4K UHD & HDR"), hf)
+
+    # Strip temporary file_seen sets to keep RAM minimal
+    for node in tree.values():
+        node.pop("file_seen", None)
+
+    built = {"ck": ck, "tree": tree, "fname_to_id": fname_to_id, "sub_to_id": sub_to_id}
+    _V_DAV_INDEX_CACHE["idx"] = built
+    return built
+
+
+async def _v_webdav_handler(request):
+    method = request.method.upper()
+    if method == "OPTIONS":
+        return web.Response(status=200, headers=_v_cors_headers({"DAV": "1, 2", "MS-Author-Via": "DAV", "Allow": "OPTIONS, GET, HEAD, PROPFIND"}))
+    if _video_is_rate_limited(request):
+        return web.Response(status=429, text="Too Many Requests", headers=_v_cors_headers({"Retry-After": "60"}))
+    if not _video_check_webdav_auth(request):
+        _video_note_auth_result(request, False)
+        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers({"WWW-Authenticate": 'Basic realm="DestinyStremio WebDAV"'}))
+    _video_note_auth_result(request, True)
+
+    _v_ensure_imdb_lists_bg()
+    secret = request.match_info.get("secret", "")
+    base_prefix = f"/stremio/{secret}/dav" if secret else "/stremio/dav"
+    subpath = unquote(request.match_info.get("subpath", "")).strip("/")
+    segs_lower = [s.strip().lower() for s in subpath.split("/") if s] if subpath else []
+    depth = request.headers.get("Depth", "1")
+
+    # 1. Delegate /stremio/dav/04 - HTTP Index/... to the lazy HTTP Index WebDAV adapter (0% VPS BW)
+    if segs_lower and segs_lower[0] == "04 - http index" and "http_index_dav_list_dir" in globals():
+        rel_hi = segs_lower[1:]
+        if method == "PROPFIND":
+            ctuple, cdirs, cfiles = await http_index_dav_list_dir(rel_hi)
+            if ctuple is None:
+                # Could be a PROPFIND on a single HTTP file
+                if rel_hi and "http_index_dav_handle_file" in globals():
+                    f_rec = _HI_DAV_FILE_CACHE.get(rel_hi[-1]) if "_HI_DAV_FILE_CACHE" in globals() else None
+                    if f_rec:
+                        xml_s = (
+                            '<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n'
+                            + _v_dav_file_xml(_v_dav_href(base_prefix, *subpath.split("/")), f_rec["display_name"], f_rec)
+                            + "</D:multistatus>"
+                        )
+                        resp = web.Response(status=207, text=xml_s, content_type="application/xml", charset="utf-8", headers=_v_cors_headers({"DAV": "1, 2"}))
+                        resp.enable_compression()
+                        return resp
+                return web.Response(status=404, text="Not found", headers=_v_cors_headers())
+            full_t = ("04 - HTTP Index",) + ctuple
+            parts = [
+                '<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n',
+                _v_dav_col_xml(_v_dav_href(base_prefix, *full_t, is_dir=True), full_t[-1]),
+            ]
+            if depth != "0":
+                for dname in sorted(cdirs or [], key=str.lower):
+                    parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *full_t, dname, is_dir=True), dname))
+                for frec in sorted(cfiles or [], key=lambda x: x["display_name"].lower()):
+                    parts.append(_v_dav_file_xml(_v_dav_href(base_prefix, *full_t, frec["display_name"]), frec["display_name"], frec))
+            parts.append("</D:multistatus>")
+            resp = web.Response(status=207, text="".join(parts), content_type="application/xml", charset="utf-8", headers=_v_cors_headers({"DAV": "1, 2"}))
+            resp.enable_compression()
+            return resp
+        if method in ("GET", "HEAD"):
+            if not rel_hi:
+                return web.Response(status=200, text="" if method == "HEAD" else "HTTP Index WebDAV active.", headers=_v_cors_headers())
+            res_hi = await http_index_dav_handle_file(rel_hi, request)
+            if res_hi is not None:
+                return res_hi
+            return web.Response(status=404, text="File not found", headers=_v_cors_headers())
+
+    # 2. Unified Global + Telegram + GDrive Flat-Movie Catalog Tree
+    dav_idx = await asyncio.to_thread(_v_build_dav_catalog_index)
+    tree = dav_idx["tree"]
+
+    if method == "PROPFIND":
+        def _build_xml():
+            is_inf = (depth.lower() == "infinity")
+            parts = ['<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n']
+            low_key = tuple(segs_lower)
+
+            def _resolve_canonical_tuple(lk: tuple):
+                cur = ()
+                out_t = []
+                for s in lk:
+                    nd = tree.get(cur)
+                    if not nd or s not in nd["dirs"]:
+                        return None
+                    out_t.append(nd["dirs"][s])
+                    cur = cur + (s,)
+                return tuple(out_t)
+
+            def _emit_node(lk: tuple, canon_t: tuple, recursive: bool):
+                nd = tree.get(lk)
+                if not nd:
+                    return
+                if nd["nfo"] is not None:
+                    nfo_b = _v_build_nfo_bytes(nd["nfo"])
+                    parts.append(
+                        f"  <D:response><D:href>{_v_dav_href(base_prefix, *canon_t, 'tvshow.nfo')}</D:href><D:propstat><D:prop>"
+                        f"<D:resourcetype/><D:displayname>tvshow.nfo</D:displayname>"
+                        f"<D:getcontentlength>{len(nfo_b)}</D:getcontentlength>"
+                        f"<D:getcontenttype>text/xml; charset=utf-8</D:getcontenttype>"
+                        f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
+                    )
+                for dl, ddisp in sorted(nd["dirs"].items(), key=lambda kv: kv[0]):
+                    nxt_t = canon_t + (ddisp,)
+                    parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *nxt_t, is_dir=True), ddisp))
+                    if recursive and dl != "04 - http index":
+                        _emit_node(lk + (dl,), nxt_t, True)
+                is_ordered_view = (len(lk) >= 2 and lk[1] in ("06 - popular on imdb", "07 - top rated imdb", "09 - recently added"))
+                files_sorted = (
+                    sorted(nd["files"], key=lambda x: -int(x[1] or 0))
+                    if is_ordered_view
+                    else sorted(nd["files"], key=lambda x: x[0]["fname"].lower())
+                )
+                for f_entry, mtime_ts in files_sorted:
+                    parts.append(_v_dav_file_xml(_v_dav_href(base_prefix, *canon_t, f_entry["fname"]), f_entry["fname"], f_entry, mtime_ts=mtime_ts))
+
+            if low_key in tree:
+                canon_t = _resolve_canonical_tuple(low_key) if low_key else ()
+                parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *canon_t, is_dir=True), canon_t[-1] if canon_t else "DestinyCinema Library"))
+                if depth != "0":
+                    _emit_node(low_key, canon_t, is_inf)
+                parts.append("</D:multistatus>")
+                return 207, "".join(parts)
+
+            # Single-file PROPFIND lookup
+            if low_key:
+                parent_k, fn_l = low_key[:-1], low_key[-1]
+                p_node = tree.get(parent_k)
+                if p_node:
+                    canon_p = _resolve_canonical_tuple(parent_k) if parent_k else ()
+                    if fn_l == "tvshow.nfo" and p_node["nfo"] is not None:
+                        nfo_b = _v_build_nfo_bytes(p_node["nfo"])
+                        parts.append(
+                            f"  <D:response><D:href>{_v_dav_href(base_prefix, *canon_p, 'tvshow.nfo')}</D:href><D:propstat><D:prop>"
+                            f"<D:resourcetype/><D:displayname>tvshow.nfo</D:displayname>"
+                            f"<D:getcontentlength>{len(nfo_b)}</D:getcontentlength>"
+                            f"<D:getcontenttype>text/xml; charset=utf-8</D:getcontenttype>"
+                            f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
+                        )
+                        parts.append("</D:multistatus>")
+                        return 207, "".join(parts)
+                    for f_entry, mtime_ts in p_node["files"]:
+                        if f_entry["fname"].lower() == fn_l:
+                            parts.append(_v_dav_file_xml(_v_dav_href(base_prefix, *canon_p, f_entry["fname"]), f_entry["fname"], f_entry, mtime_ts=mtime_ts))
+                            parts.append("</D:multistatus>")
+                            return 207, "".join(parts)
+            return 404, "Not found"
+
+        status_code, xml_body = await asyncio.to_thread(_build_xml)
+        if status_code == 404:
+            return web.Response(status=404, text=xml_body, headers=_v_cors_headers())
+        resp = web.Response(status=207, text=xml_body, content_type="application/xml", charset="utf-8", headers=_v_cors_headers({"DAV": "1, 2"}))
+        resp.enable_compression()
+        return resp
+
+    if method in ("GET", "HEAD"):
+        if not segs_lower:
+            tot = (await asyncio.to_thread(_video_store().count_video))[0]
+            return web.Response(status=200, text="" if method == "HEAD" else f"DestinyCinema WebDAV active ({tot} videos).", headers=_v_cors_headers())
+
+        fn_l = segs_lower[-1]
+        # 1. tvshow.nfo inside a series folder
+        if fn_l == "tvshow.nfo":
+            p_node = tree.get(tuple(segs_lower[:-1]))
+            if p_node and p_node["nfo"] is not None:
+                nfo_b = _v_build_nfo_bytes(p_node["nfo"])
+                return web.Response(
+                    body=b"" if method == "HEAD" else nfo_b,
+                    headers=_v_cors_headers({"Content-Type": "text/xml; charset=utf-8", "Content-Length": str(len(nfo_b))}),
+                )
+
+        # 2. Sidecar subtitle (.srt / .vtt / .ass)
+        sid = dav_idx["sub_to_id"].get(fn_l)
+        if sid:
+            sub, raw_b, st = await _v_fetch_subtitle_bytes(sid)
+            if st != 200:
+                return web.Response(status=st, text="Subtitle unavailable", headers=_v_cors_headers())
+            ext = (sub.get("ext") or ".srt").lower()
+            ctype = "text/vtt; charset=utf-8" if ext == ".vtt" else "text/plain; charset=utf-8"
+            return web.Response(
+                body=b"" if method == "HEAD" else raw_b,
+                headers=_v_cors_headers({"Content-Type": ctype, "Content-Length": str(len(raw_b)), "Cache-Control": "public, max-age=86400"}),
+            )
+
+        # 3. Video item (TG / GDrive) — O(1) lookup, fallback to legacy SQLite path
+        iid = dav_idx["fname_to_id"].get(fn_l)
+        if not iid:
+            iid = await asyncio.to_thread(_video_store().video_dav_resolve_item_id, segs_lower)
+        if iid:
+            return await _v_stream_video(iid, request)
+
+        # 4. Loose HTTP Index movie inside 01 - Global
+        if "http_index_dav_handle_file" in globals():
+            res_hi = await http_index_dav_handle_file([fn_l], request)
+            if res_hi is not None:
+                return res_hi
+
+        return web.Response(status=404, text="File not found", headers=_v_cors_headers())
+
+    return web.Response(status=405, text="Method Not Allowed", headers=_v_cors_headers({"Allow": "OPTIONS, GET, HEAD, PROPFIND"}))
 
 def _v_build_nfo_bytes(item: dict) -> bytes:
     is_mov = (item.get("media_type") == "movie") or bool(item.get("is_anime_movie"))
