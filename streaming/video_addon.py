@@ -641,11 +641,13 @@ _RE_SE_PATTERNS = [
     re.compile(r"\bSeason[\s._-]*(\d{1,2})[\s._-]*(?:Episode|Ep)[\s._-]*(\d{1,3})\b", re.I),
 ]
 _RE_EP_ONLY_PATTERNS = [
-    re.compile(r"\b(?:Episode|Ep)[\s._-]*(\d{1,4})\b", re.I),
-    re.compile(r"\bE(\d{2,3})\b"),
-    re.compile(r"(?:^|\s)-\s*(\d{2,4})(?:\s|\[|\(|v\d|\.)", re.I),
+    re.compile(r"\b(?:Episode|Ep)[\s._-]*0*(\d{1,4})\b", re.I),
+    re.compile(r"\bE0*(\d{1,4})\b", re.I),
+    re.compile(r"(?:^|\s)-\s*0*(\d{1,4})(?=$|\s|\[|\(|v\d|\.)", re.I),
 ]
 _RE_SEASON_ONLY = re.compile(r"\b(?:Season|S)[\s._-]*(\d{1,2})\b", re.I)
+_RE_SEASON_PACK_ONLY = re.compile(r"\b(?:Season[\s._-]*0*(\d{1,2})|S0*(\d{1,2}))(?=$|[\s._\-\[\(])", re.I)
+_RE_BARE_RES = re.compile(r"(?<=\s)(2160|1440|1080|720|576|480|360)(?=$|\s|[\[\(\-_])")
 _RE_YEAR = re.compile(r"(?:^|[\s.(_\[-])((?:19[3-9]\d|20[0-3]\d))(?=$|[\s.)_\]-])")
 _RE_ANIME_HINT = re.compile(
     r"\b(subsplease|erai[-\s]?raws|horriblesubs|judas|ember|asw|nyaa|dkb|varyg|mtbb|commie|anime|hi10p|ova|ona|donghua)\b",
@@ -656,14 +658,16 @@ _RE_ASIAN_DRAMA_HINT = re.compile(
     re.I,
 )
 _RE_TECH_CUT = re.compile(
-    r"\b(2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd|"
-    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|dvd9|dvd5|bd25|bd50|bdmv|untouched|hdtv|hdcam|telesync|"
+    r"\b(2160p|216op|1440p|1080p|1o8op|720p|72op|576p|480p|360p|4k|uhd|"
+    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|dvd9|dvd5|bd25|bd50|bdmv|untouched|hdtv|camrip|hdcam|hdtc|hdts|telesync|"
+    r"nf|amzn|atvp|dsnp|jhs|hmax|zee5|sliv|"
     r"x265|h\.?265|hevc|x264|h\.?264|avc|av1|vp9|10bit|8bit|hi10p|ddp?[ .\-_]?(?:7\.1|5\.1|2\.0))\b",
     re.I,
 )
 _RE_NOISE_CUT = re.compile(
-    r"\b(2160p|1440p|1080p|720p|576p|480p|360p|4k|uhd|hdr10\+?|hdr|dv|dovi|dolby\s*vision|hlg|"
-    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|dvd9|dvd5|dvd|bd25|bd50|bdmv|untouched|hdtv|cam|hdcam|ts|telesync|"
+    r"\b(2160p|216op|1440p|1080p|1o8op|720p|72op|576p|480p|360p|4k|uhd|hdr10\+?|hdr|dv|dovi|dolby\s*vision|hlg|"
+    r"web[-\s]?dl|webrip|bluray|blu[-\s]?ray|bdrip|brrip|remux|hdrip|dvdrip|dvd9|dvd5|dvd|bd25|bd50|bdmv|untouched|hdtv|cam|camrip|hdcam|hdtc|hdts|ts|telesync|"
+    r"nf|amzn|atvp|dsnp|jhs|hmax|zee5|sliv|"
     r"x265|h\.?265|hevc|x264|h\.?264|avc|av1|vp9|10bit|8bit|hi10p|"
     r"atmos|truehd|dts[-\s]?hd|dts|ddp?[ .\-_]?(?:7\.1|5\.1|2\.0)|ddp|dd\+|eac3|ec3|ac3|aac|flac|opus|mp3|5\.1|7\.1|2\.0|"
     r"dual\s*audio|multi\s*audio|esub|msub|hcsub|uncut|unrated|extended|director'?s\s*cut|imax|proper|repack|"
@@ -926,8 +930,8 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
     stem = _V_STRIP_EXT_RE.sub("", raw_name)
     combined = f"{stem} {caption or ''}"
 
-    # Detect standalone segmented parts (.part001.mkv, CD1.mkv) — NEVER byte-stitched!
-    seg_m = _V_SEGMENT_PART_RE.search(raw_name)
+    # Detect standalone segmented parts (.part001.mkv, CD1.mkv, or "Part 01" in caption) — NEVER byte-stitched!
+    seg_m = _V_SEGMENT_PART_RE.search(raw_name) or _V_SEGMENT_PART_RE.search(caption or "")
     segment_part = int(seg_m.group(1)) if seg_m else None
 
     # Iteratively strip leading @handles, site domains (any TLD), [Group] tags, and part001 markers
@@ -970,6 +974,11 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
                         season = int(sm.group(1)) if sm else 1
                         cut_pos = min(cut_pos, m.start())
                         break
+        if season is None and episode is None:
+            sm_pack = _RE_SEASON_PACK_ONLY.search(clean)
+            if sm_pack and sm_pack.start() > 1:
+                season = int(sm_pack.group(1) or sm_pack.group(2))
+                cut_pos = min(cut_pos, sm_pack.start())
 
     se_cut_pos = cut_pos
     year = None
@@ -994,6 +1003,9 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
     nm = noise_rx.search(clean[:cut_pos])
     if nm and nm.start() > 1:
         cut_pos = min(cut_pos, nm.start())
+    bm = _RE_BARE_RES.search(clean[:cut_pos])
+    if bm and bm.start() > 1:
+        cut_pos = min(cut_pos, bm.start())
 
     title_part = clean[:cut_pos]
     title_part = re.sub(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】", " ", title_part)
@@ -1022,17 +1034,17 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
         episode = episode if episode is not None else 1
 
     low_c = combined.lower()
-    if re.search(r"\b(2160p|4k|uhd)\b", low_c) or height >= 1800 or width >= 3400:
+    if re.search(r"\b(2160p|216op|4k|uhd)\b", low_c) or re.search(r"(?<=\S[\s._-])2160(?=$|[\s._\-\[\(])", low_c) or height >= 1800 or width >= 3400:
         resolution = "2160p"
-    elif re.search(r"\b(1440p|2k)\b", low_c) or height >= 1300:
+    elif re.search(r"\b(1440p|2k)\b", low_c) or re.search(r"(?<=\S[\s._-])1440(?=$|[\s._\-\[\(])", low_c) or height >= 1300:
         resolution = "1440p"
-    elif re.search(r"\b1080p\b", low_c) or height >= 900 or width >= 1700:
+    elif re.search(r"\b(1080p|1o8op|bd50|bd25|bdmv)\b", low_c) or re.search(r"(?<=\S[\s._-])1080(?=$|[\s._\-\[\(])", low_c) or height >= 900 or width >= 1700:
         resolution = "1080p"
-    elif re.search(r"\b720p\b", low_c) or height >= 600 or width >= 1100:
+    elif re.search(r"\b(720p|72op)\b", low_c) or re.search(r"(?<=\S[\s._-])720(?=$|[\s._\-\[\(])", low_c) or height >= 600 or width >= 1100:
         resolution = "720p"
-    elif re.search(r"\b(480p|576p)\b", low_c) or height >= 400:
+    elif re.search(r"\b(480p|576p|dvd9|dvd5)\b", low_c) or re.search(r"(?<=\S[\s._-])(?:480|576)(?=$|[\s._\-\[\(])", low_c) or height >= 400:
         resolution = "480p"
-    elif re.search(r"\b360p\b", low_c) or height >= 300:
+    elif re.search(r"\b360p\b", low_c) or re.search(r"(?<=\S[\s._-])360(?=$|[\s._\-\[\(])", low_c) or height >= 300:
         resolution = "360p"
     else:
         resolution = "SD"
@@ -2729,7 +2741,7 @@ def _v_parse_local_zip_hdr(buf):
     }
 
 
-async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0):
+async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0, diag: dict = None):
     import zlib
     entries = []
 
@@ -2789,24 +2801,43 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0):
     tail_len = min(262144, zip_size)
     tail_base = zip_size - tail_len
     tail = await zip_read(tail_base, tail_len)
+    if (not tail or tail.rfind(b"PK\x05\x06") < 0) and zip_size > tail_len:
+        tail_len = min(524288, zip_size)
+        tail_base = zip_size - tail_len
+        tail = await zip_read(tail_base, tail_len)
+
+    if diag is not None:
+        diag["tail_len"] = len(tail) if tail else 0
+
     if tail:
         eocd = tail.rfind(b"PK\x05\x06")
+        if diag is not None:
+            diag["eocd_ok"] = (eocd >= 0)
         if eocd >= 0 and eocd + 22 <= len(tail):
             cd_size = _v_u32(tail, eocd + 12)
             cd_offset = _v_u32(tail, eocd + 16)
-            z64loc = tail.rfind(b"PK\x06\x07")
+            z64loc = tail.rfind(b"PK\x06\x07", 0, eocd)
             if (cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF) and z64loc >= 0 and z64loc + 20 <= len(tail):
                 z64_off = _v_u64(tail, z64loc + 8)
                 rel = z64_off - tail_base
-                if 0 <= rel and rel + 56 <= len(tail) and tail[rel:rel + 4] == b"PK\x06\x06":
-                    cd_size = _v_u64(tail, rel + 40)
-                    cd_offset = _v_u64(tail, rel + 48)
+                z64_buf = tail[rel:rel + 56] if (0 <= rel and rel + 56 <= len(tail)) else await zip_read(z64_off, 56)
+                if len(z64_buf) >= 56 and z64_buf[:4] == b"PK\x06\x06":
+                    cd_size = _v_u64(z64_buf, 40)
+                    cd_offset = _v_u64(z64_buf, 48)
             rel_cd = cd_offset - tail_base
-            cd_buf = tail[rel_cd:rel_cd + cd_size] if (0 <= rel_cd < len(tail)) else (
-                await zip_read(cd_offset, min(cd_size, 1024 * 1024)) if cd_size > 0 else b""
-            )
+            if 0 <= rel_cd and rel_cd + cd_size <= len(tail):
+                cd_buf = tail[rel_cd:rel_cd + cd_size]
+            elif cd_size > 0 and cd_offset < zip_size:
+                cd_buf = await zip_read(cd_offset, min(cd_size, 4 * 1024 * 1024))
+            else:
+                cd_buf = b""
+
+            cd_candidates = []
+            cd_total, cd_methods, cd_enc, cd_samples = 0, set(), 0, []
             pos = 0
             while pos + 46 <= len(cd_buf) and cd_buf[pos:pos + 4] == b"PK\x01\x02":
+                cd_total += 1
+                flag = _v_u16(cd_buf, pos + 8)
                 method = _v_u16(cd_buf, pos + 10)
                 comp, uncomp = _v_u32(cd_buf, pos + 20), _v_u32(cd_buf, pos + 24)
                 nlen, elen, clen = _v_u16(cd_buf, pos + 28), _v_u16(cd_buf, pos + 30), _v_u16(cd_buf, pos + 32)
@@ -2816,33 +2847,67 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0):
                 if uncomp == 0xFFFFFFFF or comp == 0xFFFFFFFF or loc_off == 0xFFFFFFFF:
                     uncomp, comp, loc_off = _v_zip64_extra(extra, uncomp, comp, need_offset=True, offset=loc_off)
                 pos += 46 + nlen + elen + clen
+                if not name.endswith(("/", "\\")):
+                    cd_methods.add(method)
+                    if flag & 0x01:
+                        cd_enc += 1
+                    if len(cd_samples) < 4:
+                        cd_samples.append(f"{name.split('/')[-1][:36]}(m={method},sz={uncomp})")
                 phys_sz = uncomp if method == 0 else comp
-                if method in (0, 8) and uncomp > 0 and phys_sz > 0 and not name.endswith("/") and "__MACOSX/" not in name:
-                    base_f = name.split("/")[-1].split("\\")[-1]
-                    if base_f.startswith("._"):
-                        continue
-                    ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
-                    if ext in VIDEO_FILE_EXTS or (ext == "zip" and depth < 2):
-                        lh_buf = await zip_read(loc_off, min(4096, zip_size - loc_off))
-                        lh = _v_parse_local_zip_hdr(lh_buf)
-                        if lh:
-                            d_off = loc_off + lh["data_offset"]
-                            if d_off + phys_sz <= zip_size:
-                                if ext == "zip":
-                                    if method == 0:
-                                        await _unwrap_stored_nested_zip(d_off, uncomp)
-                                    else:
-                                        await _unwrap_deflated_nested_zip(d_off, comp, uncomp)
-                                else:
-                                    entries.append({
-                                        "name": name,
-                                        "base": base_f,
-                                        "ext": ext,
-                                        "data_offset": d_off,
-                                        "size": uncomp,
-                                        "method": method,
-                                        "comp_size": phys_sz,
-                                    })
+                if (flag & 0x01) or method not in (0, 8) or uncomp <= 0 or phys_sz <= 0:
+                    continue
+                if name.endswith(("/", "\\")) or "__MACOSX/" in name:
+                    continue
+                base_f = name.split("/")[-1].split("\\")[-1]
+                if not base_f or base_f.startswith("._"):
+                    continue
+                ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
+                if ext in VIDEO_FILE_EXTS or (ext == "zip" and depth < 2):
+                    cd_candidates.append((method, comp, uncomp, loc_off, name, base_f, ext, phys_sz))
+
+            if diag is not None:
+                diag.update({
+                    "cd_total": cd_total,
+                    "cd_candidates": len(cd_candidates),
+                    "methods": sorted(cd_methods),
+                    "encrypted": cd_enc,
+                    "samples": cd_samples,
+                })
+
+            lh_sem = asyncio.Semaphore(4)
+
+            async def _probe_cd(rec):
+                method, comp, uncomp, loc_off, name, base_f, ext, phys_sz = rec
+                async with lh_sem:
+                    lh_buf = await zip_read(loc_off, min(4096, zip_size - loc_off))
+                lh = _v_parse_local_zip_hdr(lh_buf)
+                if not lh:
+                    return None
+                d_off = loc_off + lh["data_offset"]
+                if d_off + phys_sz > zip_size:
+                    return None
+                return (method, comp, uncomp, d_off, name, base_f, ext, phys_sz)
+
+            probed = await asyncio.gather(*(_probe_cd(r) for r in cd_candidates))
+            for item_p in probed:
+                if not item_p:
+                    continue
+                method, comp, uncomp, d_off, name, base_f, ext, phys_sz = item_p
+                if ext == "zip":
+                    if method == 0:
+                        await _unwrap_stored_nested_zip(d_off, uncomp)
+                    else:
+                        await _unwrap_deflated_nested_zip(d_off, comp, uncomp)
+                else:
+                    entries.append({
+                        "name": name,
+                        "base": base_f,
+                        "ext": ext,
+                        "data_offset": d_off,
+                        "size": uncomp,
+                        "method": method,
+                        "comp_size": phys_sz,
+                    })
 
     if not entries:
         head = await zip_read(0, min(65536, zip_size))
@@ -3531,7 +3596,7 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
     _v_refine_media_type(item, source_category)
     return {k: v for k, v in item.items() if v is not None}
 
-async def _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallback_client):
+async def _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallback_client, cached_pool=None):
     if length <= 0 or off < 0 or not parts_map:
         return b""
     total_sz = int(parts_map[-1]["end"])
@@ -3539,7 +3604,9 @@ async def _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallbac
         return b""
     end = min(total_sz, off + length)
     buf = bytearray()
-    pool, _ = await _get_working_tg_pool(owner_id, chat_id, int(parts_map[0]["msg_id"]))
+    pool = cached_pool
+    if pool is None:
+        pool, _ = await _get_working_tg_pool(owner_id, chat_id, int(parts_map[0]["msg_id"]))
     primary = pool[0] if pool else fallback_client
     async with aclosing(
         parallel_stream_generator(primary, chat_id, parts_map, off, end - off, valid_pool=pool)
@@ -3549,6 +3616,174 @@ async def _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallbac
             if len(buf) >= length:
                 break
     return bytes(buf[:length])
+
+
+_V_ZIP_JUNK_CLIP_RE = re.compile(
+    r"(?:^|[\s._\-\[\(])(?:sample|trailer|teaser|preview|featurette|ncop\d*|nced\d*|creditless|opening|ending)(?:$|[\s._\-\]\).])",
+    re.I,
+)
+_V_ZIP_PACK_HINT_RE = re.compile(
+    r"\b(?:S0*\d{1,2}(?:\s*[-–~]\s*S?0*\d{1,2})?|Season[\s._-]*0*\d{1,2}|Complete[\s._-]*Series|All[\s._-]*Seasons|E0*\d{1,3}[\s._-]*[-–~][\s._-]*E?0*\d{1,3})\b",
+    re.I,
+)
+
+
+def _v_extract_inner_se(base_file: str, inner_path: str = "", is_multi_pack: bool = False) -> tuple:
+    """Extracts (season, episode, episode_end) from an inner ZIP filename + parent subfolder path."""
+    rel = _v_decode_percent(inner_path or base_file).replace("\\", "/")
+    inner_dir = rel.rsplit("/", 1)[0] if "/" in rel else ""
+    clean = re.sub(r"[._]+", " ", _V_STRIP_EXT_RE.sub("", _v_decode_percent(base_file))).strip()
+
+    s_num, ep1, ep2 = None, None, None
+    comb = _v_parse_combined_episodes(clean)
+    if comb:
+        s_num, ep1, ep2 = comb["season"], comb["start"], comb["end"]
+    else:
+        for pat in _RE_SE_PATTERNS:
+            m = pat.search(clean)
+            if m:
+                s_num, ep1 = int(m.group(1)), int(m.group(2))
+                break
+        if ep1 is None:
+            for pat in _RE_EP_ONLY_PATTERNS:
+                m = pat.search(clean)
+                if m and not (1930 <= int(m.group(1)) <= 2035):
+                    ep1 = int(m.group(1))
+                    sm = _RE_SEASON_ONLY.search(clean[:m.start()])
+                    if sm:
+                        s_num = int(sm.group(1))
+                    break
+        if ep1 is None and is_multi_pack:
+            m_num = re.match(r"^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,4})(?=$|[\s._\-])", clean, re.I)
+            if not m_num:
+                no_br = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", clean).strip()
+                m_num = re.search(r"(?:^|\s)0*(\d{1,3})$", no_br)
+            if m_num:
+                val = int(m_num.group(1))
+                if 1 <= val <= 2000 and val not in (360, 480, 576, 720, 1080, 1440, 2160) and not (1930 <= val <= 2035):
+                    ep1 = val
+
+    if s_num is None and inner_dir:
+        m_ds = _RE_SEASON_PACK_ONLY.search(re.sub(r"[._/]+", " ", inner_dir))
+        if m_ds:
+            s_num = int(m_ds.group(1) or m_ds.group(2))
+    return s_num, ep1, ep2
+
+
+def _v_plan_zip_entries(
+    zip_name: str,
+    entries: list,
+    caption: str = "",
+    source_category: str = "auto",
+    folder_season=None,
+    width: int = 0,
+    height: int = 0,
+) -> tuple:
+    """
+    Inspects the WHOLE ZIP archive before tagging anything:
+      - Filters sample/trailer/NCOP/NCED junk clips when real videos exist
+      - Distinguishes 'series_pack' vs 'multi_movie' (trilogy packs) vs 'single'
+      - Respects explicit category locks (anime/series/asian_drama/movie), overriding
+        'movie' -> 'auto' ONLY when the archive is unmistakably a multi-episode season pack.
+    Returns (pack_kind, eff_cat, planned_list_of_(entry, parsed_dict, meta_group_key)).
+    """
+    if not entries:
+        return "single", source_category, []
+
+    non_junk = [e for e in entries if not _V_ZIP_JUNK_CLIP_RE.search(str(e.get("base") or e.get("fileName") or ""))]
+    work = non_junk if non_junk else list(entries)
+    work.sort(key=lambda x: str(x.get("name") or x.get("inner_path") or x.get("base") or x.get("fileName") or "").lower())
+
+    n_files = len(work)
+    cat_low = (source_category or "auto").lower()
+    zip_clean_sp = re.sub(r"[._]+", " ", _v_decode_percent(zip_name or ""))
+    zip_sm = _RE_SEASON_PACK_ONLY.search(zip_clean_sp)
+    zip_season = int(zip_sm.group(1) or zip_sm.group(2)) if zip_sm else folder_season
+    zip_has_pack_hint = bool(_V_ZIP_PACK_HINT_RE.search(zip_clean_sp))
+
+    # Pass 1: probe every inner file's season/episode markers
+    se_probes = []
+    ep_hits = 0
+    for e in work:
+        bf = _v_decode_percent(e.get("base") or e.get("fileName") or "")
+        ip = _v_decode_percent(e.get("name") or e.get("inner_path") or bf)
+        s_n, e1, e2 = _v_extract_inner_se(bf, ip, is_multi_pack=(n_files >= 2))
+        if e1 is not None or s_n is not None:
+            ep_hits += 1
+        se_probes.append((bf, ip, s_n, e1, e2))
+
+    # Pass 2: classify whole archive
+    if n_files == 1 and not zip_has_pack_hint and ep_hits == 0:
+        pack_kind = "single"
+    elif (
+        zip_has_pack_hint
+        or ep_hits >= max(1, (n_files + 1) // 2)
+        or (n_files >= 2 and cat_low in ("series", "anime", "asian_drama"))
+    ):
+        pack_kind = "series_pack"
+    elif n_files >= 2:
+        pack_kind = "multi_movie"
+    else:
+        pack_kind = "single"
+
+    # Respect user category lock; only override "movie" when archive is clearly a season/series pack
+    eff_cat = "auto" if (pack_kind == "series_pack" and cat_low == "movie") else cat_low
+    parsed_zip = _video_parse_release_info(zip_name, caption=caption, source_category=eff_cat, width=width, height=height)
+    zip_score = _v_score_parsed_candidate(parsed_zip, zip_name, is_caption=True)
+
+    planned = []
+    for idx, (e, (bf, ip, inner_s, inner_e1, inner_e2)) in enumerate(zip(work, se_probes)):
+        inner_dir = ip.replace("\\", "/").rsplit("/", 1)[0] if "/" in ip.replace("\\", "/") else ""
+        full_cap = f"{zip_name}\n{inner_dir}\n{caption}".strip()
+        parsed_fn = _video_parse_release_info(bf, caption=full_cap, source_category=eff_cat, width=width, height=height)
+        fn_score = _v_score_parsed_candidate(parsed_fn, bf, is_caption=False)
+
+        if pack_kind == "multi_movie":
+            parsed = dict(parsed_fn)
+            if parsed.get("year") is None and parsed_zip.get("year") is not None:
+                parsed["year"] = parsed_zip["year"]
+            meta_key = ("movie", _v_normalize_title(parsed["clean_title"]), parsed.get("year") or 0, idx)
+        elif pack_kind == "series_pack":
+            # Inherit show title from ZIP name when it scores >= inner filename (e.g. "Blue.Box.S01...zip" + "01.mkv")
+            if zip_score >= fn_score and zip_score > 0:
+                parsed = dict(parsed_zip)
+                for tk in ("resolution", "hdr", "visual_tags", "vcodec", "audio", "audio_tags", "audio_channels", "rip", "languages", "network", "subbed"):
+                    if parsed_fn.get(tk) and (not parsed.get(tk) or (tk == "resolution" and parsed.get(tk) == "SD")):
+                        parsed[tk] = parsed_fn[tk]
+            else:
+                parsed = dict(parsed_fn)
+                if parsed.get("year") is None and parsed_zip.get("year") is not None:
+                    parsed["year"] = parsed_zip["year"]
+
+            eff_season = inner_s or parsed_fn.get("season") or zip_season or parsed_zip.get("season") or 1
+            eff_ep = inner_e1 if inner_e1 is not None else (parsed_fn.get("episode") or (idx + 1))
+            parsed["season"] = eff_season
+            parsed["episode"] = eff_ep
+            parsed["episode_end"] = inner_e2
+            if parsed.get("media_type") == "movie":
+                parsed["media_type"] = "series"
+            parsed["is_anime_movie"] = False
+            meta_key = ("series", _v_normalize_title(parsed["clean_title"]), parsed.get("year") or 0, eff_season, parsed["media_type"])
+        else:
+            if zip_score > fn_score:
+                parsed = dict(parsed_zip)
+                for tk in ("resolution", "hdr", "visual_tags", "vcodec", "audio", "audio_tags", "audio_channels", "rip", "languages", "network", "subbed"):
+                    if parsed_fn.get(tk) and (not parsed.get(tk) or (tk == "resolution" and parsed.get(tk) == "SD")):
+                        parsed[tk] = parsed_fn[tk]
+                if inner_e1 is not None:
+                    parsed["season"] = inner_s or zip_season or 1
+                    parsed["episode"] = inner_e1
+                    parsed["episode_end"] = inner_e2
+            else:
+                parsed = dict(parsed_fn)
+                if parsed.get("year") is None and parsed_zip.get("year") is not None:
+                    parsed["year"] = parsed_zip["year"]
+            meta_key = ("single", _v_normalize_title(parsed["clean_title"]), parsed.get("year") or 0, parsed["media_type"])
+
+        planned.append((e, parsed, meta_key))
+
+    return pack_kind, eff_cat, planned
+
 
 async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto"):
     if not _v_is_zip_message(msg):
@@ -3570,9 +3805,23 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
         parts_map = [{"msg_id": anchor_msg_id, "start": 0, "end": first_size, "size": first_size}]
         total_zip_size = first_size
 
-    async def zip_read(off, length):
-        return await _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallback_client)
+    cached_pool, _ = await _get_working_tg_pool(owner_id, chat_id, int(parts_map[0]["msg_id"]))
 
+    async def zip_read(off, length):
+        for _att in range(2):
+            try:
+                buf = await _v_read_parts_range(
+                    owner_id, chat_id, parts_map, off, length, fallback_client, cached_pool=cached_pool
+                )
+                if buf or _att == 1:
+                    return buf
+            except Exception:
+                if _att == 1:
+                    return b""
+            await asyncio.sleep(0.4)
+        return b""
+
+    zdiag = {}
     magic = await zip_read(0, 4)
     if not magic.startswith(b"PK"):
         iso_sig = await zip_read(0x8000, 6) if total_zip_size > 0x8006 else b""
@@ -3583,22 +3832,26 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             logger.warning(f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s)): bad magic={magic!r}")
             return []
     else:
-        entries = await _v_resolve_zip64_entries(zip_read, total_zip_size)
+        entries = await _v_resolve_zip64_entries(zip_read, total_zip_size, diag=zdiag)
     if not entries:
         head_dbg = await zip_read(0, 64)
         lh_dbg = _v_parse_local_zip_hdr(head_dbg)
         logger.warning(
             f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s), total={_v_pretty_size(total_zip_size)}): "
-            f"no streamable STORED/DEFLATE video entry (local_hdr={lh_dbg})"
+            f"no streamable STORED/DEFLATE video entry (diag={zdiag}, local_hdr={lh_dbg})"
         )
         return []
 
     caption = msg.caption or msg.text or ""
     skey = source_key or _v_make_source_key(chat_id, topic_id)
     is_split = len(parts_map) > 1
+    pack_kind, eff_cat, planned = _v_plan_zip_entries(
+        zip_name, entries, caption=caption, source_category=source_category
+    )
+    pack_meta_cache = {}
     results = []
 
-    for idx, e in enumerate(entries):
+    for idx, (e, parsed, meta_key) in enumerate(planned):
         if VIDEO_STATE["stop_requested"]:
             break
         iid = _v_make_item_id(chat_id, anchor_msg_id, zip_idx=idx)
@@ -3631,39 +3884,30 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             prev
             and int(prev.get("split_parts_count") or 1) >= len(parts_map)
             and prev.get("matched")
+            and not (pack_kind == "series_pack" and prev.get("media_type") == "movie")
             and not (str(prev.get("fileName") or "").lower().endswith(".iso") and ext != "iso")
             and not (iso_slices and not prev.get("iso_slices"))
             and int(prev.get("sizeBytes") or 0) >= entry_size
+            and not (prev.get("resolution") == "SD" and parsed.get("resolution") not in (None, "", "SD"))
         ):
+            kept = dict(prev)
+            kept["_unchanged"] = True
+            results.append(kept)
             continue
 
-        VIDEO_STATE["current_item"] = f"#{anchor_msg_id} [ZIP] • {base_file[:50]}"
-        zip_cap_full = f"{zip_name}\n{caption}".strip()
-        parsed_fn = _video_parse_release_info(base_file, caption=zip_cap_full, source_category=source_category)
-        parsed_zip = _video_parse_release_info(zip_name, caption=caption, source_category=source_category)
-        if _v_score_parsed_candidate(parsed_zip, zip_name, is_caption=True) > _v_score_parsed_candidate(parsed_fn, base_file, is_caption=False):
-            parsed = dict(parsed_zip)
-            if parsed.get("season") is None and parsed.get("episode") is None and (
-                parsed_fn.get("season") is not None or parsed_fn.get("episode") is not None
-            ):
-                parsed["season"] = parsed_fn["season"]
-                parsed["episode"] = parsed_fn["episode"]
-                parsed["episode_end"] = parsed_fn["episode_end"]
-                if (source_category or "auto").lower() == "auto" and parsed.get("media_type") == "movie":
-                    parsed["media_type"] = parsed_fn["media_type"]
-                    parsed["is_anime_movie"] = parsed_fn.get("is_anime_movie", False)
-        else:
-            parsed = dict(parsed_fn)
-            if parsed.get("year") is None and parsed_zip.get("year") is not None:
-                parsed["year"] = parsed_zip["year"]
+        VIDEO_STATE["current_item"] = f"#{anchor_msg_id} [ZIP {idx + 1}/{len(planned)}] • {base_file[:45]}"
 
-        meta = await _resolve_video_metadata(
-            parsed["clean_title"], year=parsed["year"],
-            media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
-            season=parsed.get("season"), episode=parsed.get("episode"),
-            hints=_v_build_release_hints(parsed),
-            explicit_id=_v_extract_explicit_id(f"{caption}\n{zip_name}\n{base_file}", msg=msg),
-        )
+        meta = pack_meta_cache.get(meta_key)
+        if meta is None:
+            meta = await _resolve_video_metadata(
+                parsed["clean_title"], year=parsed["year"],
+                media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
+                season=parsed.get("season"), episode=parsed.get("episode"),
+                hints=_v_build_release_hints(parsed),
+                explicit_id=_v_extract_explicit_id(f"{caption}\n{zip_name}\n{base_file}", msg=msg),
+            )
+            pack_meta_cache[meta_key] = meta
+
         item = {
             "id": iid,
             "chat_id": int(chat_id),
@@ -3706,6 +3950,8 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "genres": meta.get("genres"),
             "rating": meta.get("rating"),
             "meta_source": meta.get("meta_source"),
+            "resolved_media_type": meta.get("resolved_media_type"),
+            "resolved_is_anime_movie": meta.get("resolved_is_anime_movie"),
             "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
             "resolution": parsed["resolution"],
             "hdr": parsed["hdr"],
@@ -3724,7 +3970,7 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "mimeType": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
             "added_at": int(time.time()),
         }
-        _v_refine_media_type(item, source_category)
+        _v_refine_media_type(item, eff_cat)
         results.append({k: v for k, v in item.items() if v is not None})
     return results
 
@@ -4332,6 +4578,8 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                             if stale_z:
                                 await db.delete_video_items(stale_z)
                             for zi in z_items:
+                                if zi.get("_unchanged"):
+                                    continue
                                 if zi.get("zip_parts"):
                                     await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
                                 batch_upsert.append(_v_strip_internal(zi))
@@ -4545,6 +4793,8 @@ async def _video_re_enrich_unmatched():
                             item["season"] = reparsed["season"]
                             item["episode"] = reparsed["episode"]
                             item["episode_end"] = reparsed["episode_end"]
+                        if item.get("resolution") in (None, "", "SD") and reparsed.get("resolution") not in (None, "", "SD"):
+                            item["resolution"] = reparsed["resolution"]
                 VIDEO_STATE["current_item"] = f"TMDB/AniList {idx}/{len(targets)} • {item.get('clean_title', '')[:45]}"
                 meta = await _resolve_video_metadata(
                     item.get("clean_title") or item.get("title") or "",
@@ -4657,6 +4907,8 @@ async def _v_live_flush_worker():
                             if int(z_items[0]["msg_id"]) != msg_id:
                                 _st.add_video_msg_ref(chat_id, int(z_items[0]["msg_id"]), "zip", z_items[0]["id"])
                             for zi in z_items:
+                                if zi.get("_unchanged"):
+                                    continue
                                 if zi.get("zip_parts"):
                                     await _v_purge_stale_split_docs(chat_id, zi["msg_id"], zi["zip_parts"])
                                 upsert_items.append(_v_strip_internal(zi))
@@ -6293,8 +6545,6 @@ def _v_extract_poster_tech_badges(items: list) -> tuple:
         pills.append(("360p", (168, 162, 158)))
     elif res == "SD":
         pills.append(("SD", (113, 113, 122)))
-    elif res == "720P":
-        pills.append(("720p", (148, 163, 184)))
 
     hdr_s = str(best.get("hdr") or "").upper()
     if "DV" in hdr_s:
