@@ -1200,9 +1200,15 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
     sp = _m_parse_split_info(seed_fname, seed_caption)
     if not sp or client is None:
         return None, 0, seed_fname, False
-    norm_key, _, stripped_name, is_zip = sp
+    norm_key, seed_pnum, stripped_name, is_zip = sp
     owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
-    parts_by_num = {}
+    seed_id = int(seed_msg.id)
+    found_by_mid = {}
+
+    seed_med = getattr(seed_msg, "document", None) or getattr(seed_msg, "audio", None)
+    seed_sz = int(getattr(seed_med, "file_size", 0) or 0) if seed_med else 0
+    if seed_sz > 0:
+        found_by_mid[seed_id] = {"part": seed_pnum, "size": seed_sz}
 
     async def _scan_ids(id_list):
         if not id_list:
@@ -1230,7 +1236,7 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                     if inf and inf[0] == norm_key:
                         sz = int(getattr(med, "file_size", 0) or 0)
                         if sz > 0:
-                            parts_by_num[inf[1]] = {"msg_id": int(m.id), "size": sz}
+                            found_by_mid[int(m.id)] = {"part": inf[1], "size": sz}
                 return
             except Exception as exc:
                 fw_s = _tg_extract_flood_seconds(exc)
@@ -1240,27 +1246,66 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                 logger.warning(f"[MusicAddon] Split gather failed for {chat_id} near #{seed_msg.id}: {exc}")
                 return
 
-    seed_id = int(seed_msg.id)
+    def _segment_runs():
+        runs = []
+        cur = {}
+        for mid in sorted(found_by_mid.keys()):
+            rec = found_by_mid[mid]
+            pnum, sz = rec["part"], rec["size"]
+            start_new = False
+            if cur:
+                if pnum == 1 and 1 in cur:
+                    start_new = True
+                elif pnum in cur:
+                    max_p = max(cur.keys())
+                    prev_was_tail = (1 in cur and max_p >= 2 and cur[max_p]["size"] < int(cur[1]["size"] * 0.95))
+                    if pnum < max_p or prev_was_tail:
+                        start_new = True
+            if start_new:
+                runs.append(cur)
+                cur = {}
+            cur[pnum] = {"msg_id": mid, "size": sz}
+        if cur:
+            runs.append(cur)
+        for r_idx, r in enumerate(runs):
+            if any(v["msg_id"] == seed_id for v in r.values()):
+                return runs, r_idx, r
+        return runs, -1, {}
+
     win_start = max(1, seed_id - _M_SPLIT_SCAN_WINDOW)
     win_end = seed_id + _M_SPLIT_SCAN_WINDOW
     await _scan_ids(list(range(win_start, win_end + 1)))
 
-    for _ in range(4):
-        if not parts_by_num or min(parts_by_num.keys()) == 1 or win_start <= 1 or MUSIC_STATE["stop_requested"]:
+    for _ in range(6):
+        if MUSIC_STATE["stop_requested"] or win_start <= 1:
+            break
+        runs, r_idx, cur_run = _segment_runs()
+        if not cur_run or 1 in cur_run or r_idx > 0:
             break
         prev_end = win_start - 1
         win_start = max(1, prev_end - _M_SPLIT_SCAN_WINDOW + 1)
+        before_n = len(found_by_mid)
         await _scan_ids(list(range(win_start, prev_end + 1)))
+        if len(found_by_mid) == before_n:
+            break
 
     for _ in range(8):
-        if not parts_by_num or MUSIC_STATE["stop_requested"]:
+        if MUSIC_STATE["stop_requested"]:
             break
-        max_mid = max(p["msg_id"] for p in parts_by_num.values())
-        if max_mid < win_end - 2 or len(parts_by_num) >= 100:
+        runs, r_idx, cur_run = _segment_runs()
+        if not cur_run or r_idx < len(runs) - 1 or len(cur_run) >= 100:
+            break
+        max_mid = max(p["msg_id"] for p in cur_run.values())
+        if max_mid < win_end - 2:
             break
         nxt_start = win_end + 1
         win_end = nxt_start + _M_SPLIT_SCAN_WINDOW - 1
+        before_n = len(found_by_mid)
         await _scan_ids(list(range(nxt_start, win_end + 1)))
+        if len(found_by_mid) == before_n:
+            break
+
+    _, _, parts_by_num = _segment_runs()
 
     if len(parts_by_num) < 2:
         return None, 0, stripped_name, is_zip
