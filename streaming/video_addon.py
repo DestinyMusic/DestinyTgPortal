@@ -185,7 +185,8 @@ VIDEO_BY_CANONICAL = _SQLiteVideoCanonicalMap()
 VIDEO_SUB_BY_ID = _SQLiteVideoSubMap()
 VIDEO_SUBS_BY_CANONICAL = _SQLiteVideoSubsCanonicalMap()
 
-_V_FS_CAP = 1 if _V_RAM_TIER == "low" else (2 if _V_RAM_TIER == "medium" else 6)
+_V_FS_CAP = 2 if _V_RAM_TIER == "low" else (3 if _V_RAM_TIER == "medium" else 6)
+_V_CATALOG_CACHE = TenantDictProxy(dict, group="stremio")
 _V_HEAD_CAP = 6 if _V_RAM_TIER == "low" else (20 if _V_RAM_TIER == "medium" else 64)
 _V_TAIL_CAP = 4 if _V_RAM_TIER == "low" else (14 if _V_RAM_TIER == "medium" else 48)
 _V_SUB_CAP = 6 if _V_RAM_TIER == "low" else (24 if _V_RAM_TIER == "medium" else 64)
@@ -5115,6 +5116,13 @@ def _v_build_catalogs_list():
     gd_sep = gd_enabled and bool(gd_cfg.get("show_separate_catalogs", True))
     gd_prefix = (gd_cfg.get("catalog_prefix") or "GDrive").strip()
     auto_en = bool(cfg.get("auto_catalogs_enabled", True))
+    hi_cfg = (globals().get("HTTP_INDEX_STATE") or {}).get("config") or {}
+    hi_ready = bool(hi_cfg.get("enabled") and globals().get("_HI_ROOT_CACHE"))
+    store = _video_store()
+    ck = ("manifest_cats", store._video_ver, addon_name, gd_enabled, gd_sep, gd_prefix, auto_en, hi_ready)
+    hit = _V_CATALOG_CACHE.get(ck)
+    if hit is not None:
+        return hit
 
     genres_set, gd_genres_set = set(), set()
     has_any = False
@@ -5190,6 +5198,9 @@ def _v_build_catalogs_list():
     if hi_cfg.get("enabled") and globals().get("_HI_ROOT_CACHE"):
         catalogs.append({"type": "movie", "id": "httpidx_movies", "name": f"{addon_name} HTTP Movies", "extra": base_extra})
         catalogs.append({"type": "series", "id": "httpidx_series", "name": f"{addon_name} HTTP Series", "extra": base_extra})
+    if len(_V_CATALOG_CACHE) > 48:
+        _V_CATALOG_CACHE.clear()
+    _V_CATALOG_CACHE[ck] = catalogs
     return catalogs
    
 async def _v_manifest_handler(request):
@@ -5252,7 +5263,13 @@ async def _v_nuvio_collection_handler(request):
 
 def _v_group_catalog_entries(cat_id: str):
     gd_cfg = (globals().get("GDRIVE_STATE") or {}).get("config") or {}
-    gd_sep = bool(gd_cfg.get("enabled", True)) and bool(gd_cfg.get("show_separate_catalogs", True))
+    gd_en = bool(gd_cfg.get("enabled", True))
+    gd_sep = gd_en and bool(gd_cfg.get("show_separate_catalogs", True))
+    store = _video_store()
+    ck = ("cat", cat_id, store._video_ver, gd_en, gd_sep)
+    hit = _V_CATALOG_CACHE.get(ck)
+    if hit is not None:
+        return hit
     groups = OrderedDict()
     for item in _video_store().iter_video_items(batch_size=1000):
         is_gd = item.get("provider") == "gdrive"
@@ -5317,9 +5334,12 @@ def _v_group_catalog_entries(cat_id: str):
                 g["poster"] = item["poster"]
             if not g.get("background") and item.get("background"):
                 g["background"] = item["background"]
-    return list(groups.values())
-
-
+    res = list(groups.values())
+    if len(_V_CATALOG_CACHE) > 48:
+        _V_CATALOG_CACHE.clear()
+    _V_CATALOG_CACHE[ck] = res
+    return res
+   
 async def _v_catalog_handler(request):
     if not _video_check_secret(request):
         return web.json_response({"metas": []}, status=401, headers=_v_cors_headers())
@@ -5342,7 +5362,9 @@ async def _v_catalog_handler(request):
     if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas" in globals():
         req_t = "movie" if cat_id == "httpidx_movies" else "series"
         metas = http_index_catalog_metas(req_t, search_q=search_q, skip=skip, limit=60)
-        return web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
+        resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
+        resp.enable_compression()
+        return resp
 
     entries = await asyncio.to_thread(_v_group_catalog_entries, cat_id)
     if search_q:
@@ -5354,7 +5376,9 @@ async def _v_catalog_handler(request):
     entries.sort(key=lambda x: x["_added"], reverse=True)
     page = entries[skip:skip + 60]
     metas = [{k: v for k, v in e.items() if not k.startswith("_") and v is not None} for e in page]
-    return web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
+    resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
+    resp.enable_compression()
+    return resp
 
 async def _v_meta_handler(request):
     if not _video_check_secret(request):
@@ -5639,7 +5663,7 @@ async def _v_stream_handler(request):
                     preset=preset,
                     base_url=base,
                 ),
-                timeout=15.0,
+                timeout=float(os.environ.get("HTTP_INDEX_STREAM_TIMEOUT", "5.0") or 5.0),
             )
             if hi_streams:
                 streams.extend(hi_streams)
@@ -6261,7 +6285,9 @@ async def _v_webdav_handler(request):
         status_code, xml_body = await asyncio.to_thread(_build_v_dav_xml)
         if status_code == 404:
             return web.Response(status=404, text=xml_body, headers=_v_cors_headers())
-        return web.Response(status=207, text=xml_body, content_type="application/xml", charset="utf-8", headers=_v_cors_headers({"DAV": "1, 2"}))
+        resp = web.Response(status=207, text=xml_body, content_type="application/xml", charset="utf-8", headers=_v_cors_headers({"DAV": "1, 2"}))
+        resp.enable_compression()
+        return resp
 
     if method in ("GET", "HEAD"):
         if not subpath:
