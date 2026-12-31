@@ -5322,9 +5322,161 @@ async def _v_manifest_handler(request):
     return web.json_response(manifest, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
 
 
+_V_NUVIO_ART_DIR = os.path.join(os.environ.get("SQLITE_CACHE_DIR", "/app/data"), "nuvio_art")
+_V_NUVIO_ART_STYLES = {
+    "folder-destiny-tg":        ("TELEGRAM",        (56, 189, 248),  "destiny_movies"),
+    "folder-destiny-gd":        ("GOOGLE DRIVE",    (52, 211, 153),  "gdrive_movies"),
+    "folder-destiny-http":      ("HTTP INDEX",      (167, 139, 250), "destiny_movies"),
+    "folder-destiny-imdb":      ("IMDB & TRENDING", (250, 204, 21),  "imdb_popular_m"),
+    "folder-destiny-indian":    ("INDIAN CINEMA",   (251, 146, 60),  "auto_south_indian_m"),
+    "folder-destiny-hollywood": ("HOLLYWOOD",       (96, 165, 250),  "auto_hollywood_m"),
+    "folder-destiny-asian":     ("ASIAN DRAMAS",    (244, 114, 182), "auto_kdrama_s"),
+    "folder-destiny-ott":       ("OTT NETWORKS",    (248, 113, 113), "auto_netflix_m"),
+}
+_V_NUVIO_ENV_KEYS = {
+    "folder-destiny-tg": "NUVIO_ART_TG",
+    "folder-destiny-gd": "NUVIO_ART_GD",
+    "folder-destiny-http": "NUVIO_ART_HTTP",
+    "folder-destiny-imdb": "NUVIO_ART_IMDB",
+    "folder-destiny-indian": "NUVIO_ART_INDIAN",
+    "folder-destiny-hollywood": "NUVIO_ART_HOLLYWOOD",
+    "folder-destiny-asian": "NUVIO_ART_ASIAN",
+    "folder-destiny-ott": "NUVIO_ART_OTT",
+}
+_V_ART_MIME = {".gif": "image/gif", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
+
+
+def _v_find_custom_art(fid: str):
+    for ext in (".gif", ".webp", ".png", ".jpg", ".jpeg"):
+        p = os.path.join(_V_NUVIO_ART_DIR, f"{fid}{ext}")
+        if os.path.isfile(p):
+            return p, ext
+    return None, None
+
+
+def _v_render_nuvio_banner_sync(title: str, accent: tuple, bg_bytes: bytes = None) -> bytes:
+    from PIL import ImageFont, ImageOps
+
+    W, H = 800, 450
+    resamp = getattr(Image, "Resampling", Image).LANCZOS
+    base_img = None
+    if bg_bytes:
+        try:
+            src = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
+            base_img = ImageOps.fit(src, (W, H), method=resamp)
+        except Exception:
+            base_img = None
+
+    if base_img is None:
+        base_img = Image.new("RGB", (W, H), (12, 18, 32))
+        dr = ImageDraw.Draw(base_img)
+        for y in range(H):
+            t = y / float(H)
+            r = int(12 + accent[0] * 0.24 * (1.0 - t))
+            g = int(18 + accent[1] * 0.24 * (1.0 - t))
+            b = int(32 + accent[2] * 0.28 * (1.0 - t))
+            dr.line([(0, y), (W, y)], fill=(r, g, b))
+
+    # Dark cinematic bottom/left vignette so white typography pops cleanly
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(overlay)
+    for y in range(H):
+        t = y / float(H)
+        alpha = int(45 + 185 * (t ** 1.45))
+        od.line([(0, y), (W, y)], fill=(8, 12, 22, min(235, alpha)))
+    # Crisp accent bar on bottom edge + left title marker
+    od.rectangle((0, H - 8, W, H), fill=(*accent, 240))
+    od.rounded_rectangle((36, H - 104, 46, H - 38), radius=4, fill=(*accent, 255))
+
+    font = None
+    for fpath in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+    ):
+        if os.path.isfile(fpath):
+            try:
+                font = ImageFont.truetype(fpath, 50)
+                break
+            except Exception:
+                pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=46)
+        except Exception:
+            font = ImageFont.load_default()
+
+    # Subtle drop shadow + bright white title
+    od.text((66, H - 98), title, font=font, fill=(0, 0, 0, 190))
+    od.text((64, H - 100), title, font=font, fill=(255, 255, 255, 255))
+
+    out = Image.alpha_composite(base_img.convert("RGBA"), overlay).convert("RGB")
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=86, optimize=True)
+    return buf.getvalue()
+
+
+async def _v_nuvio_art_handler(request):
+    if not _video_check_secret(request):
+        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
+    raw_fid = str(request.match_info.get("fid") or "").strip()
+    fid = re.sub(r"\.(?:gif|webp|png|jpe?g)$", "", raw_fid, flags=re.I)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,64}", fid):
+        return web.Response(status=404, text="Not found", headers=_v_cors_headers())
+
+    # 1. Serve user-dropped custom artwork first (supports animated .gif / .webp + .png / .jpg)
+    cpath, cext = _v_find_custom_art(fid)
+    if cpath:
+        data = await asyncio.to_thread(lambda p=cpath: open(p, "rb").read())
+        return web.Response(
+            body=data,
+            content_type=_V_ART_MIME.get(cext, "image/jpeg"),
+            headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}),
+        )
+
+    # 2. Serve cached auto-generated banner from disk (unless ?regen=1)
+    auto_path = os.path.join(_V_NUVIO_ART_DIR, f"_auto_{fid}.jpg")
+    if request.query.get("regen") != "1" and os.path.isfile(auto_path):
+        data = await asyncio.to_thread(lambda p=auto_path: open(p, "rb").read())
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}),
+        )
+
+    # 3. Auto-generate 16:9 banner using a real backdrop from this folder's catalog
+    title, accent, sample_cat = _V_NUVIO_ART_STYLES.get(fid, (fid.upper(), (56, 189, 248), "destiny_movies"))
+    bg_bytes = None
+    try:
+        entries = await asyncio.to_thread(_v_group_catalog_entries, sample_cat)
+        bg_url = next((e.get("background") for e in entries if e.get("background")), None) or next(
+            (e.get("poster") for e in entries if e.get("poster")), None
+        )
+        if bg_url:
+            sess = await _video_http()
+            async with sess.get(bg_url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                if resp.status == 200:
+                    bg_bytes = await resp.read()
+    except Exception:
+        bg_bytes = None
+
+    jpg_bytes = await asyncio.to_thread(_v_render_nuvio_banner_sync, title, accent, bg_bytes)
+    try:
+        os.makedirs(_V_NUVIO_ART_DIR, exist_ok=True)
+        await asyncio.to_thread(lambda p=auto_path, b=jpg_bytes: open(p, "wb").write(b))
+    except Exception:
+        pass
+    return web.Response(
+        body=jpg_bytes,
+        content_type="image/jpeg",
+        headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}),
+    )
+
+
 async def _v_nuvio_collection_handler(request):
     if not _video_check_secret(request):
         return web.json_response({"error": "Unauthorized"}, status=401, headers=_v_cors_headers())
+    base = _video_base_url(request)
     addon_name = ((VIDEO_STATE.get("config") or {}).get("addon_name") or "Destiny TG").strip()
     catalogs = await asyncio.to_thread(_v_build_catalogs_list)
     addon_id = "com.destiny.tgcinema"
@@ -5353,11 +5505,25 @@ async def _v_nuvio_collection_handler(request):
             {"provider": "addon", "addonId": addon_id, "catalogId": c["id"], "type": c["type"]}
             for c in matched
         ]
+        env_url = (os.environ.get(_V_NUVIO_ENV_KEYS.get(fid, "")) or "").strip()
+        if env_url:
+            f_img = env_url
+        else:
+            _, cext = _v_find_custom_art(fid)
+            f_img = f"{base}/art/{fid}{cext or '.jpg'}"
+
         folders.append({
             "id": fid,
             "title": ftitle,
             "tileShape": "LANDSCAPE",
-            "hideTitle": False,
+            "hideTitle": True,
+            "image": f_img,
+            "thumbnail": f_img,
+            "backgroundImageUrl": f_img,
+            "banner": f_img,
+            "poster": f_img,
+            "backdrop": f_img,
+            "artwork": f_img,
             "sources": sources,
             "catalogSources": cat_sources,
         })
@@ -7310,6 +7476,7 @@ def register_video_addon_routes(app_web):
     app_web.router.add_get("/stremio/{secret}/stream/{type}/{id:.+}.json", _v_stream_handler)
     app_web.router.add_get("/stremio/{secret}/subtitles/{type}/{id:.+}.json", _v_subtitles_handler)
     app_web.router.add_get("/stremio/{secret}/sub/{sub_id}/{fname:.*}", _v_sub_file_handler)
+    app_web.router.add_get("/stremio/{secret}/art/{fid}", _v_nuvio_art_handler)
     app_web.router.add_get("/stremio/{secret}/nuvio-collection.json", _v_nuvio_collection_handler)
 
     # Direct Video Streaming & M3U
