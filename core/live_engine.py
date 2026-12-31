@@ -6,6 +6,8 @@ from pyrogram.handlers import MessageHandler
 
 WATCHER_QUEUES = defaultdict(asyncio.Queue)
 WATCHER_WORKERS = {}
+_WATCHER_PEER_CACHE = {}     # (id(client), str(source_id)) -> (resolved_cid, monotonic_expiry)
+_WATCHER_RETRY_COUNTS = {}   # (wid_str, int(msg_id)) -> retry_count
 
 async def start_watcher_worker(wid_str):
     """Ensure exactly one live worker task exists for this watcher."""
@@ -49,17 +51,35 @@ async def watcher_worker_loop(wid_str):
                 owner_client = USER_CLIENTS.get(owner_id)
                 fetcher = owner_client if (owner_client and owner_client.is_connected) else app
 
+                peer_ck = (id(fetcher), str(source_id))
+                now_m = time.monotonic()
+                cached_peer = _WATCHER_PEER_CACHE.get(peer_ck)
                 try:
-                    source_id, peer_kind = await resolve_and_cache_peer(fetcher, source_id)
+                    if cached_peer and now_m < cached_peer[1]:
+                        source_id = cached_peer[0]
+                    else:
+                        source_id, _ = await resolve_and_cache_peer(fetcher, source_id)
+                        if len(_WATCHER_PEER_CACHE) > 512:
+                            _WATCHER_PEER_CACHE.clear()
+                        _WATCHER_PEER_CACHE[peer_ck] = (source_id, now_m + 600.0)
                     msg = await fetcher.get_messages(source_id, msg_id)
+                    _WATCHER_RETRY_COUNTS.pop((wid_str, int(msg_id)), None)
                 except Exception as fetch_err:
+                    _WATCHER_PEER_CACHE.pop(peer_ck, None)
                     logger.warning(f"Watcher {wid_str}: could not fetch {source_id}/{msg_id}: {fetch_err}")
                     err_str = str(fetch_err).lower()
 
-                    if "peer_id_invalid" in err_str or "username not found" in err_str or "flood" in err_str or "network" in err_str:
-                        await asyncio.sleep(5)
-                        await WATCHER_QUEUES[wid_str].put(msg_id)
-                        continue
+                    if any(tok in err_str for tok in ("peer_id_invalid", "username not found", "flood", "network", "timeout", "connection")):
+                        rkey = (wid_str, int(msg_id))
+                        retries = _WATCHER_RETRY_COUNTS.get(rkey, 0) + 1
+                        if retries <= 3:
+                            if len(_WATCHER_RETRY_COUNTS) > 2048:
+                                _WATCHER_RETRY_COUNTS.clear()
+                            _WATCHER_RETRY_COUNTS[rkey] = retries
+                            await asyncio.sleep(5 * retries)
+                            await WATCHER_QUEUES[wid_str].put(msg_id)
+                            continue
+                        _WATCHER_RETRY_COUNTS.pop(rkey, None)
 
                     msg = None
 
@@ -141,10 +161,15 @@ async def watcher_worker_loop(wid_str):
                     connected_workers = [wb for wb in worker_bots if getattr(wb, "is_connected", False)]
                     if connected_workers:
                         loads = globals().get("_HYPER_WORK_LOADS") or {}
+                        wz_map = globals().get("_TG_WZ_ACTIVE") or {}
                         rr = int(msg.id) % len(connected_workers)
                         best_i = min(
                             range(len(connected_workers)),
-                            key=lambda i: (loads.get(id(connected_workers[i]), 0), (i - rr) % len(connected_workers)),
+                            key=lambda i: (
+                                loads.get(id(connected_workers[i]), 0) + wz_map.get(id(connected_workers[i]), 0),
+                                loads.get(id(connected_workers[i]), 0),
+                                (i - rr) % len(connected_workers),
+                            ),
                         )
                         upload_client = connected_workers[best_i]
 
@@ -331,7 +356,8 @@ async def watcher_worker_loop(wid_str):
                                 user_id=owner_id,
                                 task_uuid=task_uuid,
                                 is_restricted=True,
-                                allowed_types=allowed_types
+                                allowed_types=allowed_types,
+                                pre_fetched_msg=msg,
                             )
                         )
                         ACTIVE_TASK_OBJECTS[task_uuid] = sub_task
