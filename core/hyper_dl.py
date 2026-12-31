@@ -135,6 +135,9 @@ async def _hyper_bot_can_write(bot, chat_id) -> bool:
         err_u = str(exc).upper()
         if not any(tok in err_u for tok in _HYPER_DENY_TOKENS):
             ttl = 15.0  # Don't ban a healthy bot for 10 min on a brief timeout/FloodWait
+    if len(_HYPER_CHAT_ACCESS_CACHE) > 512:
+        for k in [k for k, v in list(_HYPER_CHAT_ACCESS_CACHE.items()) if now >= v[1]]:
+            _HYPER_CHAT_ACCESS_CACHE.pop(k, None)
     _HYPER_CHAT_ACCESS_CACHE[ck] = (ok, now + ttl)
     return ok
 
@@ -179,12 +182,14 @@ async def pick_hyper_upload_client(user_id: int, dest_chat_id, file_size: int = 
     if allow_bots and _hyper_enabled():
         bots = list(USER_TASK_BOTS.get(user_id, []))
         if bots:
-            candidates = []
-            for b in bots:
-                if await _hyper_bot_can_write(b, dest_chat_id):
-                    candidates.append(b)
+            checks = await asyncio.gather(*(_hyper_bot_can_write(b, dest_chat_id) for b in bots))
+            candidates = [b for b, ok in zip(bots, checks) if ok]
             if candidates:
-                best = min(candidates, key=lambda c: _HYPER_WORK_LOADS.get(id(c), 0))
+                wz_map = globals().get("_TG_WZ_ACTIVE") or {}
+                best = min(
+                    candidates,
+                    key=lambda c: (_HYPER_WORK_LOADS.get(id(c), 0) + wz_map.get(id(c), 0), _HYPER_WORK_LOADS.get(id(c), 0)),
+                )
                 return best, True
 
     if fallback_client is not None:
@@ -378,7 +383,8 @@ class DestinyHyperDL:
 
         window = self.pipeline_depth
         min_win = self._MIN_PIPELINE
-        max_win = window * self._MAX_PIPELINE_MULT
+        raw_cap = 16 if globals().get("DESTINY_RAM_TIER") == "low" else 32
+        max_win = min(window * self._MAX_PIPELINE_MULT, raw_cap)
         inflight = set()
         inflight_offs = {}
         cur = first_off
@@ -464,7 +470,7 @@ class DestinyHyperDL:
 
         write_tasks = set()
         failed_offsets = set()
-        max_writes = max(max_win, min_win)
+        max_writes = min(max(max_win, min_win), 8)
 
         def _reap_writes():
             for t in [t for t in write_tasks if t.done()]:
@@ -582,9 +588,8 @@ class DestinyHyperDL:
             assigns = [picked[i % n_use] for i in range(n_parts)]
             unique_ci = list(dict.fromkeys(assigns))
 
-            fid_map = {}
-            for ci in unique_ci:
-                fid_map[ci] = await self._fetch_ref(ci)
+            fids = await asyncio.gather(*(self._fetch_ref(ci) for ci in unique_ci))
+            fid_map = dict(zip(unique_ci, fids))
 
             # Warm DC media sessions concurrently before launching pipelines
             first_dc = int(fid_map[unique_ci[0]].dc_id)
@@ -825,9 +830,13 @@ class WzgramHyperDL:
                         cur_idx = alts[0]
                         force_ref = False
                         continue
-                    if val <= 20.0 and transient_retries < 2:
+                    if val <= 60.0 and transient_retries < 3:
                         transient_retries += 1
-                        await asyncio.sleep(val + 1.0)
+                        end_wait = time.monotonic() + val + 1.0
+                        while time.monotonic() < end_wait:
+                            if self._is_cancelled():
+                                raise StopTransmission()
+                            await asyncio.sleep(min(0.5, end_wait - time.monotonic()))
                         continue
                     raise
                 except Exception as exc:
@@ -882,9 +891,15 @@ class WzgramHyperDL:
         os.makedirs(os.path.dirname(final_path) or ".", exist_ok=True)
 
         async with _hyper_load_lock():
+            wz_map = globals().get("_TG_WZ_ACTIVE") or {}
             keys = sorted(
                 self.clients.keys(),
-                key=lambda k: (_HYPER_WORK_LOADS.get(id(self.clients[k]), 0), 0 if k > 0 else 1, k),
+                key=lambda k: (
+                    _HYPER_WORK_LOADS.get(id(self.clients[k]), 0) + wz_map.get(id(self.clients[k]), 0),
+                    _HYPER_WORK_LOADS.get(id(self.clients[k]), 0),
+                    0 if k > 0 else 1,
+                    k,
+                ),
             )
             max_bots = max(1, int(os.environ.get("HYPER_THREADS", "0") or 4))
             picked = keys[: min(max_bots, len(keys))]
@@ -1009,6 +1024,9 @@ async def hyper_download_media(
                         return idx, b, m
                 except Exception as exc:
                     if any(tok in str(exc).upper() for tok in _HYPER_DENY_TOKENS):
+                        if len(_HYPER_READ_DENY_CACHE) > 512:
+                            for dk in [dk for dk, exp in list(_HYPER_READ_DENY_CACHE.items()) if now_m >= exp]:
+                                _HYPER_READ_DENY_CACHE.pop(dk, None)
                         _HYPER_READ_DENY_CACHE[(id(b), src_chat_id)] = now_m + _HYPER_ACCESS_TTL
                 return None
 
@@ -1036,7 +1054,8 @@ async def hyper_download_media(
 
                     # Only temp-copy into a group/channel (dchat_id < 0) that isn't live-monitored
                     if dchat_id < 0 and dchat_id != src_chat_id and not _hyper_is_live_monitored(dchat_id):
-                        ready_bots = [b for b in task_bots if await _hyper_bot_can_write(b, dchat_id)]
+                        w_checks = await asyncio.gather(*(_hyper_bot_can_write(b, dchat_id) for b in task_bots))
+                        ready_bots = [b for b, ok in zip(task_bots, w_checks) if ok]
                         if ready_bots:
                             if "resolve_and_cache_peer" in globals():
                                 try:
