@@ -5182,7 +5182,20 @@ def _v_item_auto_tags(item: dict) -> set:
     return tags
 
 
-def _v_build_catalogs_list():
+def _v_hub_folder_defs():
+    return [
+        ("folder-destiny-tg", "Telegram", lambda cid: cid.startswith("destiny_")),
+        ("folder-destiny-gd", "Google Drive", lambda cid: cid.startswith("gdrive_")),
+        ("folder-destiny-http", "HTTP Index", lambda cid: cid.startswith("httpidx_")),
+        ("folder-destiny-imdb", "IMDb & Trending", lambda cid: cid.startswith(("imdb_popular_", "auto_latest_", "auto_top_rated_"))),
+        ("folder-destiny-indian", "Indian Cinema", lambda cid: cid.startswith(("auto_telugu_", "auto_tamil_", "auto_malayalam_", "auto_kannada_", "auto_south_indian_", "auto_bollywood_"))),
+        ("folder-destiny-hollywood", "Hollywood", lambda cid: cid.startswith("auto_hollywood_")),
+        ("folder-destiny-asian", "Asian Dramas", lambda cid: cid.startswith(("auto_kdrama_", "auto_cdrama_", "auto_jdrama_", "auto_thai_drama_"))),
+        ("folder-destiny-ott", "OTT Networks", lambda cid: cid.startswith(("auto_netflix_", "auto_prime_", "auto_hotstar_", "auto_crunchyroll_"))),
+    ]
+
+
+def _v_build_catalogs_list(compact: bool = False, include_hub: bool = False):
     cfg = VIDEO_STATE.get("config") or {}
     addon_name = (cfg.get("addon_name") or "Destiny TG").strip()
     gd_cfg = (globals().get("GDRIVE_STATE") or {}).get("config") or {}
@@ -5193,7 +5206,7 @@ def _v_build_catalogs_list():
     hi_cfg = (globals().get("HTTP_INDEX_STATE") or {}).get("config") or {}
     hi_ready = bool(hi_cfg.get("enabled") and (hi_cfg.get("sources") or []))
     store = _video_store()
-    ck = ("manifest_cats", store._video_ver, _V_IMDB_LISTS["ver"], addon_name, gd_enabled, gd_sep, gd_prefix, auto_en, hi_ready)
+    ck = ("manifest_cats", store._video_ver, _V_IMDB_LISTS["ver"], addon_name, gd_enabled, gd_sep, gd_prefix, auto_en, hi_ready, compact, include_hub)
     hit = _V_CATALOG_CACHE.get(ck)
     if hit is not None:
         return hit
@@ -5267,14 +5280,21 @@ def _v_build_catalogs_list():
             catalogs.append({"type": "movie", "id": "imdb_popular_m", "name": "🔥 Popular on IMDb Movies", "extra": base_extra})
         if _V_IMDB_LISTS.get("popular_series"):
             catalogs.append({"type": "series", "id": "imdb_popular_s", "name": "🔥 Popular on IMDb Series", "extra": base_extra})
+        # In ?compact=1 mode, keep regional/OTT rows in Discover only (keeps Stremio Board clean)
+        auto_extra = (
+            [{"name": "genre", "isRequired": True, "options": ["All"] + genres[:20]}, *base_extra]
+            if compact else base_extra
+        )
         for cid, label in _V_AUTO_CAT_DEFS:
             if cid in populated_m:
-                catalogs.append({"type": "movie", "id": f"{cid}_m", "name": f"{label} Movies", "extra": base_extra})
+                catalogs.append({"type": "movie", "id": f"{cid}_m", "name": f"{label} Movies", "extra": auto_extra})
             if cid in populated_s:
-                catalogs.append({"type": "series", "id": f"{cid}_s", "name": f"{label} Series", "extra": base_extra})
+                catalogs.append({"type": "series", "id": f"{cid}_s", "name": f"{label} Series", "extra": auto_extra})
     if hi_ready:
         catalogs.append({"type": "movie", "id": "httpidx_movies", "name": f"{addon_name} HTTP Movies", "extra": base_extra})
         catalogs.append({"type": "series", "id": "httpidx_series", "name": f"{addon_name} HTTP Series", "extra": base_extra})
+    if include_hub:
+        catalogs.insert(0, {"type": "other", "id": "destiny_hub", "name": f"{addon_name} Hubs"})
     if len(_V_CATALOG_CACHE) > 48:
         _V_CATALOG_CACHE.clear()
     _V_CATALOG_CACHE[ck] = catalogs
@@ -5302,6 +5322,7 @@ async def _v_manifest_handler(request):
     if gd_cnt > 0:
         desc_parts.append(f"{gd_cnt} Google Drive")
 
+    compact_mode = request.query.get("compact") == "1"
     manifest = {
         "id": "com.destiny.tgcinema",
         "version": VIDEO_ADDON_VERSION,
@@ -5310,13 +5331,13 @@ async def _v_manifest_handler(request):
         "logo": logo_url,
         "resources": [
             "catalog",
-            {"name": "meta", "types": ["movie", "series"], "idPrefixes": ["destiny_", "anilist:", "kitsu:", "tmdb:", "tt", "httpidx_"]},
+            {"name": "meta", "types": ["other", "movie", "series"], "idPrefixes": ["destiny_", "anilist:", "kitsu:", "tmdb:", "tt", "httpidx_"]},
             {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:", "httpidx_"]},
             {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:"]},
         ],
-        "types": ["movie", "series"],
+        "types": ["other", "movie", "series"],
         "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:", "httpidx_"],
-        "catalogs": await asyncio.to_thread(_v_build_catalogs_list),
+        "catalogs": await asyncio.to_thread(_v_build_catalogs_list, compact_mode, True),
         "behaviorHints": {"configurable": False, "configurationRequired": False},
     }
     return web.json_response(manifest, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
@@ -5877,11 +5898,14 @@ def _v_group_catalog_entries(cat_id: str):
                     pop_rank = -round(float(item.get("rating") or 0) * 100)
                 except Exception:
                     pop_rank = 0
+            imdb_l = str(item.get("imdb_id") or "").lower()
             groups[cid] = {
                 "id": cid,
                 "type": stremio_type,
                 "name": item.get("title") or item.get("clean_title") or "Untitled",
                 "poster": item.get("poster") or None,
+                "posterShape": "poster",
+                "logo": f"https://images.metahub.space/logo/medium/{imdb_l}/img" if imdb_l.startswith("tt") else None,
                 "background": item.get("background") or None,
                 "description": item.get("description") or f"{prov_lbl} {mtype.title()} • {item.get('sourceFolder', '')}",
                 "releaseInfo": str(item["year"]) if item.get("year") else None,
@@ -5923,6 +5947,29 @@ async def _v_catalog_handler(request):
         skip = 0
 
     _v_ensure_imdb_lists_bg()
+    if cat_id == "destiny_hub":
+        base = _video_base_url(request)
+        all_cats = await asyncio.to_thread(_v_build_catalogs_list, False, False)
+        hub_metas = []
+        for fid, ftitle, pred in _v_hub_folder_defs():
+            matched = [c for c in all_cats if pred(c["id"])]
+            if not matched:
+                continue
+            _, cov_ext = _v_find_custom_art(f"{fid}_cover")
+            _, logo_ext = _v_find_custom_art(f"{fid}_logo")
+            _, hero_ext = _v_find_custom_art(f"{fid}_hero")
+            hub_metas.append({
+                "id": f"destiny_hub:{fid}",
+                "type": "other",
+                "name": ftitle,
+                "poster": f"{base}/art/{fid}_cover{cov_ext or '.png'}",
+                "posterShape": "landscape",
+                "logo": f"{base}/art/{fid}_logo{logo_ext or '.png'}",
+                "background": f"{base}/art/{fid}_hero{hero_ext or '.jpg'}",
+                "description": f"{len(matched)} curated catalog(s): " + ", ".join(c["name"] for c in matched[:5]),
+            })
+        return web.json_response({"metas": hub_metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
+
     if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas_async" in globals():
         req_t = "movie" if cat_id == "httpidx_movies" else "series"
         metas = await http_index_catalog_metas_async(req_t, search_q=search_q, skip=skip, limit=40)
@@ -5934,13 +5981,13 @@ async def _v_catalog_handler(request):
     if search_q:
         toks = [t for t in re.split(r"\s+", search_q) if t]
         entries = [e for e in entries if all(t in e["_search"] for t in toks)]
-    if genre_f:
+    if genre_f and genre_f != "all":
         entries = [e for e in entries if any(g.lower() == genre_f for g in (e.get("genres") or []))]
 
     if cat_id in ("imdb_popular_m", "imdb_popular_s", "auto_top_rated_m", "auto_top_rated_s"):
-        entries = sorted(entries, key=lambda x: (x.get("_rank", 9999), -x["_added"]))
+        entries = sorted(entries, key=lambda x: (0 if x.get("poster") else 1, x.get("_rank", 9999), -x["_added"]))
     else:
-        entries = sorted(entries, key=lambda x: x["_added"], reverse=True)
+        entries = sorted(entries, key=lambda x: (0 if x.get("poster") else 1, -x["_added"]))
     page = entries[skip:skip + 60]
     metas = [{k: v for k, v in e.items() if not k.startswith("_") and v is not None} for e in page]
     resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
@@ -5952,6 +5999,40 @@ async def _v_meta_handler(request):
         return web.json_response({"meta": None}, status=401, headers=_v_cors_headers())
     req_type = request.match_info.get("type", "movie")
     raw_id = unquote(request.match_info.get("id", "")).replace(".json", "")
+    if raw_id.startswith("destiny_hub:"):
+        fid = raw_id.split(":", 1)[1]
+        base = _video_base_url(request)
+        manifest_enc = quote(f"{base}/manifest.json", safe="")
+        all_cats = await asyncio.to_thread(_v_build_catalogs_list, False, False)
+        fdef = next((d for d in _v_hub_folder_defs() if d[0] == fid), None)
+        if not fdef:
+            return web.json_response({"meta": {}}, headers=_v_cors_headers())
+        _, ftitle, pred = fdef
+        matched = [c for c in all_cats if pred(c["id"])]
+        _, cov_ext = _v_find_custom_art(f"{fid}_cover")
+        _, logo_ext = _v_find_custom_art(f"{fid}_logo")
+        _, hero_ext = _v_find_custom_art(f"{fid}_hero")
+        hub_links = [
+            {
+                "name": c["name"],
+                "category": "Open Catalog",
+                "url": f"stremio:///discover/{manifest_enc}/{c['type']}/{c['id']}",
+            }
+            for c in matched
+        ]
+        meta_obj = {
+            "id": raw_id,
+            "type": "other",
+            "name": ftitle,
+            "poster": f"{base}/art/{fid}_cover{cov_ext or '.png'}",
+            "posterShape": "landscape",
+            "logo": f"{base}/art/{fid}_logo{logo_ext or '.png'}",
+            "background": f"{base}/art/{fid}_hero{hero_ext or '.jpg'}",
+            "description": f"Tap any {ftitle} catalog below to open it directly in Stremio Discover.",
+            "links": hub_links,
+        }
+        return web.json_response({"meta": meta_obj}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
+
     if raw_id.startswith("httpidx_") and "http_index_get_meta" in globals():
         m_obj = await http_index_get_meta(req_type, raw_id)
         return web.json_response({"meta": {k: v for k, v in m_obj.items() if v is not None}}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
@@ -5962,11 +6043,13 @@ async def _v_meta_handler(request):
         return web.json_response({"meta": {}}, headers=_v_cors_headers())
 
     first = next((i for i in items if i.get("poster")), items[0])
+    imdb_l = str(first.get("imdb_id") or "").lower()
     meta_obj = {
         "id": raw_id,
         "type": req_type,
         "name": first.get("title") or first.get("clean_title") or "Untitled",
         "poster": first.get("poster"),
+        "logo": f"https://images.metahub.space/logo/medium/{imdb_l}/img" if imdb_l.startswith("tt") else None,
         "background": first.get("background") or first.get("poster"),
         "description": first.get("description") or f"Streamed from Telegram ({first.get('sourceFolder', 'Cinema')})",
         "releaseInfo": str(first["year"]) if first.get("year") else None,
