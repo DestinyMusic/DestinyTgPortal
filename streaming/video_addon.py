@@ -2606,9 +2606,11 @@ async def _v_get_history_client():
 
 async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fname: str, seed_caption: str = "", meta_out: dict = None):
     """
-    Contiguous-run split gatherer supporting .mkv.001/.zip.001 AND _part001.zip.
-    Isolates consecutive back-to-back episodes sharing identical truncated filenames
-    (e.g. S01E01 001..008 followed immediately by S01E02 001..005) so parts never cross-stitch.
+    Jumble- & interleave-aware split gatherer supporting .mkv.001/.zip.001 AND _part001.zip.
+    Handles:
+      - Out-of-order single uploads (.003, .001, .002) including wider gaps
+      - Back-to-back same-name episodes (S01E01 001..008 then S01E02 001..005)
+      - Interleaved parallel same-name uploads via media_group_id / caption / FIFO open-run tracking
     """
     sp = _v_parse_split_info(seed_fname, seed_caption)
     if not sp or client is None:
@@ -2621,7 +2623,12 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
     seed_med = getattr(seed_msg, "document", None) or getattr(seed_msg, "video", None)
     seed_sz = int(getattr(seed_med, "file_size", 0) or 0) if seed_med else 0
     if seed_sz > 0:
-        found_by_mid[seed_id] = {"part": seed_pnum, "size": seed_sz, "caption": seed_caption or ""}
+        found_by_mid[seed_id] = {
+            "part": seed_pnum,
+            "size": seed_sz,
+            "caption": seed_caption or "",
+            "mgid": getattr(seed_msg, "media_group_id", None),
+        }
 
     async def _scan_ids(id_list):
         if not id_list:
@@ -2650,7 +2657,12 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                     if inf and inf[0] == norm_key:
                         sz = int(getattr(med, "file_size", 0) or 0)
                         if sz > 0:
-                            found_by_mid[int(m.id)] = {"part": inf[1], "size": sz, "caption": cap}
+                            found_by_mid[int(m.id)] = {
+                                "part": inf[1],
+                                "size": sz,
+                                "caption": cap,
+                                "mgid": getattr(m, "media_group_id", None),
+                            }
                 return
             except Exception as exc:
                 fw_s = _v_extract_flood_seconds(exc)
@@ -2660,27 +2672,75 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                 logger.warning(f"[VideoAddon] Split gather failed for {chat_id} near #{seed_msg.id}: {exc}")
                 return
 
+    def _cap_ep_key(cap_txt: str):
+        if not cap_txt:
+            return None
+        s_c, e1_c, _ = _v_extract_inner_se(cap_txt, is_multi_pack=False)
+        return (s_c or 1, e1_c) if e1_c is not None else None
+
+    def _is_run_closed(r: dict) -> bool:
+        if 1 not in r or len(r) < 2:
+            return False
+        max_p = max(r.keys())
+        return r[max_p]["size"] < int(r[1]["size"] * 0.95)
+
     def _segment_runs():
-        runs = []
-        cur = {}  # part_num -> {"msg_id": mid, "size": sz, "caption": cap}
+        # Count occurrences of each part number in the window to detect interleaved parallel uploads
+        part_counts = {}
+        for rec in found_by_mid.values():
+            part_counts[rec["part"]] = part_counts.get(rec["part"], 0) + 1
+
+        runs = []  # list of dicts: pnum -> {"msg_id", "size", "caption", "mgid", "epk"}
         for mid in sorted(found_by_mid.keys()):
             rec = found_by_mid[mid]
-            pnum, sz = rec["part"], rec["size"]
-            start_new = False
-            if cur:
-                if pnum == 1 and 1 in cur:
-                    start_new = True
-                elif pnum in cur:
-                    max_p = max(cur.keys())
-                    prev_was_tail = (1 in cur and max_p >= 2 and cur[max_p]["size"] < int(cur[1]["size"] * 0.95))
-                    if pnum < max_p or prev_was_tail:
-                        start_new = True
-            if start_new:
-                runs.append(cur)
-                cur = {}
-            cur[pnum] = {"msg_id": mid, "size": sz, "caption": rec["caption"]}
-        if cur:
-            runs.append(cur)
+            pnum, sz, mgid = rec["part"], rec["size"], rec.get("mgid")
+            epk = _cap_ep_key(rec.get("caption") or "")
+            entry = {"msg_id": mid, "size": sz, "caption": rec.get("caption") or "", "mgid": mgid, "epk": epk}
+
+            target = None
+            # 1. Exact Telegram album (media_group_id) match
+            if mgid is not None:
+                for r in runs:
+                    if pnum not in r and any(v.get("mgid") == mgid for v in r.values()):
+                        target = r
+                        break
+
+            # 2. Exact SxxExx caption match
+            if target is None and epk is not None:
+                for r in reversed(runs):
+                    if pnum not in r and any(v.get("epk") == epk for v in r.values()):
+                        target = r
+                        break
+
+            # 3. Open-run slot matching (FIFO when interleaved duplicates exist; nearest otherwise)
+            if target is None:
+                if pnum == 1:
+                    # Only attach part 1 to an existing run if it has NO part 1 yet (e.g. .002 arrived before .001)
+                    elig = [
+                        r for r in runs
+                        if 1 not in r
+                        and (mid - max(v["msg_id"] for v in r.values())) <= 40
+                    ]
+                    if elig:
+                        target = elig[-1]
+                else:
+                    elig = [
+                        r for r in runs
+                        if pnum not in r
+                        and not _is_run_closed(r)
+                        and (mid - max(v["msg_id"] for v in r.values())) <= 60
+                        and (epk is None or not any(v.get("epk") and v.get("epk") != epk for v in r.values()))
+                    ]
+                    if elig:
+                        # Multiple copies of this part number -> interleaved parallel uploads -> FIFO (oldest open run)
+                        # Single copy -> sequential upload (or abandoned earlier .001) -> nearest (latest open run)
+                        target = elig[0] if (len(elig) > 1 and part_counts.get(pnum, 0) > 1) else elig[-1]
+
+            if target is None:
+                target = {}
+                runs.append(target)
+            target[pnum] = entry
+
         for r_idx, r in enumerate(runs):
             if any(v["msg_id"] == seed_id for v in r.values()):
                 return runs, r_idx, r
@@ -2690,38 +2750,54 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
     win_end = seed_id + _V_SPLIT_SCAN_WINDOW
     await _scan_ids(list(range(win_start, win_end + 1)))
 
-    # Extend backward ONLY if our run hasn't reached part 1 and no earlier run already precedes it
+    # Extend backward if run hasn't reached part 1 (allow 2 gap hops for non-contiguous uploads)
+    back_misses = 0
     for _ in range(6):
         if VIDEO_STATE["stop_requested"] or win_start <= 1:
             break
         runs, r_idx, cur_run = _segment_runs()
-        if not cur_run or 1 in cur_run or r_idx > 0:
+        if not cur_run or 1 in cur_run or (r_idx > 0 and _is_run_closed(runs[r_idx - 1])):
             break
         prev_end = win_start - 1
         win_start = max(1, prev_end - _V_SPLIT_SCAN_WINDOW + 1)
         before_n = len(found_by_mid)
         await _scan_ids(list(range(win_start, prev_end + 1)))
         if len(found_by_mid) == before_n:
-            break
+            back_misses += 1
+            if back_misses >= 2:
+                break
+        else:
+            back_misses = 0
 
-    # Extend forward ONLY if our run is the last run in window and touches the right edge
+    # Extend forward if run is still open/incomplete or touches the window edge
+    fwd_misses = 0
     for _ in range(8):
         if VIDEO_STATE["stop_requested"]:
             break
         runs, r_idx, cur_run = _segment_runs()
-        if not cur_run or r_idx < len(runs) - 1 or len(cur_run) >= 100:
+        if not cur_run or len(cur_run) >= 100 or _is_run_closed(cur_run):
             break
+        cnums = sorted(cur_run.keys())
+        has_gap = (len(cnums) == 1) or (cnums != list(range(1, cnums[-1] + 1)))
         max_mid = max(p["msg_id"] for p in cur_run.values())
-        if max_mid < win_end - 2:
+        if not has_gap and (r_idx < len(runs) - 1 or max_mid < win_end - 2):
             break
         nxt_start = win_end + 1
         win_end = nxt_start + _V_SPLIT_SCAN_WINDOW - 1
         before_n = len(found_by_mid)
         await _scan_ids(list(range(nxt_start, win_end + 1)))
         if len(found_by_mid) == before_n:
-            break
+            fwd_misses += 1
+            if fwd_misses >= 2:
+                break
+        else:
+            fwd_misses = 0
 
-    _, _, parts_by_num = _segment_runs()
+    runs, _, parts_by_num = _segment_runs()
+    if isinstance(meta_out, dict):
+        meta_out["all_found"] = dict(found_by_mid)
+        meta_out["runs"] = runs
+
     if len(parts_by_num) < 2:
         logger.debug(f"[VideoAddon] Split '{stripped_name}' has only {len(parts_by_num)} part(s) so far.")
         return None, 0, stripped_name, is_zip
@@ -2740,7 +2816,6 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
         p = parts_by_num[n]
         sz = p["size"]
         parts_map.append({"msg_id": p["msg_id"], "start": cum, "end": cum + sz, "size": sz})
-        _video_store().add_video_msg_ref(int(chat_id), p["msg_id"], "split")
         cum += sz
     return parts_map, cum, stripped_name, is_zip
 
@@ -3478,6 +3553,8 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         is_split_video = True
         anchor_msg_id = int(stitched[0]["msg_id"])
         file_name = stripped_fn
+        for _p in parts_map:
+            _video_store().add_video_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
         if split_meta.get("caption") and split_meta["caption"] not in caption:
             caption = f"{split_meta['caption']}\n{caption}".strip()
     else:
@@ -3843,6 +3920,51 @@ def _v_plan_zip_entries(
     return pack_kind, eff_cat, planned
 
 
+def _v_inspect_zip_tail_sig(tail: bytes):
+    """Reads exact expected_total byte size & Entry #0 inner filename from a single tail part."""
+    if not tail:
+        return None
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 22 > len(tail):
+        return None
+    cd_size = _v_u32(tail, eocd + 12)
+    cd_offset = _v_u32(tail, eocd + 16)
+    z64loc = tail.rfind(b"PK\x06\x07", 0, eocd)
+    if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+        if z64loc < 0 or z64loc + 20 > len(tail):
+            return None
+        z64_off = _v_u64(tail, z64loc + 8)
+        z64_rec = tail.rfind(b"PK\x06\x06", 0, z64loc)
+        if z64_rec < 0 or z64_rec + 56 > len(tail):
+            return None
+        cd_size = _v_u64(tail, z64_rec + 40)
+        cd_offset = _v_u64(tail, z64_rec + 48)
+        expected_total = z64_off + (len(tail) - z64_rec)
+        cd_end = z64_rec
+    else:
+        expected_total = cd_offset + cd_size + (len(tail) - eocd)
+        cd_end = eocd
+
+    first_name = ""
+    if 0 < cd_size <= cd_end:
+        cd_buf = tail[cd_end - cd_size:cd_end]
+        pos = 0
+        while pos + 46 <= len(cd_buf) and cd_buf[pos:pos + 4] == b"PK\x01\x02":
+            nlen, elen, clen = _v_u16(cd_buf, pos + 28), _v_u16(cd_buf, pos + 30), _v_u16(cd_buf, pos + 32)
+            loc_off = _v_u32(cd_buf, pos + 42)
+            name = cd_buf[pos + 46:pos + 46 + nlen].decode("utf-8", "ignore")
+            extra = cd_buf[pos + 46 + nlen:pos + 46 + nlen + elen]
+            if loc_off == 0xFFFFFFFF:
+                _, _, loc_off = _v_zip64_extra(extra, 0, 0, need_offset=True, offset=loc_off)
+            if not first_name:
+                first_name = name
+            if loc_off == 0:
+                first_name = name
+                break
+            pos += 46 + nlen + elen + clen
+    return {"expected_total": int(expected_total), "first_name": first_name}
+
+
 async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto"):
     if not _v_is_zip_message(msg):
         return []
@@ -3896,7 +4018,88 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             return []
     else:
         entries = await _v_resolve_zip64_entries(zip_read, total_zip_size, diag=zdiag)
+
+        # Self-heal jumbled/interleaved split ZIPs by matching Part 1's Entry #0 filename + exact Zip64 byte size
+        if not entries and len(parts_map) > 1 and int(zdiag.get("cd_total") or 0) == 0:
+            all_found = split_meta.get("all_found") or {}
+            p1_mid = int(parts_map[0]["msg_id"])
+            p1_sz = int(parts_map[0]["size"])
+            lh0 = _v_parse_local_zip_hdr(await zip_read(0, 512))
+            p1_inner_name = lh0["name"] if lh0 else ""
+            cur_tail_mid = int(parts_map[-1]["msg_id"])
+
+            cand_tails = [
+                (m_id, rec) for m_id, rec in all_found.items()
+                if m_id not in (p1_mid, cur_tail_mid) and rec["part"] >= 2
+            ]
+            cand_tails.sort(key=lambda kv: (0 if kv[1]["size"] < int(p1_sz * 0.98) else 1, abs(kv[0] - p1_mid)))
+
+            for t_mid, t_rec in cand_tails[:8]:
+                t_sz = int(t_rec["size"])
+                t_len = min(262144, t_sz)
+                t_buf = await _v_read_parts_range(
+                    owner_id, chat_id,
+                    [{"msg_id": t_mid, "start": 0, "end": t_sz, "size": t_sz}],
+                    t_sz - t_len, t_len, fallback_client, cached_pool=cached_pool,
+                )
+                sig = _v_inspect_zip_tail_sig(t_buf)
+                if not sig:
+                    continue
+                exp_tot = sig["expected_total"]
+                rem_bytes = exp_tot - t_sz
+                if rem_bytes <= 0 or p1_sz <= 0 or (rem_bytes % p1_sz) != 0:
+                    continue
+                need_full = rem_bytes // p1_sz
+                need_n = need_full + 1
+                if int(t_rec["part"]) != need_n:
+                    continue
+                if p1_inner_name and sig.get("first_name") and sig["first_name"] != p1_inner_name:
+                    continue
+
+                # Assemble verified 1..need_n map matching exact total_size
+                healed_mids = {1: (p1_mid, p1_sz), need_n: (t_mid, t_sz)}
+                cur_by_p = {i + 1: (int(p["msg_id"]), int(p["size"])) for i, p in enumerate(parts_map)}
+                ok_mid = True
+                for pn in range(2, need_n):
+                    if pn in cur_by_p and cur_by_p[pn][1] == p1_sz and cur_by_p[pn][0] != t_mid:
+                        healed_mids[pn] = cur_by_p[pn]
+                    else:
+                        cands_p = [
+                            (m_id, r["size"]) for m_id, r in all_found.items()
+                            if r["part"] == pn and r["size"] == p1_sz and m_id not in (p1_mid, t_mid)
+                        ]
+                        if not cands_p:
+                            ok_mid = False
+                            break
+                        cands_p.sort(key=lambda x: abs(x[0] - p1_mid) + abs(x[0] - t_mid))
+                        healed_mids[pn] = cands_p[0]
+                if not ok_mid:
+                    continue
+
+                new_map, cum = [], 0
+                for pn in range(1, need_n + 1):
+                    pm, psz = healed_mids[pn]
+                    new_map.append({"msg_id": pm, "start": cum, "end": cum + psz, "size": psz})
+                    cum += psz
+                if cum != exp_tot:
+                    continue
+
+                parts_map[:] = new_map
+                total_zip_size = cum
+                zdiag.clear()
+                entries = await _v_resolve_zip64_entries(zip_read, total_zip_size, diag=zdiag)
+                if entries:
+                    logger.info(
+                        f"🩹 [VideoAddon] Self-healed jumbled split ZIP ({zip_name}): "
+                        f"matched tail #{t_mid} ({len(parts_map)} parts, {_v_pretty_size(total_zip_size)})"
+                    )
+                    break
+
     if not entries:
+        # Mark parts as seen ONLY if the ZIP was structurally valid (cd_total > 0) so we don't re-probe non-video ZIPs
+        if len(parts_map) > 1 and int(zdiag.get("cd_total") or 0) > 0:
+            for _p in parts_map:
+                _video_store().add_video_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
         head_dbg = await zip_read(0, 64)
         lh_dbg = _v_parse_local_zip_hdr(head_dbg)
         logger.warning(
@@ -3904,6 +4107,10 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             f"no streamable STORED/DEFLATE video entry (diag={zdiag}, local_hdr={lh_dbg})"
         )
         return []
+
+    if len(parts_map) > 1:
+        for _p in parts_map:
+            _video_store().add_video_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
 
     caption = zip_cap
     skey = source_key or _v_make_source_key(chat_id, topic_id)
