@@ -5991,6 +5991,68 @@ async def _v_fetch_multi_ratings(
         except Exception:
             pass
 
+    # 1b. Zero-key public JSON API (whatson-api: IMDb + Letterboxd + Rotten Tomatoes + Metacritic + TMDB)
+    wo_hit = False
+    if not mdblist_key and ((imdb_id and imdb_id.startswith("tt")) or tmdb_id):
+        wo_params = {"item_type": "movie" if is_movie else "tvshow"}
+        if imdb_id and imdb_id.startswith("tt"):
+            wo_params["imdbId"] = imdb_id
+        else:
+            wo_params["tmdbId"] = str(tmdb_id)
+        try:
+            async with sess.get(
+                "https://whatson-api.onrender.com/",
+                params=wo_params,
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                if resp.status == 200:
+                    wdata = await resp.json()
+                    wres = (wdata.get("results") or [None])[0]
+                    if isinstance(wres, dict):
+                        wo_hit = True
+
+                        def _wo_num(obj, *keys):
+                            if not isinstance(obj, dict):
+                                return None
+                            for k in keys:
+                                v = obj.get(k)
+                                if v is not None:
+                                    try:
+                                        fv = float(v)
+                                        if fv > 0:
+                                            return fv
+                                    except Exception:
+                                        pass
+                            return None
+
+                        im_v = _wo_num(wres.get("imdb"), "users_rating")
+                        if im_v and im_v <= 10:
+                            scores["imdb"] = f"{im_v:.1f}"
+
+                        lb_v = _wo_num(wres.get("letterboxd"), "users_rating")
+                        if lb_v and lb_v <= 5.0:
+                            scores["letterboxd"] = f"{lb_v:.1f}"
+
+                        rt_v = _wo_num(wres.get("rotten_tomatoes"), "critics_rating", "users_rating")
+                        if rt_v:
+                            pct = int(round(rt_v))
+                            if 1 <= pct <= 100:
+                                scores["rt"] = f"{pct}%"
+
+                        mc_v = _wo_num(wres.get("metacritic"), "critics_rating")
+                        if mc_v:
+                            mci = int(round(mc_v))
+                            if 1 <= mci <= 100:
+                                scores["metacritic"] = str(mci)
+
+                        tm_v = _wo_num(wres.get("tmdb"), "users_rating")
+                        if tm_v:
+                            tmi = int(round(tm_v * 10 if tm_v <= 10 else tm_v))
+                            if 1 <= tmi <= 100:
+                                scores["tmdb"] = f"{tmi}%"
+        except Exception:
+            pass
+
     # 2. Zero-key parallel public fetchers
     tasks = {}
 
@@ -6152,11 +6214,11 @@ async def _v_fetch_multi_ratings(
     if imdb_id and imdb_id.startswith("tt"):
         if "imdb" not in scores:
             tasks["cinemeta"] = _get_cinemeta()
-        if "imdb" not in scores or "metacritic" not in scores:
+        if not wo_hit and ("imdb" not in scores or "metacritic" not in scores):
             tasks["imdb_mc"] = _get_imdb_and_mc()
-        if is_movie and "letterboxd" not in scores:
+        if not wo_hit and is_movie and "letterboxd" not in scores:
             tasks["letterboxd"] = _get_letterboxd()
-    if title and "rt" not in scores:
+    if not wo_hit and title and "rt" not in scores:
         tasks["rt"] = _get_rotten_tomatoes(title, year)
     if "tmdb" not in scores:
         tasks["tmdb"] = _get_tmdb()
