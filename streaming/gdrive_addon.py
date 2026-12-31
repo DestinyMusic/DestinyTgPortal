@@ -947,7 +947,7 @@ async def _gd_walk_selected_folders(account: dict, root_folder_ids: list, folder
             f"trashed=false and ({parents_clause}) and ("
             "mimeType='application/vnd.google-apps.folder' "
             "or mimeType contains 'video/' "
-            "or name contains '.mkv' or name contains '.ts' or name contains '.m2ts' "
+            "or name contains '.mkv' or name contains '.mp4' or name contains '.ts' or name contains '.m2ts' "
             "or name contains '.vob' or name contains '.iso' or name contains '.zip' "
             "or name contains '.srt' or name contains '.vtt' or name contains '.ass')"
         )
@@ -1000,7 +1000,7 @@ async def _gd_sync_single_account(account: dict):
         vid_fields = "id,name,size,mimeType,parents,driveId,starred,thumbnailLink,createdTime,modifiedTime,videoMediaMetadata"
         sub_fields = "id,name,size,parents,driveId,starred"
         video_q = (
-            "trashed=false and (mimeType contains 'video/' or name contains '.mkv' or name contains '.ts' "
+            "trashed=false and (mimeType contains 'video/' or name contains '.mkv' or name contains '.mp4' or name contains '.ts' "
             "or name contains '.m2ts' or name contains '.vob' or name contains '.iso' or name contains '.zip')"
         )
         sub_q = "trashed=false and (name contains '.srt' or name contains '.vtt' or name contains '.ass')"
