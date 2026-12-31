@@ -250,12 +250,292 @@ _M_SPLIT_SCAN_WINDOW = 20
 _M_FS_CAP = 3 if _MUSIC_RAM_TIER == "low" else (5 if _MUSIC_RAM_TIER == "medium" else 10)
 _M_TAG_CAP = 8 if _MUSIC_RAM_TIER == "low" else (32 if _MUSIC_RAM_TIER == "medium" else 128)
 _M_TAIL_CAP = 4 if _MUSIC_RAM_TIER == "low" else (16 if _MUSIC_RAM_TIER == "medium" else 64)
-_M_ART_CAP = 8 if _MUSIC_RAM_TIER == "low" else (32 if _MUSIC_RAM_TIER == "medium" else 128)
+_M_ART_CAP = 0  # 0 MB RAM for covers — served zero-copy straight from disk via FileResponse
+_M_ART_CACHE_DIR = os.path.join(os.environ.get("SQLITE_CACHE_DIR", "/app/data"), "music_art")
+_M_ART_DISK_LIMIT_BYTES = int(os.environ.get("MUSIC_ART_DISK_MB", "300")) * 1024 * 1024
+_M_ART_MAX_SINGLE_BYTES = 15 * 1024 * 1024
+_M_ART_INFLIGHT = {}
+_M_ART_RR_IDX = 0
+_M_ART_WRITE_COUNT = 0
+_M_ART_SEM = asyncio.Semaphore(3 if _MUSIC_LOW_RAM else 6)
+_M_EMBED_ART_FORMATS = frozenset({
+    "flac", "alac", "m4a", "m4b", "mp3", "eac3-joc", "360ra", "opus", "ogg",
+    "dsf", "aiff", "wav", "wv", "ape", "mpc", "wma", "tta",
+})
 
 MUSIC_FAST_START_CACHE = TenantLRUProxy(lambda: _MusicLRU(_M_FS_CAP), group="music")
 MUSIC_TAG_SLICE_CACHE = TenantLRUProxy(lambda: _MusicLRU(_M_TAG_CAP), group="music")
 MUSIC_TAIL_SLICE_CACHE = TenantLRUProxy(lambda: _MusicLRU(_M_TAIL_CAP), group="music")
 MUSIC_ARTWORK_CACHE = TenantLRUProxy(lambda: _MusicLRU(_M_ART_CAP), group="music")
+
+
+def _music_can_have_embedded_art(track: dict) -> bool:
+    if not track:
+        return False
+    fmt = str(track.get("format") or "").lower()
+    if fmt in _M_EMBED_ART_FORMATS or track.get("isAtmos") or track.get("is360"):
+        return True
+    fn = str(track.get("fileName") or track.get("fname") or "").lower()
+    ext = fn.rsplit(".", 1)[-1] if "." in fn else ""
+    return ext in _M_EMBED_ART_FORMATS
+
+
+def _music_art_key(track: dict) -> str:
+    if not track:
+        return ""
+    if track.get("zip_cover_offset") is not None and int(track.get("zip_cover_size") or 0) > 0:
+        return f"z_{str(track['chat_id']).replace('-', 'n')}_{int(track['msg_id'])}_{int(track['zip_cover_offset'])}"
+    return f"t_{re.sub(r'[^A-Za-z0-9_-]', '_', str(track.get('id') or ''))[:64]}"
+
+
+def _music_art_detect_ext_mime(raw_b: bytes):
+    if raw_b[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", "image/png"
+    if raw_b[:4] == b"RIFF" and raw_b[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    return ".jpg", "image/jpeg"
+
+
+def _music_art_find_disk(art_key: str):
+    """Returns (path, mime, size) for a cached original cover, or (None, None, 0)."""
+    if not art_key:
+        return None, None, 0
+    for ext, mime in ((".jpg", "image/jpeg"), (".png", "image/png"), (".webp", "image/webp")):
+        p = os.path.join(_M_ART_CACHE_DIR, f"{art_key}{ext}")
+        if os.path.isfile(p):
+            try:
+                sz = os.path.getsize(p)
+                if sz > 0:
+                    return p, mime, sz
+            except OSError:
+                pass
+    return None, None, 0
+
+
+def _music_art_is_missing_key(art_key: str) -> bool:
+    if not art_key:
+        return False
+    p = os.path.join(_M_ART_CACHE_DIR, f"{art_key}.none")
+    if os.path.isfile(p):
+        try:
+            if (time.time() - os.path.getmtime(p)) < 86400:
+                return True
+            os.remove(p)
+        except OSError:
+            pass
+    return False
+
+
+def _music_art_is_missing(tid: str) -> bool:
+    tr = _music_store().get_music_track(str(tid))
+    return _music_art_is_missing_key(_music_art_key(tr)) if tr else False
+
+
+def _music_art_cached_size(tid: str) -> int:
+    try:
+        tr = _music_store().get_music_track(str(tid))
+        if tr:
+            _, _, sz = _music_art_find_disk(_music_art_key(tr))
+            if sz > 0:
+                return sz
+            if tr.get("zip_cover_size"):
+                return int(tr["zip_cover_size"])
+    except Exception:
+        pass
+    return 65536
+
+
+def _music_art_prune_disk_sync():
+    try:
+        if not os.path.isdir(_M_ART_CACHE_DIR):
+            return
+        files = []
+        total = 0
+        for ent in os.scandir(_M_ART_CACHE_DIR):
+            if not ent.is_file():
+                continue
+            st = ent.stat()
+            total += st.st_size
+            files.append((st.st_mtime, st.st_size, ent.path))
+        if total <= _M_ART_DISK_LIMIT_BYTES:
+            return
+        target = int(_M_ART_DISK_LIMIT_BYTES * 0.80)
+        files.sort(key=lambda x: x[0])
+        for _, sz, fp in files:
+            if total <= target:
+                break
+            try:
+                os.remove(fp)
+                total -= sz
+            except OSError:
+                pass
+    except Exception:
+        pass
+
+
+def _music_art_save_disk_sync(art_key: str, raw_b: bytes):
+    global _M_ART_WRITE_COUNT
+    os.makedirs(_M_ART_CACHE_DIR, exist_ok=True)
+    ext, mime = _music_art_detect_ext_mime(raw_b)
+    dst = os.path.join(_M_ART_CACHE_DIR, f"{art_key}{ext}")
+    tmp = f"{dst}.tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(raw_b)
+    os.replace(tmp, dst)
+    _M_ART_WRITE_COUNT += 1
+    if _M_ART_WRITE_COUNT % 40 == 0:
+        _music_art_prune_disk_sync()
+    return dst, mime
+
+
+def _music_art_mark_missing_sync(art_key: str):
+    try:
+        os.makedirs(_M_ART_CACHE_DIR, exist_ok=True)
+        open(os.path.join(_M_ART_CACHE_DIR, f"{art_key}.none"), "wb").close()
+    except OSError:
+        pass
+
+
+def _music_parse_flac_pic_loc(buf: bytes):
+    """Locates embedded FLAC PICTURE block without re-encoding. Returns {'offset','size','data'} or None."""
+    if not buf or len(buf) < 8 or buf[:4] != b"fLaC":
+        return None
+    pos, n = 4, len(buf)
+    fallback = None
+    while pos + 4 <= n:
+        hdr = buf[pos]
+        is_last = bool(hdr & 0x80)
+        btype = hdr & 0x7F
+        blen = int.from_bytes(buf[pos + 1:pos + 4], "big")
+        p0 = pos + 4
+        if btype == 6 and p0 + 32 <= n:
+            pic_type = int.from_bytes(buf[p0:p0 + 4], "big")
+            mlen = int.from_bytes(buf[p0 + 4:p0 + 8], "big")
+            m_end = p0 + 8 + mlen
+            if m_end + 4 <= n:
+                dlen = int.from_bytes(buf[m_end:m_end + 4], "big")
+                len_pos = m_end + 4 + dlen + 16
+                if len_pos + 4 <= n:
+                    img_len = int.from_bytes(buf[len_pos:len_pos + 4], "big")
+                    img_off = len_pos + 4
+                    if 0 < img_len <= _M_ART_MAX_SINGLE_BYTES:
+                        hit = {
+                            "offset": img_off,
+                            "size": img_len,
+                            "data": buf[img_off:img_off + img_len] if (img_off + img_len <= n) else None,
+                        }
+                        if pic_type == 3:
+                            return hit
+                        if fallback is None:
+                            fallback = hit
+        pos = p0 + blen
+        if is_last:
+            break
+        if pos >= n:
+            if fallback is not None:
+                return fallback
+            if pos < _M_ART_MAX_SINGLE_BYTES:
+                return {"seek_to": pos}
+            break
+    return fallback
+
+
+def _music_parse_mp4_covr_loc(buf: bytes, base_offset: int = 0):
+    """Locates untouched embedded MP4/ALAC/M4A covr atom image bytes."""
+    if not buf:
+        return None
+    n = len(buf)
+    search_at = 0
+    while True:
+        idx = buf.find(b"covr", search_at)
+        if idx < 4:
+            return None
+        search_at = idx + 4
+        covr_sz = int.from_bytes(buf[idx - 4:idx], "big")
+        if covr_sz < 24:
+            continue
+        box_end = min(n, idx - 4 + covr_sz)
+        d_idx = buf.find(b"data", idx + 4, box_end)
+        if d_idx >= idx + 8 and d_idx + 12 <= n:
+            d_sz = int.from_bytes(buf[d_idx - 4:d_idx], "big")
+            img_len = d_sz - 16
+            img_rel = d_idx + 12
+            if 0 < img_len <= _M_ART_MAX_SINGLE_BYTES:
+                return {
+                    "offset": base_offset + img_rel,
+                    "size": img_len,
+                    "data": buf[img_rel:img_rel + img_len] if (img_rel + img_len <= n) else None,
+                }
+
+
+def _music_parse_id3_pic_sync(buf: bytes):
+    """Extracts untouched original APIC/PIC cover bytes from an ID3v2 tag (head or tail)."""
+    if not buf:
+        return None
+    pos = buf.find(b"ID3")
+    if pos < 0 or pos + 10 > len(buf):
+        return None
+    tag_sz = 10 + (
+        ((buf[pos + 6] & 0x7F) << 21)
+        | ((buf[pos + 7] & 0x7F) << 14)
+        | ((buf[pos + 8] & 0x7F) << 7)
+        | (buf[pos + 9] & 0x7F)
+    )
+    if tag_sz <= 10 or tag_sz > _M_ART_MAX_SINGLE_BYTES:
+        return None
+    if pos + tag_sz > len(buf):
+        return {"need_total": pos + tag_sz}
+    try:
+        from mutagen.id3 import ID3
+        tags = ID3(io.BytesIO(buf[pos:pos + tag_sz]))
+        pics = list(tags.getall("APIC")) + list(tags.getall("PIC"))
+        if not pics:
+            return None
+        pics.sort(key=lambda f: 0 if getattr(f, "type", 0) == 3 else 1)
+        raw_d = getattr(pics[0], "data", None)
+        if raw_d and 0 < len(raw_d) <= _M_ART_MAX_SINGLE_BYTES:
+            return {"data": bytes(raw_d)}
+    except Exception:
+        pass
+    return None
+
+
+def _music_parse_ogg_ape_pic_sync(buf: bytes, file_name: str):
+    """Extracts untouched cover bytes from Ogg/Opus METADATA_BLOCK_PICTURE or APEv2 Cover Art."""
+    if not buf:
+        return None
+    try:
+        if b"APETAGEX" in buf:
+            from mutagen.apev2 import APEv2
+            tags = APEv2(io.BytesIO(buf))
+            for k in ("Cover Art (Front)", "cover art (front)", "Cover Art"):
+                if k in tags:
+                    raw = bytes(tags[k].value)
+                    nul = raw.find(b"\x00")
+                    img_b = raw[nul + 1:] if nul >= 0 else raw
+                    if 0 < len(img_b) <= _M_ART_MAX_SINGLE_BYTES:
+                        return img_b
+        bio = io.BytesIO(buf)
+        bio.name = file_name or "track.ogg"
+        mf = MutagenFile(bio)
+        tags = getattr(mf, "tags", None) if mf is not None else None
+        if tags:
+            b64_list = tags.get("metadata_block_picture") or tags.get("METADATA_BLOCK_PICTURE")
+            if b64_list:
+                raw_blk = base64.b64decode(b64_list[0])
+                if len(raw_blk) >= 32:
+                    mlen = int.from_bytes(raw_blk[4:8], "big")
+                    d_off = 8 + mlen
+                    dlen = int.from_bytes(raw_blk[d_off:d_off + 4], "big")
+                    l_off = d_off + 4 + dlen + 16
+                    img_len = int.from_bytes(raw_blk[l_off:l_off + 4], "big")
+                    img_b = raw_blk[l_off + 4:l_off + 4 + img_len]
+                    if 0 < len(img_b) <= _M_ART_MAX_SINGLE_BYTES:
+                        return img_b
+    except Exception:
+        pass
+    return None
+    
 MUSIC_PREWARM_TASKS = TenantDictProxy(dict, group="music")
 MUSIC_RECENT_REQUESTS = TenantListProxy(list, group="music")
 _MUSIC_DEFAULT_ICON_BYTES = None
@@ -2007,9 +2287,9 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
         for _p in parts_map:
             _music_store().add_music_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
 
-    # 3. Collect all streamable STORED (0) & DEFLATE (8) audio tracks + optional album cover
+    # 3. Collect all streamable STORED (0) & DEFLATE (8) audio tracks + per-folder original covers
     audio_entries = []
-    cover_candidates = []
+    covers_by_dir = {}
     unsupported_audio_count = 0
 
     for idx, e in enumerate(entries):
@@ -2033,9 +2313,11 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
                 audio_entries.append((idx, e, raw_name, base_file, ext))
             else:
                 unsupported_audio_count += 1
-        elif low_file.endswith(MUSIC_ZIP_COVER_EXTS) and method in (0, 8) and 0 < uncomp <= 5_000_000:
+        elif low_file.endswith(MUSIC_ZIP_COVER_EXTS) and method in (0, 8) and 0 < uncomp <= _M_ART_MAX_SINGLE_BYTES:
             priority = 0 if any(k in low_file for k in ("cover", "folder", "front", "album", "artwork")) else 1
-            cover_candidates.append((priority, e, low_file))
+            norm_p = raw_name.replace("\\", "/")
+            c_dir = norm_p.rsplit("/", 1)[0].strip("/").lower() if "/" in norm_p else ""
+            covers_by_dir.setdefault(c_dir, []).append((priority, e, low_file))
 
     if not audio_entries:
         if unsupported_audio_count > 0:
@@ -2053,11 +2335,11 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
                 del MUSIC_STATE["recent_errors"][50:]
         return []
 
-    # 4. Resolve optional cover art offset once for the entire album (tiny 4 KB local-header read)
-    zip_cover = None
-    if cover_candidates:
-        cover_candidates.sort(key=lambda x: x[0])
-        _, cov_entry, cov_low = cover_candidates[0]
+    # 4. Resolve per-folder cover offsets (supports multi-album & multi-disc ZIPs, 0% compression)
+    resolved_covers = {}
+    for c_dir, c_list in list(covers_by_dir.items())[:50]:
+        c_list.sort(key=lambda x: x[0])
+        _, cov_entry, cov_low = c_list[0]
         cov_loc = int(cov_entry["loc_off"])
         cov_lh = _m_parse_local_zip_hdr(await zip_read(cov_loc, min(4096, total_zip_size - cov_loc)))
         if cov_lh:
@@ -2067,13 +2349,28 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
             cov_comp = int(cov_entry.get("comp_size") or cov_uncomp)
             if cov_off + (cov_comp if cov_method == 8 else cov_uncomp) <= total_zip_size:
                 cov_mime = "image/png" if cov_low.endswith(".png") else ("image/webp" if cov_low.endswith(".webp") else "image/jpeg")
-                zip_cover = {
+                resolved_covers[c_dir] = {
                     "offset": cov_off,
                     "size": cov_uncomp,
                     "method": cov_method,
                     "comp_size": cov_comp,
                     "mime": cov_mime,
                 }
+
+    global_zip_cover = resolved_covers.get("") or (next(iter(resolved_covers.values())) if len(resolved_covers) == 1 else None)
+
+    def _pick_track_zip_cover(raw_entry_name: str):
+        if not resolved_covers:
+            return None
+        norm_p = raw_entry_name.replace("\\", "/")
+        probe = norm_p.rsplit("/", 1)[0].strip("/").lower() if "/" in norm_p else ""
+        while True:
+            if probe in resolved_covers:
+                return resolved_covers[probe]
+            if "/" not in probe:
+                break
+            probe = probe.rsplit("/", 1)[0]
+        return global_zip_cover
 
     zip_album_fallback = re.sub(r"\.zip(\.\d{2,3})?$", "", _music_decode_percent(zip_name), flags=re.I).strip()
     keep = any(flag in zip_cap.lower() for flag in ("/keep", "/ig", "#keep"))
@@ -2109,10 +2406,14 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
 
         MUSIC_STATE["current_item"] = f"#{anchor_msg_id} [ZIP {len(results) + 1}/{len(audio_entries)}] • {base_file[:45]}"
 
+        zip_cover = _pick_track_zip_cover(raw_name)
         clean_base_file = _music_decode_percent(base_file)
         fallback_title, fallback_artist = _music_parse_filename_fallback(clean_base_file)
         folder_parts = [_music_decode_percent(p) for p in raw_name.replace("\\", "/").split("/")[:-1] if p]
-        album = folder_parts[-1] if folder_parts else (zip_album_fallback or None)
+        if len(folder_parts) >= 2 and re.fullmatch(r"(?:cd|disc|disk)[\s._-]*\d+", folder_parts[-1], re.I):
+            album = folder_parts[-2]
+        else:
+            album = folder_parts[-1] if folder_parts else (zip_album_fallback or None)
 
         title = fallback_title
         artist = fallback_artist
@@ -2630,7 +2931,7 @@ def _music_format_track_for_client(t, base_url):
         payload["duration"] = round(t["duration"])
     if is_atmos:
         payload["atmos"] = True
-    if t.get("hasArtwork"):
+    if t.get("hasArtwork") or _music_can_have_embedded_art(t):
         payload["artworkURL"] = f"{base_url}/artwork/{tid}"
         payload["albumArtworkURL"] = f"{base_url}/artwork/{tid}"
     if t.get("isrc"):
@@ -4312,71 +4613,238 @@ async def _music_stream_meta_handler(request):
     )
 
 
-async def _music_fetch_artwork_bytes(tid):
-    cached = MUSIC_ARTWORK_CACHE.get(tid)
-    if cached:
-        return cached
-    track = await asyncio.to_thread(_music_store().get_music_track, str(tid))
+async def _music_ensure_artwork_file(tid: str):
+    """
+    Resolves & caches the 100% untouched original cover (ZIP folder cover -> embedded track cover -> TG thumb)
+    strictly on disk for zero-RAM FileResponse serving. Returns (disk_path, mime) or (None, None).
+    """
+    tid_s = str(tid)
+    track = await asyncio.to_thread(_music_store().get_music_track, tid_s)
     if not track:
-        return None
-    chat_id, msg_id = int(track["chat_id"]), int(track["msg_id"])
-    owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
-    pool, _ = await _music_get_bot_pool(owner_id, chat_id, msg_id)
-    client = pool[0] if pool else (await _music_get_history_client() or app)
+        return None, None
 
-    # 1. If album cover exists inside the STORED or DEFLATE ZIP, stream/inflate those exact bytes
-    if track.get("zip_cover_offset") is not None and int(track.get("zip_cover_size") or 0) > 0:
-        cov_off = int(track["zip_cover_offset"])
-        cov_method = int(track.get("zip_cover_method") or 0)
-        cov_read_sz = int(track.get("zip_cover_comp_size") or track["zip_cover_size"]) if cov_method == 8 else int(track["zip_cover_size"])
-        parts = track.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": cov_off + cov_read_sz, "size": cov_off + cov_read_sz}]
-        buf = bytearray()
-        async with aclosing(
-            parallel_stream_generator(client, chat_id, parts, cov_off, cov_read_sz, valid_pool=pool)
-        ) as art_stream:
-            async for chunk in art_stream:
-                buf.extend(chunk)
-                if len(buf) >= cov_read_sz:
-                    break
-        raw_img = bytes(buf[:cov_read_sz])
-        if raw_img and cov_method == 8:
-            try:
-                raw_img = await asyncio.to_thread(zlib.decompress, raw_img, -zlib.MAX_WBITS)
-            except Exception:
-                raw_img = b""
-        if raw_img:
-            MUSIC_ARTWORK_CACHE.set(str(tid), raw_img)
-            return raw_img
+    art_key = _music_art_key(track)
+    dpath, dmime, _ = _music_art_find_disk(art_key)
+    if dpath:
+        return dpath, dmime
+    if _music_art_is_missing_key(art_key):
+        return None, None
 
-    # 2. Fallback to Telegram message thumbnail
-    msg = await get_client_msg(client, chat_id, msg_id)
-    media = msg.audio or msg.document
-    thumbs = getattr(media, "thumbs", None) or []
-    if not thumbs:
-        return None
-    thumb_bio = await client.download_media(thumbs[-1].file_id, in_memory=True)
-    raw_jpg = thumb_bio.getvalue() if hasattr(thumb_bio, "getvalue") else bytes(thumb_bio)
-    if raw_jpg:
-        MUSIC_ARTWORK_CACHE.set(str(tid), raw_jpg)
-    return raw_jpg
+    inflight_key = art_key or tid_s
+    if inflight_key in _M_ART_INFLIGHT:
+        return await _M_ART_INFLIGHT[inflight_key]
+
+    async def _load():
+        global _M_ART_RR_IDX
+        async with _M_ART_SEM:
+            p2, m2, _ = _music_art_find_disk(art_key)
+            if p2:
+                return p2, m2
+
+            chat_id, msg_id = int(track["chat_id"]), int(track["msg_id"])
+            owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
+            pool, _ = await _music_get_bot_pool(owner_id, chat_id, msg_id)
+            if pool:
+                rr = _M_ART_RR_IDX % len(pool)
+                _M_ART_RR_IDX += 1
+                client = pool[rr]
+                ordered_pool = pool[rr:] + pool[:rr]
+            else:
+                client = await _music_get_history_client() or app
+                ordered_pool = [client]
+
+            raw_img = b""
+            zip_offset = int(track.get("zip_data_offset") or 0)
+            zip_method = int(track.get("zip_method") or 0)
+            zip_comp_size = int(track.get("zip_comp_size") or 0)
+            total_size = int(track.get("sizeBytes") or 0)
+
+            async def _read_raw_range(parts_m, off: int, length: int) -> bytes:
+                if length <= 0 or off < 0:
+                    return b""
+                buf = bytearray()
+                async with aclosing(
+                    parallel_stream_generator(client, chat_id, parts_m, off, length, valid_pool=ordered_pool)
+                ) as strm:
+                    async for ch in strm:
+                        buf.extend(ch)
+                        if len(buf) >= length:
+                            break
+                return bytes(buf[:length])
+
+            # 1. Loose per-folder cover inside ZIP (exact untouched bytes)
+            if track.get("zip_cover_offset") is not None and int(track.get("zip_cover_size") or 0) > 0:
+                cov_off = int(track["zip_cover_offset"])
+                cov_method = int(track.get("zip_cover_method") or 0)
+                cov_read_sz = int(track.get("zip_cover_comp_size") or track["zip_cover_size"]) if cov_method == 8 else int(track["zip_cover_size"])
+                if 0 < cov_read_sz <= _M_ART_MAX_SINGLE_BYTES:
+                    c_parts = track.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": cov_off + cov_read_sz, "size": cov_off + cov_read_sz}]
+                    raw_img = await _read_raw_range(c_parts, cov_off, cov_read_sz)
+                    if raw_img and cov_method == 8:
+                        try:
+                            raw_img = await asyncio.to_thread(zlib.decompress, raw_img, -zlib.MAX_WBITS)
+                        except Exception:
+                            raw_img = b""
+
+            # 2. Extract untouched embedded cover directly from the audio track itself
+            if not raw_img and total_size > 0 and _music_can_have_embedded_art(track):
+                fname = str(track.get("fileName") or f"{tid_s}.flac")
+                ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else str(track.get("format") or "").lower()
+                is_mp4 = ext in ("m4a", "m4b", "m4p", "alac") or bool(track.get("isAtmos")) or bool(track.get("is360"))
+
+                async def _read_track_slice(off: int, length: int) -> bytes:
+                    if length <= 0 or off < 0 or off >= total_size:
+                        return b""
+                    want = min(length, total_size - off)
+                    # Reuse fast-start / tag RAM buffer if already warm (0 Telegram RPCs!)
+                    if off == 0:
+                        fs_b = MUSIC_FAST_START_CACHE.get(tid_s)
+                        if fs_b and len(fs_b) >= want:
+                            return fs_b[:want]
+                    if zip_method == 8 and zip_comp_size > 0:
+                        if off + want > 4 * 1024 * 1024:
+                            return b""
+                        d_parts = track.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": zip_offset + zip_comp_size, "size": zip_offset + zip_comp_size}]
+                        buf_d = bytearray()
+                        async with aclosing(
+                            _music_deflate_stream_generator(client, chat_id, d_parts, zip_offset, zip_comp_size, off, want, valid_pool=ordered_pool)
+                        ) as dstrm:
+                            async for ch in dstrm:
+                                buf_d.extend(ch)
+                                if len(buf_d) >= want:
+                                    break
+                        return bytes(buf_d[:want])
+                    t_parts = track.get("zip_parts") or [{"msg_id": msg_id, "start": 0, "end": zip_offset + total_size, "size": zip_offset + total_size}]
+                    return await _read_raw_range(t_parts, zip_offset + off, want)
+
+                try:
+                    head_len = min(1048576, total_size)
+                    head = await _read_track_slice(0, head_len)
+
+                    # 2a. FLAC native PICTURE block (handles multi-MB 3000x3000 PNGs cleanly)
+                    if head[:4] == b"fLaC":
+                        floc = _music_parse_flac_pic_loc(head)
+                        if floc and floc.get("seek_to"):
+                            seek_pos = int(floc["seek_to"])
+                            jump_buf = await _read_track_slice(seek_pos, min(262144, total_size - seek_pos))
+                            floc = _music_parse_flac_pic_loc(b"fLaC" + jump_buf)
+                            if floc and "offset" in floc:
+                                floc["offset"] = int(floc["offset"]) - 4 + seek_pos
+                        if floc and "offset" in floc and "size" in floc:
+                            if floc.get("data") is not None:
+                                raw_img = floc["data"]
+                            else:
+                                off_i, sz_i = int(floc["offset"]), int(floc["size"])
+                                if off_i < len(head):
+                                    rem_b = await _read_track_slice(len(head), (off_i + sz_i) - len(head))
+                                    cand = head[off_i:] + rem_b
+                                else:
+                                    cand = await _read_track_slice(off_i, sz_i)
+                                if len(cand) == sz_i:
+                                    raw_img = cand
+
+                    # 2b. MP4 / ALAC / M4A / Atmos covr atom (head or trailing moov)
+                    elif is_mp4 or (len(head) >= 12 and head[4:8] == b"ftyp"):
+                        cloc = _music_parse_mp4_covr_loc(head, base_offset=0)
+                        if cloc:
+                            if cloc.get("data") is not None:
+                                raw_img = cloc["data"]
+                            else:
+                                off_i, sz_i = int(cloc["offset"]), int(cloc["size"])
+                                rem_b = await _read_track_slice(len(head), (off_i + sz_i) - len(head))
+                                cand = head[off_i:] + rem_b
+                                if len(cand) == sz_i:
+                                    raw_img = cand
+                        elif total_size > head_len and b"moov" not in head:
+                            tail_len = min(1572864, total_size)
+                            tail_off = total_size - tail_len
+                            tail_b = await _read_track_slice(tail_off, tail_len)
+                            cloc2 = _music_parse_mp4_covr_loc(tail_b, base_offset=tail_off)
+                            if cloc2 and cloc2.get("data") is not None:
+                                raw_img = cloc2["data"]
+
+                    # 2c. ID3v2 APIC at start (MP3 / FLAC-ID3)
+                    elif head[:3] == b"ID3":
+                        ires = await asyncio.to_thread(_music_parse_id3_pic_sync, head)
+                        if ires and ires.get("need_total") and ires["need_total"] <= _M_ART_MAX_SINGLE_BYTES:
+                            extra = await _read_track_slice(len(head), ires["need_total"] - len(head))
+                            ires = await asyncio.to_thread(_music_parse_id3_pic_sync, head + extra)
+                        if ires and ires.get("data"):
+                            raw_img = ires["data"]
+
+                    # 2d. DSF exact 64-bit metadata_offset tail ID3v2
+                    elif head[:4] == b"DSD " and len(head) >= 28:
+                        meta_off = int.from_bytes(head[20:28], "little")
+                        if 0 < meta_off < total_size and (total_size - meta_off) <= _M_ART_MAX_SINGLE_BYTES:
+                            dsf_tag = await _read_track_slice(meta_off, total_size - meta_off)
+                            ires = await asyncio.to_thread(_music_parse_id3_pic_sync, dsf_tag)
+                            if ires and ires.get("data"):
+                                raw_img = ires["data"]
+
+                    # 2e. Ogg / Opus METADATA_BLOCK_PICTURE or tail ID3v2/APEv2 (WAV, AIFF, WV, APE)
+                    else:
+                        raw_img = (await asyncio.to_thread(_music_parse_ogg_ape_pic_sync, head, fname)) or b""
+                        if not raw_img and total_size > head_len and ext in ("wav", "aiff", "aif", "wv", "ape", "mpc"):
+                            t_len = min(1048576, total_size)
+                            t_buf = await _read_track_slice(total_size - t_len, t_len)
+                            ires = await asyncio.to_thread(_music_parse_id3_pic_sync, t_buf)
+                            if ires and ires.get("data"):
+                                raw_img = ires["data"]
+                            else:
+                                raw_img = (await asyncio.to_thread(_music_parse_ogg_ape_pic_sync, t_buf, fname)) or b""
+                except Exception:
+                    raw_img = b""
+
+            # 3. Last-resort fallback: Telegram message thumbnail (only if file has no cover of its own)
+            if not raw_img and not track.get("is_zip_entry"):
+                try:
+                    msg = await get_client_msg(client, chat_id, msg_id)
+                    media = msg.audio or msg.document
+                    thumbs = getattr(media, "thumbs", None) or []
+                    if thumbs:
+                        thumb_bio = await client.download_media(thumbs[-1].file_id, in_memory=True)
+                        raw_img = thumb_bio.getvalue() if hasattr(thumb_bio, "getvalue") else bytes(thumb_bio)
+                except Exception:
+                    raw_img = b""
+
+            if not raw_img:
+                await asyncio.to_thread(_music_art_mark_missing_sync, art_key)
+                return None, None
+
+            return await asyncio.to_thread(_music_art_save_disk_sync, art_key, raw_img)
+
+    task = asyncio.create_task(_load())
+    _M_ART_INFLIGHT[inflight_key] = task
+    try:
+        return await task
+    finally:
+        _M_ART_INFLIGHT.pop(inflight_key, None)
+
+
+def _music_art_file_response(request, art_path: str, art_mime: str, etag: str):
+    hdrs = _music_cors_headers({
+        "Content-Type": art_mime,
+        "Cache-Control": "public, max-age=604800, immutable",
+        "ETag": etag,
+    })
+    if request.method.upper() == "HEAD":
+        hdrs["Content-Length"] = str(os.path.getsize(art_path))
+        return web.Response(status=200, headers=hdrs)
+    return web.FileResponse(art_path, headers=hdrs)
+
 
 async def _music_artwork_handler(request):
     if not _music_check_secret(request):
         return web.Response(status=401, text="Unauthorized", headers=_music_cors_headers())
     tid = str(request.match_info.get("id", ""))
+    etag = f'"{tid}-art-raw"'
+    if request.headers.get("If-None-Match") == etag:
+        return web.Response(status=304, headers=_music_cors_headers({"Cache-Control": "public, max-age=604800, immutable", "ETag": etag}))
     try:
-        raw_jpg = await _music_fetch_artwork_bytes(tid)
-        if not raw_jpg:
+        art_path, art_mime = await _music_ensure_artwork_file(tid)
+        if not art_path:
             return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
-        track = (await asyncio.to_thread(_music_store().get_music_track, tid)) or {}
-        art_mime = track.get("zip_cover_mime") or (
-            "image/png" if raw_jpg[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-        )
-        return web.Response(
-            body=raw_jpg,
-            content_type=art_mime,
-            headers=_music_cors_headers({"Cache-Control": "public, max-age=86400, immutable", "ETag": f'"{tid}-art"'}),
-        )
+        return _music_art_file_response(request, art_path, art_mime, etag)
     except Exception:
         return web.Response(status=404, text="Artwork unavailable", headers=_music_cors_headers())
 
@@ -4706,19 +5174,21 @@ async def _music_webdav_handler(request):
             parts = ['<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n']
 
             def _emit_cover_xml(dir_t: tuple, cov_tid: str):
+                cov_sz = _music_art_cached_size(cov_tid)
                 parts.append(
                     f"  <D:response><D:href>{_music_dav_href(base_prefix, *dir_t, 'cover.jpg')}</D:href><D:propstat><D:prop>"
                     f"<D:resourcetype/><D:displayname>cover.jpg</D:displayname>"
-                    f"<D:getcontentlength>32768</D:getcontentlength>"
+                    f"<D:getcontentlength>{cov_sz}</D:getcontentlength>"
                     f"<D:getcontenttype>image/jpeg</D:getcontenttype>"
-                    f"<D:getetag>&quot;{cov_tid}-art&quot;</D:getetag>"
+                    f"<D:getetag>&quot;{cov_tid}-art-raw&quot;</D:getetag>"
                     f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
                 )
 
             def _emit_dir_children(sl: list, dir_t: tuple, recursive: bool, rec_depth: int = 0):
                 _, cdirs, cfiles, cov_tid = store.dav_catalog_list_dir(sl)
-                if cov_tid:
-                    _emit_cover_xml(dir_t, cov_tid)
+                eff_cov = cov_tid or (str(cfiles[0]["id"]) if (cfiles and _music_can_have_embedded_art(cfiles[0])) else None)
+                if eff_cov and not _music_art_is_missing(eff_cov):
+                    _emit_cover_xml(dir_t, eff_cov)
                 if cdirs:
                     for dname in cdirs:
                         nxt_t = dir_t + (dname,)
@@ -4742,9 +5212,10 @@ async def _music_webdav_handler(request):
 
             # Single-file PROPFIND (cover.jpg or audio track)
             if segs_lower and segs_lower[-1] == "cover.jpg":
-                p_tuple, _, _, cov_tid = store.dav_catalog_list_dir(segs_lower[:-1])
-                if p_tuple is not None and cov_tid:
-                    _emit_cover_xml(p_tuple, cov_tid)
+                p_tuple, _, p_files, cov_tid = store.dav_catalog_list_dir(segs_lower[:-1])
+                eff_cov = cov_tid or (str(p_files[0]["id"]) if (p_files and _music_can_have_embedded_art(p_files[0])) else None)
+                if p_tuple is not None and eff_cov and not _music_art_is_missing(eff_cov):
+                    _emit_cover_xml(p_tuple, eff_cov)
                     parts.append("</D:multistatus>")
                     return 207, "".join(parts)
                 return 404, "Not found"
@@ -4774,22 +5245,17 @@ async def _music_webdav_handler(request):
                 headers=_music_cors_headers(),
             )
         if segs_lower[-1] == "cover.jpg":
-            _, _, _, cov_tid = await asyncio.to_thread(store.dav_catalog_list_dir, segs_lower[:-1])
-            if not cov_tid:
+            _, _, p_files, cov_tid = await asyncio.to_thread(store.dav_catalog_list_dir, segs_lower[:-1])
+            eff_cov = cov_tid or (str(p_files[0]["id"]) if (p_files and _music_can_have_embedded_art(p_files[0])) else None)
+            if not eff_cov:
                 return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
-            raw_jpg = await _music_fetch_artwork_bytes(cov_tid)
-            if not raw_jpg:
+            art_etag = f'"{eff_cov}-art-raw"'
+            if request.headers.get("If-None-Match") == art_etag:
+                return web.Response(status=304, headers=_music_cors_headers({"Cache-Control": "public, max-age=604800, immutable", "ETag": art_etag}))
+            art_path, art_mime = await _music_ensure_artwork_file(eff_cov)
+            if not art_path:
                 return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
-            art_mime = "image/png" if raw_jpg[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-            return web.Response(
-                body=b"" if method == "HEAD" else raw_jpg,
-                content_type=art_mime,
-                headers=_music_cors_headers({
-                    "Content-Length": str(len(raw_jpg)),
-                    "Cache-Control": "public, max-age=86400, immutable",
-                    "ETag": f'"{cov_tid}-art"',
-                }),
-            )
+            return _music_art_file_response(request, art_path, art_mime, art_etag)
         tid = await asyncio.to_thread(store.dav_resolve_track_id, segs_lower)
         if not tid or not await asyncio.to_thread(store.has_music_track, tid):
             return web.Response(status=404, text="File not found", headers=_music_cors_headers())
@@ -4860,7 +5326,7 @@ def _subsonic_song_obj(t):
         "samplingRate": int(t.get("sampleRate") or 44100),
         "bitDepth": int(t.get("bitDepth") or 16),
         "channelCount": 6 if t.get("isAtmos") else 2,
-        "coverArt": str(t["id"]) if t.get("hasArtwork") else None,
+        "coverArt": str(t["id"]) if (t.get("hasArtwork") or _music_can_have_embedded_art(t)) else None,
         "genre": re.sub(r"^\d+\s*-\s*", "", t.get("_webdav_quality") or _music_classify_quality_folder(t)),
         "path": f"{t.get('_webdav_source') or 'Library'}/{t.get('_webdav_quality') or 'Audio'}/{alb}/{t.get('_webdav_filename') or t['id']}",
         "type": "music",
@@ -4982,11 +5448,13 @@ async def _music_subsonic_handler(request):
         raw_cid = str(params.get("id", ""))
         tid = await asyncio.to_thread(store.subsonic_resolve_cover_tid, raw_cid)
         if tid:
+            art_etag = f'"{tid}-art-raw"'
+            if request.headers.get("If-None-Match") == art_etag:
+                return web.Response(status=304, headers=_music_cors_headers({"Cache-Control": "public, max-age=604800, immutable", "ETag": art_etag}))
             try:
-                raw_jpg = await _music_fetch_artwork_bytes(tid)
-                if raw_jpg:
-                    art_mime = "image/png" if raw_jpg[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-                    return web.Response(body=raw_jpg, content_type=art_mime, headers=_music_cors_headers({"Cache-Control": "public, max-age=86400"}))
+                art_path, art_mime = await _music_ensure_artwork_file(tid)
+                if art_path:
+                    return _music_art_file_response(request, art_path, art_mime, art_etag)
             except Exception:
                 pass
         return await _music_icon_handler(request)
