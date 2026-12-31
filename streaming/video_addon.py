@@ -2852,7 +2852,9 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0, diag
                     if flag & 0x01:
                         cd_enc += 1
                     if len(cd_samples) < 4:
-                        cd_samples.append(f"{name.split('/')[-1][:36]}(m={method},sz={uncomp})")
+                        _bn = name.split("/")[-1].split("\\")[-1]
+                        _ex = _bn.rsplit(".", 1)[-1].lower() if "." in _bn else "?"
+                        cd_samples.append(f"{_bn[:24]}..[{_ex}](m={method},sz={uncomp})")
                 phys_sz = uncomp if method == 0 else comp
                 if (flag & 0x01) or method not in (0, 8) or uncomp <= 0 or phys_sz <= 0:
                     continue
