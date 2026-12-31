@@ -170,7 +170,9 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_mt_dav_cover ON music_tracks(src_dir_l, src_dir, qual_dir_l, qual_dir, alb_dir_l, alb_dir);
                 CREATE INDEX IF NOT EXISTS idx_mt_art_cover ON music_tracks(artist_id, artist, album_id, has_art, id);
                 CREATE INDEX IF NOT EXISTS idx_mt_qual_cover ON music_tracks(qual_dir_l, qual_dir, alb_dir_l, alb_dir);
-                CREATE INDEX IF NOT EXISTS idx_mt_alb_cover ON music_tracks(alb_dir_l, alb_dir, album_id, artist, artist_id, duration, has_art, id, msg_id);
+                DROP INDEX IF EXISTS idx_mt_alb_cover;
+                CREATE INDEX IF NOT EXISTS idx_mt_alb_az ON music_tracks(alb_dir_l, alb_dir);
+                CREATE INDEX IF NOT EXISTS idx_mt_alb_sub_cover ON music_tracks(album_id, alb_dir, artist, artist_id, duration, has_art, id, msg_id, qual_dir);
                 CREATE INDEX IF NOT EXISTS idx_mt_art_az ON music_tracks(LOWER(artist), artist, alb_dir_l, alb_dir);
                 CREATE INDEX IF NOT EXISTS idx_mt_atmos_alb ON music_tracks(is_atmos, alb_dir_l, alb_dir) WHERE is_atmos = 1;
                 CREATE INDEX IF NOT EXISTS idx_mt_recent ON music_tracks(msg_id DESC, id);
@@ -648,14 +650,27 @@ class TenantSQLiteStore:
             rconn.close()
 
     # ---------- MUSIC WEBDAV QUERIES (ZERO RAM TREE) ----------
+    def _dav_distinct_skip_scan(self, col_l: str, col_disp: str) -> list:
+        res = []
+        last = ""
+        while True:
+            row = self.conn.execute(
+                f"SELECT {col_l}, {col_disp} FROM music_tracks WHERE {col_l} > ? ORDER BY {col_l} LIMIT 1",
+                (last,),
+            ).fetchone()
+            if not row:
+                break
+            last = row[0]
+            if row[1]:
+                res.append(row[1])
+        return res
+
     def dav_list_sources(self) -> list:
         with self.lock:
             c = self._sub_cache.get("dav_src")
             if c and c[0] == self._music_ver:
                 return c[1]
-            res = [r[0] for r in self.conn.execute(
-                "SELECT DISTINCT src_dir FROM music_tracks ORDER BY src_dir_l"
-            ).fetchall() if r[0]]
+            res = self._dav_distinct_skip_scan("src_dir_l", "src_dir")
             self._sub_cache["dav_src"] = (self._music_ver, res)
             return res
 
@@ -745,17 +760,24 @@ class TenantSQLiteStore:
         c = self._dav_cache.get(ckey)
         if c and c[0] == self._music_ver:
             return c[1]
-        rows = self.conn.execute(f"""
-            SELECT DISTINCT
-                CASE
-                    WHEN {col_expr} >= 'a' AND {col_expr} < '{{' THEN UPPER(SUBSTR({col_expr}, 1, 1))
-                    ELSE '#'
-                END AS b
-            FROM music_tracks
-            WHERE {col_expr} != ''
-            ORDER BY b
-        """).fetchall()
-        res = [r[0] for r in rows if r[0]]
+        res = []
+        has_hash = (
+            self.conn.execute(
+                f"SELECT 1 FROM music_tracks WHERE {col_expr} > '' AND {col_expr} < 'a' LIMIT 1"
+            ).fetchone() is not None
+            or self.conn.execute(
+                f"SELECT 1 FROM music_tracks WHERE {col_expr} >= '{{' LIMIT 1"
+            ).fetchone() is not None
+        )
+        if has_hash:
+            res.append("#")
+        for code in range(ord("a"), ord("z") + 1):
+            lo, hi = chr(code), chr(code + 1)
+            if self.conn.execute(
+                f"SELECT 1 FROM music_tracks WHERE {col_expr} >= ? AND {col_expr} < ? LIMIT 1",
+                (lo, hi),
+            ).fetchone():
+                res.append(lo.upper())
         self._dav_cache[ckey] = (self._music_ver, res)
         return res
 
@@ -955,9 +977,7 @@ class TenantSQLiteStore:
                     if c and c[0] == self._music_ver:
                         quals = c[1]
                     else:
-                        quals = [r[0] for r in self.conn.execute(
-                            "SELECT DISTINCT qual_dir FROM music_tracks WHERE qual_dir != '' ORDER BY qual_dir_l"
-                        ).fetchall() if r[0]]
+                        quals = self._dav_distinct_skip_scan("qual_dir_l", "qual_dir")
                         self._dav_cache["all_q"] = (self._music_ver, quals)
                     return ("04 - By Quality",), quals, None, None
                 ql = segs_lower[1]
@@ -1017,10 +1037,15 @@ class TenantSQLiteStore:
             # 06 - Recently Added (flat latest 200 tracks)
             if s0 == "06 - recently added":
                 if n == 1:
-                    rows = self.conn.execute(
-                        f"SELECT {_f_cols} FROM music_tracks ORDER BY msg_id DESC LIMIT 200"
-                    ).fetchall()
-                    files, _ = self._dav_rows_to_files(rows)
+                    c = self._dav_cache.get("recent")
+                    if c and c[0] == self._music_ver:
+                        files = c[1]
+                    else:
+                        rows = self.conn.execute(
+                            f"SELECT {_f_cols} FROM music_tracks ORDER BY msg_id DESC LIMIT 200"
+                        ).fetchall()
+                        files, _ = self._dav_rows_to_files(rows)
+                        self._dav_cache["recent"] = (self._music_ver, files)
                     return ("06 - Recently Added",), None, files, None
                 return None, None, None, None
 
@@ -1224,9 +1249,9 @@ class TenantSQLiteStore:
             if c and c[0] == self._music_ver:
                 return c[1]
             rows = self.conn.execute("""
-                SELECT qual_dir, COUNT(*) AS scnt, COUNT(DISTINCT album_id) AS acnt
+                SELECT qual_dir, COUNT(*) AS scnt, COUNT(DISTINCT alb_dir_l) AS acnt
                 FROM music_tracks
-                WHERE qual_dir != ''
+                WHERE qual_dir_l != ''
                 GROUP BY qual_dir_l
                 ORDER BY qual_dir_l
             """).fetchall()
