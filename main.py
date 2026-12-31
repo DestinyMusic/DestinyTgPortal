@@ -927,6 +927,7 @@ async def main():
     global USER_CLIENTS
     
     await cleanup_startup()
+    asyncio.create_task(start_koyeb_health_check())
     asyncio.create_task(cleanup_watchdog())
     logger.info("🛡️ Auto-Cleanup Watchdog Started") 
 
@@ -1129,9 +1130,6 @@ async def main():
             await init_worker_bots()
         except Exception as e:
             logger.error(f"Failed to initialize worker bots from DB: {e}")
-
-    # Start the web health check
-    asyncio.create_task(start_koyeb_health_check())
 
     # Boot Per-User Saved Messages Auto-Backup Scheduler & Multi-MongoDB Keep-Alive
     bg_tasks = []
