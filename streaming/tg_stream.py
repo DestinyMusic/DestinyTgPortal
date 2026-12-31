@@ -588,14 +588,17 @@ async def _wzgram_stream_generator(
                 break
         candidates = [i for i in range(n_bots) if i not in tried_set] or list(range(n_bots))
 
+        ul_loads = globals().get("_HYPER_WORK_LOADS") or {}
+
         def _score(i):
             cid = id(working_pool[i])
             cooling = 1 if _TG_BOT_COOLDOWN.get(cid, 0.0) > now else 0
             active = _TG_WZ_ACTIVE.get(cid, 0)
+            ul_active = ul_loads.get(cid, 0)
             over_cap = 1 if active >= per_bot_cap else 0
             bot_dc = _TG_CLIENT_DC_MAP.get(cid)
             dc_mismatch = 0 if (target_dc is None or bot_dc == target_dc) else 1
-            return (cooling, over_cap, active, dc_mismatch, (i + rr) % n_bots)
+            return (cooling, over_cap, active + ul_active, active, dc_mismatch, (i + rr) % n_bots)
 
         return min(candidates, key=_score)
 
@@ -628,6 +631,7 @@ async def _wzgram_stream_generator(
             tried_bots = set()
             ref_retries = 0
             transient_retries = 0
+            eof_retries = 0
             force_ref = False
 
             while cur_rem > 0:
@@ -667,6 +671,11 @@ async def _wzgram_stream_generator(
                                 cur_off += clen
                                 cur_rem -= clen
                     if cur_rem > 0:
+                        if sent_this_try >= _TG_WZ_CHUNK:
+                            eof_retries = 0
+                        if eof_retries < 1 and (sent_this_try > 0 or len(tried_bots) + 1 < n_bots):
+                            eof_retries += 1
+                            raise IOError(f"Short wzgram stream on chat={chat_id}#{part_msg_id}: {cur_rem} byte(s) short")
                         logger.warning(
                             f"⚠️ [TG WZGRAM] Early EOF on bot={getattr(client, 'name', cur_bot_idx)} "
                             f"chat={chat_id}#{part_msg_id}: {cur_rem} byte(s) short"
@@ -1104,6 +1113,8 @@ async def _api_tg_stream_handler(request):
         else:
             match = re.search(r'\.(\d{2,3})$', filename)
             if match and int(match.group(1)) == 1:
+                base_stem = filename[:match.start()]
+                expected_part = 1
                 current_id = msg_id
                 while True:
                     try:
@@ -1112,12 +1123,18 @@ async def _api_tg_stream_handler(request):
                         if not doc:
                             break
                         psz = int(doc.file_size or 0)
-                        parts_map.append({"msg_id": m.id, "start": global_offset, "end": global_offset + psz, "size": psz})
-                        global_offset += psz
+                        if psz > 0:
+                            parts_map.append({"msg_id": m.id, "start": global_offset, "end": global_offset + psz, "size": psz})
+                            global_offset += psz
                         current_id += 1
+                        expected_part += 1
                         next_m = await get_client_msg(primary_client, chat_id, current_id)
                         next_doc = next_m.document or next_m.video
-                        if not next_doc or not re.search(r'\.\d{2,3}$', next_doc.file_name or ""):
+                        if not next_doc:
+                            break
+                        next_fn = str(next_doc.file_name or "").lower()
+                        nm = re.search(r'\.(\d{2,3})$', next_fn)
+                        if not nm or next_fn[:nm.start()] != base_stem or int(nm.group(1)) != expected_part:
                             break
                     except Exception:
                         break
@@ -1143,10 +1160,13 @@ async def _api_tg_stream_handler(request):
         if is_zip:
             async def zip_read(off, length):
                 buf = bytearray()
-                async for chunk in parallel_stream_generator(primary_client, chat_id, parts_map, off, length, valid_pool=working_pool):
-                    buf.extend(chunk)
-                    if len(buf) >= length:
-                        break
+                async with _tg_aclosing(
+                    parallel_stream_generator(primary_client, chat_id, parts_map, off, length, valid_pool=working_pool)
+                ) as _zgen:
+                    async for chunk in _zgen:
+                        buf.extend(chunk)
+                        if len(buf) >= length:
+                            break
                 return bytes(buf[:length])
 
             try:
@@ -1469,6 +1489,10 @@ async def _api_subtitles_handler(request):
                 return web.Response(status=404, text="No lyrics found")
                 
             SUBTITLE_CACHE[cache_key] = (bytes(body), time.time() + SUBTITLE_CACHE_TTL)
+            sub_cap = 32 if globals().get("DESTINY_RAM_TIER") == "low" else 128
+            while len(SUBTITLE_CACHE) > sub_cap:
+                oldest = min(SUBTITLE_CACHE.items(), key=lambda kv: kv[1][1])[0]
+                SUBTITLE_CACHE.pop(oldest, None)
             return web.Response(body=body, status=200, headers={
                 "Content-Type": "text/vtt; charset=utf-8",
                 "Content-Length": str(len(body)),
@@ -1505,11 +1529,24 @@ async def _api_subtitles_handler(request):
     cmd += [
         "-i", actual_url,
         "-map", f"0:{sub_idx}",
-        "-vn", "-an",
+        "-vn", "-an", "-threads", "1",
         "-c:s", "webvtt",
         "-f", "webvtt",
         "pipe:1"
     ]
+
+    proc = None
+
+    async def _reap_proc():
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1530,6 +1567,7 @@ async def _api_subtitles_handler(request):
         await response.prepare(request)
 
         buffer = bytearray()
+        should_cache = not bool(start_time)
         
         try:
             # Feed the Javascript frontend chunks instantly as FFmpeg parses them
@@ -1538,22 +1576,20 @@ async def _api_subtitles_handler(request):
                 if not chunk:
                     break
                 await response.write(chunk)
-                buffer.extend(chunk)
+                if should_cache:
+                    buffer.extend(chunk)
                 
             await response.write_eof()
             await proc.wait()
             
         except (ConnectionResetError, ConnectionAbortedError, asyncio.CancelledError):
-            # 🟢 FIX: Normal disconnect when user closes the web player. Kill silently.
             logger.info(f"🛑 [SUBTITLES] Stream aborted by client (Track #{sub_idx})")
-            try: proc.kill() 
-            except: pass
+            await _reap_proc()
             return response
         except Exception as e:
             if "closing transport" in str(e).lower() or "broken pipe" in str(e).lower():
                 logger.info(f"🛑 [SUBTITLES] Client disconnected early (Track #{sub_idx})")
-                try: proc.kill() 
-                except: pass
+                await _reap_proc()
                 return response
             raise e
 
@@ -1564,8 +1600,8 @@ async def _api_subtitles_handler(request):
 
         logger.info(f"✅ [SUBTITLES STATUS] Track #{sub_idx} | Loaded: YES | Bytes: {len(buffer)} | Status: STREAMED LIVE")
 
-        # Save the fully collected buffer to RAM so rewinds and replays are instant
-        if buffer:
+        # Save only complete (non-seeked) WebVTT tracks to RAM
+        if should_cache and buffer:
             SUBTITLE_CACHE[cache_key] = (bytes(buffer), time.time() + SUBTITLE_CACHE_TTL)
             sub_cap = 32 if globals().get("DESTINY_RAM_TIER") == "low" else 128
             while len(SUBTITLE_CACHE) > sub_cap:
@@ -1575,7 +1611,6 @@ async def _api_subtitles_handler(request):
         return response
         
     except Exception as exc:
-        try: proc.kill()
-        except: pass
+        await _reap_proc()
         logger.error(f"❌ [SUBTITLES STATUS] Track #{sub_idx} | Loaded: NO | Exception: {exc}")
         return web.Response(status=502, text=str(exc))
