@@ -8,6 +8,7 @@ MongoDB remains the durable multi-shard cloud source of truth.
 import hashlib
 import json
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -24,7 +25,14 @@ except OSError:
 _FTS_TOKEN_RE = re.compile(r"[^\w\s]", re.UNICODE)
 _SQL_PCT_RE = re.compile(r"%[0-9A-Fa-f]{2}")
 _SQL_DAV_CLEAN_RE = re.compile(r'[/\\?%*:|"<>]')
-
+_SQL_ISRC_RE = re.compile(r"^[A-Za-z]{2}[A-Za-z0-9]{3}\d{7}$")
+_SQL_DAV_TID_RE = re.compile(r"\[([a-z0-9_]+)\]\.[^.]+$", re.I)
+_SQL_SPATIAL_QUALS = (
+    "02 - sony 360 reality audio",
+    "03 - spatial & 360 audio",
+    "04 - dolby atmos (truehd)",
+    "05 - dolby atmos (e-ac-3 joc)",
+)
 
 def _sql_decode_pct(text: str) -> str:
     s = str(text or "")
@@ -59,6 +67,8 @@ class TenantSQLiteStore:
         self._music_ver = 0
         self._video_ver = 0
         self._sub_cache = {}
+        self._dav_cache = {}
+        self._q_cache = {}
         self._v_cache = {}
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
@@ -159,6 +169,11 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_mt_title_l ON music_tracks(LOWER(title));
                 CREATE INDEX IF NOT EXISTS idx_mt_dav_cover ON music_tracks(src_dir_l, src_dir, qual_dir_l, qual_dir, alb_dir_l, alb_dir);
                 CREATE INDEX IF NOT EXISTS idx_mt_art_cover ON music_tracks(artist_id, artist, album_id, has_art, id);
+                CREATE INDEX IF NOT EXISTS idx_mt_qual_cover ON music_tracks(qual_dir_l, qual_dir, alb_dir_l, alb_dir);
+                CREATE INDEX IF NOT EXISTS idx_mt_alb_cover ON music_tracks(alb_dir_l, alb_dir, album_id, artist, artist_id, duration, has_art, id, msg_id);
+                CREATE INDEX IF NOT EXISTS idx_mt_art_az ON music_tracks(LOWER(artist), artist, alb_dir_l, alb_dir);
+                CREATE INDEX IF NOT EXISTS idx_mt_atmos_alb ON music_tracks(is_atmos, alb_dir_l, alb_dir) WHERE is_atmos = 1;
+                CREATE INDEX IF NOT EXISTS idx_mt_recent ON music_tracks(msg_id DESC, id);
 
                 CREATE TABLE IF NOT EXISTS music_msg_refs (
                     chat_id INTEGER NOT NULL,
@@ -424,6 +439,8 @@ class TenantSQLiteStore:
             self.conn.commit()
             self._music_ver += 1
             self._sub_cache.clear()
+            self._dav_cache.clear()
+            self._q_cache.clear()
 
     def get_music_track(self, tid: str):
         with self.lock:
@@ -530,18 +547,45 @@ class TenantSQLiteStore:
 
     def search_music_candidates(self, q: str, prefers_atmos: bool = False, limit: int = 250) -> list:
         clean_q = (q or "").strip()
+        lim = max(1, int(limit))
+        ck = (clean_q.lower(), bool(prefers_atmos), lim)
         with self.lock:
+            hit = self._q_cache.get(ck)
+            if hit and hit[0] == self._music_ver:
+                return hit[1]
+
+            def _cache_return(res: list) -> list:
+                if len(self._q_cache) >= 64:
+                    self._q_cache.clear()
+                self._q_cache[ck] = (self._music_ver, res)
+                return res
+
             if not clean_q:
                 order = "ORDER BY is_atmos DESC, msg_id DESC" if prefers_atmos else "ORDER BY msg_id DESC"
                 rows = self.conn.execute(
                     f"SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json FROM music_tracks {order} LIMIT ?",
-                    (int(limit),),
+                    (lim,),
                 ).fetchall()
-                return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
+                return _cache_return([self._decorate_music_doc(r["doc_json"], r) for r in rows])
+
+            if _SQL_ISRC_RE.match(clean_q):
+                rows = self.conn.execute(
+                    "SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json FROM music_tracks WHERE isrc = ? LIMIT ?",
+                    (clean_q.upper(), lim),
+                ).fetchall()
+                if rows:
+                    return _cache_return([self._decorate_music_doc(r["doc_json"], r) for r in rows])
 
             tokens = [t for t in _FTS_TOKEN_RE.sub(" ", clean_q).split() if len(t) >= 2][:8]
             if self.has_fts5 and tokens:
-                fts_and = " AND ".join(f'"{t}"*' for t in tokens)
+                # Exact match for short 2-char non-last tokens (e.g. "ar" in "ar rahman") avoids scanning 10k+ prefix postings
+                n_toks = len(tokens)
+                smart_terms = [
+                    f'"{t}"' if (len(t) <= 2 and i < n_toks - 1) else f'"{t}"*'
+                    for i, t in enumerate(tokens)
+                ]
+                fts_smart = " AND ".join(smart_terms)
+                fts_wild = " AND ".join(f'"{t}"*' for t in tokens)
                 try:
                     rows = self.conn.execute("""
                         SELECT m.src_dir, m.qual_dir, m.alb_dir, m.dav_fname_disp, m.doc_json
@@ -549,18 +593,26 @@ class TenantSQLiteStore:
                         JOIN music_tracks m ON m.rowid = f.rowid
                         WHERE music_fts MATCH ?
                         LIMIT ?
-                    """, (fts_and, int(limit))).fetchall()
-                    if len(rows) < 20 and len(tokens) > 1:
-                        fts_or = " OR ".join(f'"{t}"*' for t in tokens)
+                    """, (fts_smart, lim)).fetchall()
+                    if not rows and fts_smart != fts_wild:
                         rows = self.conn.execute("""
                             SELECT m.src_dir, m.qual_dir, m.alb_dir, m.dav_fname_disp, m.doc_json
                             FROM music_fts f
                             JOIN music_tracks m ON m.rowid = f.rowid
                             WHERE music_fts MATCH ?
                             LIMIT ?
-                        """, (fts_or, int(limit))).fetchall()
+                        """, (fts_wild, lim)).fetchall()
+                    if len(rows) < 15 and n_toks > 1:
+                        fts_or = " OR ".join(f'"{t}"*' for t in tokens if len(t) >= 3) or " OR ".join(f'"{t}"*' for t in tokens)
+                        rows = self.conn.execute("""
+                            SELECT m.src_dir, m.qual_dir, m.alb_dir, m.dav_fname_disp, m.doc_json
+                            FROM music_fts f
+                            JOIN music_tracks m ON m.rowid = f.rowid
+                            WHERE music_fts MATCH ?
+                            LIMIT ?
+                        """, (fts_or, lim)).fetchall()
                     if rows:
-                        return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
+                        return _cache_return([self._decorate_music_doc(r["doc_json"], r) for r in rows])
                 except sqlite3.OperationalError:
                     pass
 
@@ -570,8 +622,8 @@ class TenantSQLiteStore:
                 FROM music_tracks
                 WHERE title LIKE ? OR artist LIKE ? OR album LIKE ? OR isrc = ?
                 LIMIT ?
-            """, (like_p, like_p, like_p, clean_q.upper(), int(limit))).fetchall()
-            return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
+            """, (like_p, like_p, like_p, clean_q.upper(), lim)).fetchall()
+            return _cache_return([self._decorate_music_doc(r["doc_json"], r) for r in rows])
 
     def iter_music_tracks_ordered(self, batch_size: int = 1000):
         rconn = sqlite3.connect(str(self.path), timeout=30.0)
@@ -684,20 +736,389 @@ class TenantSQLiteStore:
                 return (r[0], r[1], r[2]) if r else None
         return None
 
+    def _dav_az_bounds(self, bucket_l: str):
+        if len(bucket_l) == 1 and "a" <= bucket_l <= "z":
+            return bucket_l, chr(ord(bucket_l) + 1)
+        return None, None
+
+    def _dav_list_az_buckets(self, col_expr: str, ckey: str) -> list:
+        c = self._dav_cache.get(ckey)
+        if c and c[0] == self._music_ver:
+            return c[1]
+        rows = self.conn.execute(f"""
+            SELECT DISTINCT
+                CASE
+                    WHEN {col_expr} >= 'a' AND {col_expr} < '{{' THEN UPPER(SUBSTR({col_expr}, 1, 1))
+                    ELSE '#'
+                END AS b
+            FROM music_tracks
+            WHERE {col_expr} != ''
+            ORDER BY b
+        """).fetchall()
+        res = [r[0] for r in rows if r[0]]
+        self._dav_cache[ckey] = (self._music_ver, res)
+        return res
+
+    def _dav_artists_bucket_map(self, bucket_l: str) -> tuple:
+        ck = ("art_b", bucket_l)
+        c = self._dav_cache.get(ck)
+        if c and c[0] == self._music_ver:
+            return c[1]
+        lo, hi = self._dav_az_bounds(bucket_l)
+        if lo:
+            rows = self.conn.execute(
+                "SELECT DISTINCT artist FROM music_tracks WHERE LOWER(artist) >= ? AND LOWER(artist) < ? ORDER BY LOWER(artist)",
+                (lo, hi),
+            ).fetchall()
+        elif bucket_l == "#":
+            rows = self.conn.execute(
+                "SELECT DISTINCT artist FROM music_tracks WHERE artist != '' AND (LOWER(artist) < 'a' OR LOWER(artist) >= '{') ORDER BY LOWER(artist)"
+            ).fetchall()
+        else:
+            return [], {}
+        disp_list = []
+        norm_to_raw = {}
+        for r in rows:
+            raw_a = r[0]
+            if not raw_a:
+                continue
+            disp = _sql_sanitize_dav(raw_a) or raw_a
+            dl = disp.lower()
+            if dl not in norm_to_raw:
+                norm_to_raw[dl] = (disp, raw_a.lower())
+                disp_list.append(disp)
+        if len(self._dav_cache) > 512:
+            self._dav_cache.clear()
+        self._dav_cache[ck] = (self._music_ver, (disp_list, norm_to_raw))
+        return disp_list, norm_to_raw
+
+    def _dav_rows_to_files(self, rows) -> tuple:
+        files = []
+        seen = set()
+        cover_tid = None
+        for r in rows:
+            tid = r["id"]
+            if cover_tid is None and r["has_art"]:
+                cover_tid = tid
+            fn = r["dav_fname_disp"] or f"{tid}.flac"
+            fl = fn.lower()
+            if fl in seen:
+                if "." in fn:
+                    stem, ext = fn.rsplit(".", 1)
+                    fn = f"{stem} [{tid}].{ext}"
+                else:
+                    fn = f"{fn} [{tid}]"
+                fl = fn.lower()
+            seen.add(fl)
+            files.append({
+                "id": tid,
+                "fname": fn,
+                "sizeBytes": int(r["sz"] or 0),
+                "mimeType": r["mime"] or "audio/flac",
+                "isAtmos": bool(r["is_atmos"]),
+            })
+        return files, cover_tid
+
+    def dav_catalog_list_dir(self, segs_lower: list):
+        """
+        Zero-RAM catalog WebDAV directory resolver.
+        Returns (canonical_tuple_or_None, child_dirs_or_None, child_files_or_None, cover_tid_or_None).
+        """
+        n = len(segs_lower)
+        _f_cols = (
+            "id, dav_fname_disp, is_atmos, has_art, alb_dir, "
+            "COALESCE(json_extract(doc_json, '$.sizeBytes'), 0) AS sz, "
+            "COALESCE(json_extract(doc_json, '$.mimeType'), '') AS mime"
+        )
+        with self.lock:
+            if n == 0:
+                c = self._dav_cache.get("roots")
+                if c and c[0] == self._music_ver:
+                    roots = c[1]
+                else:
+                    has_sp = self.conn.execute(
+                        "SELECT 1 FROM music_tracks WHERE is_atmos = 1 OR qual_dir_l IN (?,?,?,?) LIMIT 1",
+                        _SQL_SPATIAL_QUALS,
+                    ).fetchone() is not None
+                    roots = [
+                        "01 - All Tracks",
+                        "02 - Albums",
+                        "03 - Artists",
+                        "04 - By Quality",
+                    ]
+                    if has_sp:
+                        roots.append("05 - Dolby Atmos & Spatial")
+                    roots.extend(["06 - Recently Added", "07 - By Source (Channels)"])
+                    self._dav_cache["roots"] = (self._music_ver, roots)
+                return (), roots, None, None
+
+            s0 = segs_lower[0]
+
+            # 01 - All Tracks / A..Z
+            if s0 == "01 - all tracks":
+                if n == 1:
+                    return ("01 - All Tracks",), self._dav_list_az_buckets("dav_fname", "az_tr"), None, None
+                if n == 2:
+                    b = segs_lower[1]
+                    lo, hi = self._dav_az_bounds(b)
+                    if lo:
+                        rows = self.conn.execute(
+                            f"SELECT {_f_cols} FROM music_tracks WHERE dav_fname >= ? AND dav_fname < ? ORDER BY dav_fname, msg_id",
+                            (lo, hi),
+                        ).fetchall()
+                    elif b == "#":
+                        rows = self.conn.execute(
+                            f"SELECT {_f_cols} FROM music_tracks WHERE dav_fname != '' AND (dav_fname < 'a' OR dav_fname >= '{{') ORDER BY dav_fname, msg_id"
+                        ).fetchall()
+                    else:
+                        return None, None, None, None
+                    if not rows:
+                        return None, None, None, None
+                    files, _ = self._dav_rows_to_files(rows)
+                    return ("01 - All Tracks", b.upper()), None, files, None
+                return None, None, None, None
+
+            # 02 - Albums / A..Z / {Album}
+            if s0 == "02 - albums":
+                if n == 1:
+                    return ("02 - Albums",), self._dav_list_az_buckets("alb_dir_l", "az_alb"), None, None
+                b = segs_lower[1]
+                lo, hi = self._dav_az_bounds(b)
+                if not lo and b != "#":
+                    return None, None, None, None
+                if n == 2:
+                    ck = ("alb_b", b)
+                    c = self._dav_cache.get(ck)
+                    if c and c[0] == self._music_ver:
+                        albs = c[1]
+                    else:
+                        if lo:
+                            qrows = self.conn.execute(
+                                "SELECT DISTINCT alb_dir FROM music_tracks WHERE alb_dir_l >= ? AND alb_dir_l < ? ORDER BY alb_dir_l",
+                                (lo, hi),
+                            ).fetchall()
+                        else:
+                            qrows = self.conn.execute(
+                                "SELECT DISTINCT alb_dir FROM music_tracks WHERE alb_dir_l != '' AND (alb_dir_l < 'a' OR alb_dir_l >= '{') ORDER BY alb_dir_l"
+                            ).fetchall()
+                        albs = [r[0] for r in qrows if r[0]]
+                        if len(self._dav_cache) > 512:
+                            self._dav_cache.clear()
+                        self._dav_cache[ck] = (self._music_ver, albs)
+                    return ("02 - Albums", b.upper()), albs, None, None
+                if n == 3:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks WHERE alb_dir_l = ? ORDER BY dav_fname, msg_id",
+                        (segs_lower[2],),
+                    ).fetchall()
+                    if not rows:
+                        return None, None, None, None
+                    files, cov = self._dav_rows_to_files(rows)
+                    return ("02 - Albums", b.upper(), rows[0]["alb_dir"]), None, files, cov
+                return None, None, None, None
+
+            # 03 - Artists / A..Z / {Artist} / {Album}
+            if s0 == "03 - artists":
+                if n == 1:
+                    return ("03 - Artists",), self._dav_list_az_buckets("LOWER(artist)", "az_art"), None, None
+                b = segs_lower[1]
+                disp_list, norm_map = self._dav_artists_bucket_map(b)
+                if not disp_list and b != "#" and not self._dav_az_bounds(b)[0]:
+                    return None, None, None, None
+                if n == 2:
+                    return ("03 - Artists", b.upper()), disp_list, None, None
+                hit = norm_map.get(segs_lower[2])
+                if not hit:
+                    return None, None, None, None
+                art_disp, art_raw_l = hit
+                if n == 3:
+                    albs = [r[0] for r in self.conn.execute(
+                        "SELECT DISTINCT alb_dir FROM music_tracks WHERE LOWER(artist) = ? ORDER BY alb_dir_l",
+                        (art_raw_l,),
+                    ).fetchall() if r[0]]
+                    return ("03 - Artists", b.upper(), art_disp), albs, None, None
+                if n == 4:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks WHERE LOWER(artist) = ? AND alb_dir_l = ? ORDER BY dav_fname, msg_id",
+                        (art_raw_l, segs_lower[3]),
+                    ).fetchall()
+                    if not rows:
+                        return None, None, None, None
+                    files, cov = self._dav_rows_to_files(rows)
+                    return ("03 - Artists", b.upper(), art_disp, rows[0]["alb_dir"]), None, files, cov
+                return None, None, None, None
+
+            # 04 - By Quality / {Quality} / {Album}
+            if s0 == "04 - by quality":
+                if n == 1:
+                    c = self._dav_cache.get("all_q")
+                    if c and c[0] == self._music_ver:
+                        quals = c[1]
+                    else:
+                        quals = [r[0] for r in self.conn.execute(
+                            "SELECT DISTINCT qual_dir FROM music_tracks WHERE qual_dir != '' ORDER BY qual_dir_l"
+                        ).fetchall() if r[0]]
+                        self._dav_cache["all_q"] = (self._music_ver, quals)
+                    return ("04 - By Quality",), quals, None, None
+                ql = segs_lower[1]
+                qchk = self.conn.execute("SELECT qual_dir FROM music_tracks WHERE qual_dir_l = ? LIMIT 1", (ql,)).fetchone()
+                if not qchk:
+                    return None, None, None, None
+                qdisp = qchk[0]
+                if n == 2:
+                    ck = ("q_albs", ql)
+                    c = self._dav_cache.get(ck)
+                    if c and c[0] == self._music_ver:
+                        albs = c[1]
+                    else:
+                        albs = [r[0] for r in self.conn.execute(
+                            "SELECT DISTINCT alb_dir FROM music_tracks WHERE qual_dir_l = ? ORDER BY alb_dir_l",
+                            (ql,),
+                        ).fetchall() if r[0]]
+                        if len(self._dav_cache) > 512:
+                            self._dav_cache.clear()
+                        self._dav_cache[ck] = (self._music_ver, albs)
+                    return ("04 - By Quality", qdisp), albs, None, None
+                if n == 3:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks WHERE qual_dir_l = ? AND alb_dir_l = ? ORDER BY dav_fname, msg_id",
+                        (ql, segs_lower[2]),
+                    ).fetchall()
+                    if not rows:
+                        return None, None, None, None
+                    files, cov = self._dav_rows_to_files(rows)
+                    return ("04 - By Quality", qdisp, rows[0]["alb_dir"]), None, files, cov
+                return None, None, None, None
+
+            # 05 - Dolby Atmos & Spatial / {Album}
+            if s0 == "05 - dolby atmos & spatial":
+                if n == 1:
+                    c = self._dav_cache.get("sp_albs")
+                    if c and c[0] == self._music_ver:
+                        albs = c[1]
+                    else:
+                        albs = [r[0] for r in self.conn.execute(
+                            "SELECT DISTINCT alb_dir FROM music_tracks WHERE is_atmos = 1 OR qual_dir_l IN (?,?,?,?) ORDER BY alb_dir_l",
+                            _SQL_SPATIAL_QUALS,
+                        ).fetchall() if r[0]]
+                        self._dav_cache["sp_albs"] = (self._music_ver, albs)
+                    return ("05 - Dolby Atmos & Spatial",), albs, None, None
+                if n == 2:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks WHERE (is_atmos = 1 OR qual_dir_l IN (?,?,?,?)) AND alb_dir_l = ? ORDER BY dav_fname, msg_id",
+                        (*_SQL_SPATIAL_QUALS, segs_lower[1]),
+                    ).fetchall()
+                    if not rows:
+                        return None, None, None, None
+                    files, cov = self._dav_rows_to_files(rows)
+                    return ("05 - Dolby Atmos & Spatial", rows[0]["alb_dir"]), None, files, cov
+                return None, None, None, None
+
+            # 06 - Recently Added (flat latest 200 tracks)
+            if s0 == "06 - recently added":
+                if n == 1:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks ORDER BY msg_id DESC LIMIT 200"
+                    ).fetchall()
+                    files, _ = self._dav_rows_to_files(rows)
+                    return ("06 - Recently Added",), None, files, None
+                return None, None, None, None
+
+            # 07 - By Source (Channels) / {Source} / {Quality} / {Album}
+            if s0 == "07 - by source (channels)":
+                tail = segs_lower[1:]
+                if not tail:
+                    return ("07 - By Source (Channels)",), self.dav_list_sources(), None, None
+                dt = self.dav_resolve_dir(tail)
+                if not dt:
+                    return None, None, None, None
+                full_t = ("07 - By Source (Channels)",) + dt
+                if len(dt) == 1:
+                    return full_t, self.dav_list_qualities(dt[0]), None, None
+                if len(dt) == 2:
+                    return full_t, self.dav_list_albums(dt[0], dt[1]), None, None
+                if len(dt) == 3:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks WHERE src_dir_l = ? AND qual_dir_l = ? AND alb_dir_l = ? ORDER BY dav_fname, msg_id",
+                        (dt[0].lower(), dt[1].lower(), dt[2].lower()),
+                    ).fetchall()
+                    files, cov = self._dav_rows_to_files(rows)
+                    return full_t, None, files, cov
+                return None, None, None, None
+
+            # Legacy bookmark fallback: /{Source}/{Quality}/{Album}
+            dt = self.dav_resolve_dir(segs_lower)
+            if dt:
+                if len(dt) == 1:
+                    return dt, self.dav_list_qualities(dt[0]), None, None
+                if len(dt) == 2:
+                    return dt, self.dav_list_albums(dt[0], dt[1]), None, None
+                if len(dt) == 3:
+                    rows = self.conn.execute(
+                        f"SELECT {_f_cols} FROM music_tracks WHERE src_dir_l = ? AND qual_dir_l = ? AND alb_dir_l = ? ORDER BY dav_fname, msg_id",
+                        (dt[0].lower(), dt[1].lower(), dt[2].lower()),
+                    ).fetchall()
+                    files, cov = self._dav_rows_to_files(rows)
+                    return dt, None, files, cov
+        return None, None, None, None
+
     def dav_resolve_track_id(self, segs_lower: list):
         if not segs_lower:
             return None
+        fn_l = segs_lower[-1]
         with self.lock:
+            # 1. Disambiguated [tid] suffix -> exact O(1) PK hit
+            m = _SQL_DAV_TID_RE.search(fn_l)
+            if m:
+                r = self.conn.execute("SELECT id FROM music_tracks WHERE id = ? LIMIT 1", (m.group(1),)).fetchone()
+                if r:
+                    return r[0]
+
+            s0 = segs_lower[0]
+            # 2. Folder-aware exact quality / artist / source disambiguation
+            if s0 == "07 - by source (channels)" and len(segs_lower) == 5:
+                r = self.conn.execute(
+                    "SELECT id FROM music_tracks WHERE dav_full_norm = ? LIMIT 1",
+                    ("/".join(segs_lower[1:]),),
+                ).fetchone()
+                if r:
+                    return r[0]
+            elif s0 == "04 - by quality" and len(segs_lower) == 4:
+                r = self.conn.execute(
+                    "SELECT id FROM music_tracks WHERE qual_dir_l = ? AND alb_dir_l = ? AND dav_fname = ? LIMIT 1",
+                    (segs_lower[1], segs_lower[2], fn_l),
+                ).fetchone()
+                if r:
+                    return r[0]
+            elif s0 == "05 - dolby atmos & spatial" and len(segs_lower) == 3:
+                r = self.conn.execute(
+                    "SELECT id FROM music_tracks WHERE (is_atmos = 1 OR qual_dir_l IN (?,?,?,?)) AND alb_dir_l = ? AND dav_fname = ? LIMIT 1",
+                    (*_SQL_SPATIAL_QUALS, segs_lower[1], fn_l),
+                ).fetchone()
+                if r:
+                    return r[0]
+            elif s0 == "03 - artists" and len(segs_lower) == 5:
+                _, norm_map = self._dav_artists_bucket_map(segs_lower[1])
+                hit = norm_map.get(segs_lower[2])
+                if hit:
+                    r = self.conn.execute(
+                        "SELECT id FROM music_tracks WHERE LOWER(artist) = ? AND alb_dir_l = ? AND dav_fname = ? LIMIT 1",
+                        (hit[1], segs_lower[3], fn_l),
+                    ).fetchone()
+                    if r:
+                        return r[0]
+
+            # 3. Standard legacy/album/filename fallbacks
             full_key = "/".join(segs_lower)
             r = self.conn.execute("SELECT id FROM music_tracks WHERE dav_full_norm = ? LIMIT 1", (full_key,)).fetchone()
             if r:
                 return r[0]
             if len(segs_lower) >= 2:
-                alb_fn = f"{segs_lower[-2]}/{segs_lower[-1]}"
+                alb_fn = f"{segs_lower[-2]}/{fn_l}"
                 r = self.conn.execute("SELECT id FROM music_tracks WHERE alb_fname_norm = ? LIMIT 1", (alb_fn,)).fetchone()
                 if r:
                     return r[0]
-            r = self.conn.execute("SELECT id FROM music_tracks WHERE dav_fname = ? LIMIT 1", (segs_lower[-1],)).fetchone()
+            r = self.conn.execute("SELECT id FROM music_tracks WHERE dav_fname = ? LIMIT 1", (fn_l,)).fetchone()
             return r[0] if r else None
 
     # ---------- MUSIC SUBSONIC QUERIES (ZERO RAM CATALOG) ----------
@@ -763,31 +1184,265 @@ class TenantSQLiteStore:
                 ],
             }
 
-    def subsonic_get_albums(self, offset: int = 0, size: int = 40) -> list:
+    def _subsonic_all_albums_cached(self) -> list:
+        cached = self._sub_cache.get("albums_raw")
+        if cached and cached[0] == self._music_ver:
+            return cached[1]
+        rows = self.conn.execute("""
+            SELECT album_id, alb_dir, MIN(artist) AS art, MIN(artist_id) AS art_id,
+                   COUNT(*) AS scnt, COALESCE(SUM(duration), 0) AS dur,
+                   MAX(CASE WHEN has_art = 1 THEN id ELSE NULL END) AS cov,
+                   MAX(msg_id) AS max_mid,
+                   MIN(qual_dir) AS qdir
+            FROM music_tracks
+            GROUP BY album_id
+            ORDER BY LOWER(alb_dir)
+        """).fetchall()
+        raw_albs = [
+            (
+                {
+                    "id": r[0], "name": r[1], "artist": r[2], "artistId": r[3],
+                    "songCount": int(r[4] or 0), "duration": int(r[5] or 0), "coverArt": r[6],
+                    "genre": re.sub(r"^\d+\s*-\s*", "", r[8] or "") or None,
+                },
+                int(r[7] or 0),
+            )
+            for r in rows
+        ]
+        self._sub_cache["albums_raw"] = (self._music_ver, raw_albs)
+        self._sub_cache["albums"] = (self._music_ver, [x[0] for x in raw_albs])
+        self._sub_cache["albums_newest"] = (self._music_ver, [x[0] for x in sorted(raw_albs, key=lambda x: -x[1])])
+        self._sub_cache["albums_by_artist"] = (
+            self._music_ver,
+            [x[0] for x in sorted(raw_albs, key=lambda x: (str(x[0]["artist"] or "").lower(), str(x[0]["name"] or "").lower()))],
+        )
+        return raw_albs
+
+    def subsonic_get_genres(self) -> list:
         with self.lock:
-            cached = self._sub_cache.get("albums")
-            if not (cached and cached[0] == self._music_ver):
+            c = self._sub_cache.get("genres")
+            if c and c[0] == self._music_ver:
+                return c[1]
+            rows = self.conn.execute("""
+                SELECT qual_dir, COUNT(*) AS scnt, COUNT(DISTINCT album_id) AS acnt
+                FROM music_tracks
+                WHERE qual_dir != ''
+                GROUP BY qual_dir_l
+                ORDER BY qual_dir_l
+            """).fetchall()
+            genres = []
+            gmap = {}
+            for r in rows:
+                raw_q = r[0]
+                clean_g = re.sub(r"^\d+\s*-\s*", "", raw_q).strip() or raw_q
+                genres.append({"value": clean_g, "songCount": int(r[1] or 0), "albumCount": int(r[2] or 0)})
+                gmap[clean_g.lower()] = raw_q.lower()
+                gmap[raw_q.lower()] = raw_q.lower()
+            self._sub_cache["genres"] = (self._music_ver, genres)
+            self._sub_cache["genre_map"] = (self._music_ver, gmap)
+            return genres
+
+    def _subsonic_resolve_genre_qual(self, genre: str) -> str:
+        g = str(genre or "").strip().lower()
+        if not g:
+            return ""
+        self.subsonic_get_genres()
+        gmap = (self._sub_cache.get("genre_map") or (0, {}))[1]
+        if g in gmap:
+            return gmap[g]
+        for k, v in gmap.items():
+            if g in k:
+                return v
+        return ""
+
+    def subsonic_get_songs_by_genre(self, genre: str, offset: int = 0, count: int = 50) -> list:
+        with self.lock:
+            ql = self._subsonic_resolve_genre_qual(genre)
+            if not ql:
+                return []
+            rows = self.conn.execute("""
+                SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                FROM music_tracks
+                WHERE qual_dir_l = ?
+                ORDER BY alb_dir_l, dav_fname, msg_id
+                LIMIT ? OFFSET ?
+            """, (ql, max(1, min(500, int(count))), max(0, int(offset)))).fetchall()
+            return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
+
+    def subsonic_get_albums(self, offset: int = 0, size: int = 40, list_type: str = "alphabeticalByName", genre: str = "") -> list:
+        off = max(0, int(offset))
+        sz = max(1, min(500, int(size)))
+        lt = str(list_type or "alphabeticalByName").strip()
+        with self.lock:
+            if lt == "starred":
+                return []
+            if lt == "byGenre" and genre:
+                ql = self._subsonic_resolve_genre_qual(genre)
+                if not ql:
+                    return []
                 rows = self.conn.execute("""
                     SELECT album_id, alb_dir, MIN(artist) AS art, MIN(artist_id) AS art_id,
                            COUNT(*) AS scnt, COALESCE(SUM(duration), 0) AS dur,
-                           MAX(CASE WHEN has_art = 1 THEN id ELSE NULL END) AS cov
+                           MAX(CASE WHEN has_art = 1 THEN id ELSE NULL END) AS cov,
+                           MIN(qual_dir) AS qdir
                     FROM music_tracks
+                    WHERE qual_dir_l = ?
                     GROUP BY album_id
                     ORDER BY LOWER(alb_dir)
-                """).fetchall()
-                all_albs = [
+                    LIMIT ? OFFSET ?
+                """, (ql, sz, off)).fetchall()
+                return [
                     {
                         "id": r[0], "name": r[1], "artist": r[2], "artistId": r[3],
                         "songCount": int(r[4] or 0), "duration": int(r[5] or 0), "coverArt": r[6],
+                        "genre": re.sub(r"^\d+\s*-\s*", "", r[7] or "") or None,
                     }
                     for r in rows
                 ]
-                self._sub_cache["albums"] = (self._music_ver, all_albs)
+
+            self._subsonic_all_albums_cached()
+            if lt == "random":
+                pool = self._sub_cache["albums"][1]
+                return random.sample(pool, min(sz, len(pool))) if pool else []
+            if lt in ("newest", "recent", "frequent", "highest"):
+                albs = self._sub_cache["albums_newest"][1]
+            elif lt == "alphabeticalByArtist":
+                albs = self._sub_cache["albums_by_artist"][1]
             else:
-                all_albs = cached[1]
-            off = max(0, int(offset))
-            sz = max(1, int(size))
-            return all_albs[off:off + sz]
+                albs = self._sub_cache["albums"][1]
+            return albs[off:off + sz]
+
+    def subsonic_search_artists_albums(
+        self, q: str, artist_offset: int = 0, artist_count: int = 20, album_offset: int = 0, album_count: int = 20
+    ) -> tuple:
+        ql = str(q or "").strip().lower()
+        ao, ac = max(0, int(artist_offset)), max(0, min(500, int(artist_count)))
+        bo, bc = max(0, int(album_offset)), max(0, min(500, int(album_count)))
+        with self.lock:
+            artists_all = self.subsonic_get_artists() if ac > 0 else []
+            self._subsonic_all_albums_cached()
+            albums_all = self._sub_cache["albums"][1] if bc > 0 else []
+
+            if not ql or ql == "*":
+                return artists_all[ao:ao + ac], albums_all[bo:bo + bc]
+
+            if ac > 0:
+                a_pre, a_sub = [], []
+                for a in artists_all:
+                    nl = str(a["name"] or "").lower()
+                    if nl.startswith(ql):
+                        a_pre.append(a)
+                    elif ql in nl:
+                        a_sub.append(a)
+                art_hits = (a_pre + a_sub)[ao:ao + ac]
+            else:
+                art_hits = []
+
+            if bc > 0:
+                b_pre, b_sub = [], []
+                for b in albums_all:
+                    nl = str(b["name"] or "").lower()
+                    al = str(b.get("artist") or "").lower()
+                    if nl.startswith(ql):
+                        b_pre.append(b)
+                    elif ql in nl or ql in al:
+                        b_sub.append(b)
+                alb_hits = (b_pre + b_sub)[bo:bo + bc]
+            else:
+                alb_hits = []
+            return art_hits, alb_hits
+
+    def subsonic_list_songs_paged(self, offset: int = 0, count: int = 50) -> list:
+        with self.lock:
+            rows = self.conn.execute("""
+                SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                FROM music_tracks
+                ORDER BY msg_id DESC
+                LIMIT ? OFFSET ?
+            """, (max(1, min(500, int(count))), max(0, int(offset)))).fetchall()
+            return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
+
+    def subsonic_get_top_songs(self, artist_name: str, count: int = 50) -> list:
+        an = str(artist_name or "").strip().lower()
+        if not an:
+            return []
+        lim = max(1, min(200, int(count)))
+        with self.lock:
+            rows = self.conn.execute("""
+                SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                FROM music_tracks
+                WHERE LOWER(artist) = ?
+                ORDER BY is_atmos DESC, msg_id DESC
+                LIMIT ?
+            """, (an, lim)).fetchall()
+            if not rows:
+                rows = self.conn.execute("""
+                    SELECT src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                    FROM music_tracks
+                    WHERE artist LIKE ?
+                    ORDER BY is_atmos DESC, msg_id DESC
+                    LIMIT ?
+                """, (f"%{an}%", lim)).fetchall()
+            return [self._decorate_music_doc(r["doc_json"], r) for r in rows]
+
+    def subsonic_get_similar_songs(self, item_id: str, count: int = 50) -> list:
+        iid = str(item_id or "").strip()
+        lim = max(1, min(200, int(count)))
+        with self.lock:
+            art_id, qual_l = None, None
+            if iid.startswith("art_"):
+                art_id = iid
+            elif iid.startswith("alb_"):
+                r = self.conn.execute("SELECT artist_id, qual_dir_l FROM music_tracks WHERE album_id = ? LIMIT 1", (iid,)).fetchone()
+                if r:
+                    art_id, qual_l = r[0], r[1]
+            else:
+                r = self.conn.execute("SELECT artist_id, qual_dir_l FROM music_tracks WHERE id = ? LIMIT 1", (iid,)).fetchone()
+                if r:
+                    art_id, qual_l = r[0], r[1]
+
+            out = []
+            seen = {iid}
+            if art_id:
+                rows = self.conn.execute("""
+                    SELECT id, src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                    FROM music_tracks
+                    WHERE artist_id = ? AND id != ?
+                    ORDER BY RANDOM()
+                    LIMIT ?
+                """, (art_id, iid, lim)).fetchall()
+                for r in rows:
+                    seen.add(r["id"])
+                    out.append(self._decorate_music_doc(r["doc_json"], r))
+            if len(out) < lim and qual_l:
+                need = lim - len(out)
+                rows = self.conn.execute("""
+                    SELECT id, src_dir, qual_dir, alb_dir, dav_fname_disp, doc_json
+                    FROM music_tracks
+                    WHERE rowid IN (
+                        SELECT rowid FROM music_tracks WHERE qual_dir_l = ? ORDER BY RANDOM() LIMIT ?
+                    )
+                """, (qual_l, need + 5)).fetchall()
+                for r in rows:
+                    if r["id"] not in seen and len(out) < lim:
+                        seen.add(r["id"])
+                        out.append(self._decorate_music_doc(r["doc_json"], r))
+            if not out:
+                return self.get_random_music_tracks(lim)
+            return out
+
+    def subsonic_resolve_cover_tid(self, raw_id: str) -> str:
+        rid = str(raw_id or "").strip()
+        if not rid:
+            return ""
+        with self.lock:
+            if rid.startswith("alb_"):
+                r = self.conn.execute("SELECT id FROM music_tracks WHERE album_id = ? AND has_art = 1 LIMIT 1", (rid,)).fetchone()
+                return r[0] if r else ""
+            if rid.startswith("art_"):
+                r = self.conn.execute("SELECT id FROM music_tracks WHERE artist_id = ? AND has_art = 1 LIMIT 1", (rid,)).fetchone()
+                return r[0] if r else ""
+            return rid
 
     def subsonic_get_album(self, album_id: str):
         with self.lock:
@@ -827,6 +1482,8 @@ class TenantSQLiteStore:
             self.conn.commit()
             self._music_ver += 1
             self._sub_cache.clear()
+            self._dav_cache.clear()
+            self._q_cache.clear()
 
     def delete_music_by_source(self, source_key: str):
         with self.lock:
@@ -843,6 +1500,8 @@ class TenantSQLiteStore:
             self.conn.commit()
             self._music_ver += 1
             self._sub_cache.clear()
+            self._dav_cache.clear()
+            self._q_cache.clear()
 
     def clear_music(self):
         with self.lock:
@@ -853,6 +1512,8 @@ class TenantSQLiteStore:
             self.conn.commit()
             self._music_ver += 1
             self._sub_cache.clear()
+            self._dav_cache.clear()
+            self._q_cache.clear()
 
     # ---------- VIDEO & SUBTITLES ----------
     def _decorate_video_doc(self, raw_json: str, row=None) -> dict:
@@ -1434,6 +2095,8 @@ class TenantSQLiteStore:
     def close(self):
         with self.lock:
             self._sub_cache.clear()
+            self._dav_cache.clear()
+            self._q_cache.clear()
             self._v_cache.clear()
             try:
                 self.conn.execute("PRAGMA optimize;")
