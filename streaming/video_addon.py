@@ -5325,17 +5325,54 @@ async def _v_manifest_handler(request):
 async def _v_nuvio_collection_handler(request):
     if not _video_check_secret(request):
         return web.json_response({"error": "Unauthorized"}, status=401, headers=_v_cors_headers())
-    base = _video_base_url(request)
     addon_name = ((VIDEO_STATE.get("config") or {}).get("addon_name") or "Destiny TG").strip()
-    manifest_url = f"{base}/manifest.json"
     catalogs = await asyncio.to_thread(_v_build_catalogs_list)
-    rows = [
-        {"title": c["name"], "type": c["type"], "catalogId": c["id"], "addonManifestUrl": manifest_url}
-        for c in catalogs
+    addon_id = "com.destiny.tgcinema"
+
+    folder_defs = [
+        ("folder-destiny-tg", "Telegram", lambda cid: cid.startswith("destiny_")),
+        ("folder-destiny-gd", "Google Drive", lambda cid: cid.startswith("gdrive_")),
+        ("folder-destiny-http", "HTTP Index", lambda cid: cid.startswith("httpidx_")),
+        ("folder-destiny-imdb", "IMDb & Trending", lambda cid: cid.startswith(("imdb_popular_", "auto_latest_", "auto_top_rated_"))),
+        ("folder-destiny-indian", "Indian Cinema", lambda cid: cid.startswith(("auto_telugu_", "auto_tamil_", "auto_malayalam_", "auto_kannada_", "auto_south_indian_", "auto_bollywood_"))),
+        ("folder-destiny-hollywood", "Hollywood", lambda cid: cid.startswith("auto_hollywood_")),
+        ("folder-destiny-asian", "Asian Dramas", lambda cid: cid.startswith(("auto_kdrama_", "auto_cdrama_", "auto_jdrama_", "auto_thai_drama_"))),
+        ("folder-destiny-ott", "OTT Networks", lambda cid: cid.startswith(("auto_netflix_", "auto_prime_", "auto_hotstar_", "auto_crunchyroll_"))),
     ]
+
+    folders = []
+    for fid, ftitle, pred in folder_defs:
+        matched = [c for c in catalogs if pred(c["id"])]
+        if not matched:
+            continue
+        cat_sources = [
+            {"addonId": addon_id, "catalogId": c["id"], "type": c["type"]}
+            for c in matched
+        ]
+        sources = [
+            {"provider": "addon", "addonId": addon_id, "catalogId": c["id"], "type": c["type"]}
+            for c in matched
+        ]
+        folders.append({
+            "id": fid,
+            "title": ftitle,
+            "tileShape": "LANDSCAPE",
+            "hideTitle": False,
+            "sources": sources,
+            "catalogSources": cat_sources,
+        })
+
+    payload = [{
+        "id": "collection-destiny-tg",
+        "title": f"{addon_name} Library",
+        "folders": folders,
+    }]
     return web.json_response(
-        {"name": f"{addon_name} Collection", "description": "Auto-generated Destiny TG catalogs for Nuvio", "rows": rows},
-        headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}),
+        payload,
+        headers=_v_cors_headers({
+            "Cache-Control": "public, max-age=300",
+            "Content-Disposition": 'inline; filename="destiny-nuvio-collections.json"',
+        }),
     )
 
 def _v_group_catalog_entries(cat_id: str):
