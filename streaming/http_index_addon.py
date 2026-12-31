@@ -68,7 +68,15 @@ _HI_HREF_FALLBACK_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"[^>]*>([^<]+)</a>', 
 _HI_YEAR_TAIL_RE = re.compile(r"[\s._-]*[\(\[](19\d\d|20\d\d)[\)\]]\s*$")
 _HI_SEASON_DIR_RE = re.compile(r"(?:^|[\s._-])(?:season|s|series|cour)[\s._-]*0*(\d{1,2})(?:\b|$)", re.I)
 _HI_DRIVE_MOUNT_RE = re.compile(r"^/(\d+:)/?$")
-_HI_SERIES_HINT_RE = re.compile(r"(?:series|show|drama|tv|anime|kdrama|asiandrama|season)", re.I)
+_HI_SERIES_HINT_RE = re.compile(
+    r"\b(?:tv|tv[\s._-]?shows?|series|web[\s._-]?series|shows?|dramas?|k[\s._-]?dramas?|c[\s._-]?dramas?|j[\s._-]?dramas?|thai[\s._-]?dramas?|asian[\s._-]?dramas?|seasons?)\b",
+    re.I,
+)
+_HI_MOVIE_HINT_RE = re.compile(r"\b(?:movies?|films?|cinema|bollywood|hollywood|tollywood|kollywood)\b", re.I)
+_HI_DIR_SERIES_RE = re.compile(
+    r"\b(?:s0*\d{1,2}(?:[\s._-]*e0*\d{1,3})?|season[\s._-]*0*\d{1,2}|e0*\d{1,3}[\s._-]*[-–~][\s._-]*e?0*\d{1,3}|complete[\s._-]*series|tv[\s._-]*series|miniseries)\b",
+    re.I,
+)
 _HI_COLLECTION_HINT_RE = re.compile(r"(?:collection|anthology|trilogy|quadrilogy|octalogy|pentalogy|vol|volume|pack|set)\b", re.I)
 
 def _hi_is_global_root(paths: list) -> bool:
@@ -1077,12 +1085,19 @@ async def _hi_collect_gdi_files(
     _EP_RANGE_RE = re.compile(r"\bE\d{1,3}[\s._-]*[-–~][\s._-]*E?\d{1,3}\b", re.I)
 
     def _title_ok(fname: str, folder_hint: str = "", in_matched_folder: bool = False) -> bool:
-        p = _video_parse_release_info(
-            fname, caption=folder_hint, source_category=("movie" if req_type == "movie" else "series")
-        )
+        p = _video_parse_release_info(fname, caption=folder_hint, source_category="auto")
         f_nt = _hi_norm_title(p.get("clean_title") or fname)
         f_yr = int(p.get("year") or 0)
         exact_hit = any(f_nt == nt or f_nt == (nt[4:] if nt.startswith("the ") else f"the {nt}") for nt in norm_titles)
+
+        if req_type == "movie":
+            if (
+                p.get("episode") is not None
+                or p.get("season") is not None
+                or bool(_HAS_EP_RE.search(fname))
+                or bool(_HI_DIR_SERIES_RE.search(fname))
+            ):
+                return False
 
         if req_type != "movie":
             f_nt_base = _SERIES_TAIL_RE.sub("", f_nt).strip() or f_nt
@@ -1362,8 +1377,10 @@ async def _hi_collect_source_files(
                 expanded_roots.add(rel_path)
                 filtered_subs = []
                 for s_name, s_url in subdirs:
-                    s_low = s_name.lower()
-                    if req_type == "movie" and _HI_SERIES_HINT_RE.search(s_low) and "movie" not in s_low:
+                    s_low = unquote(s_name).lower()
+                    if req_type == "movie" and _HI_SERIES_HINT_RE.search(s_low) and not _HI_MOVIE_HINT_RE.search(s_low):
+                        continue
+                    if req_type == "series" and _HI_MOVIE_HINT_RE.search(s_low) and not _HI_SERIES_HINT_RE.search(s_low):
                         continue
                     filtered_subs.append((s_name, s_url))
                 cap = 20 if global_mode else 8
@@ -1376,6 +1393,8 @@ async def _hi_collect_source_files(
             if furl in seen_urls:
                 continue
             if f_nt in norm_titles and (not year or not f_yr or abs(f_yr - year) <= 1):
+                if req_type == "movie" and _HI_DIR_SERIES_RE.search(fname):
+                    continue
                 if req_type == "series" and ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
                     continue
                 seen_urls.add(furl)
@@ -1840,22 +1859,38 @@ async def refresh_http_indexes(source_id: str = None) -> dict:
     try:
         for src in targets:
             all_paths = list(dict.fromkeys((src.get("movie_paths") or ["/"]) + (src.get("series_paths") or ["/"])))
-            for p in all_paths:
-                try:
-                    res = await _hi_get_root_index(src, p, force=True)
-                    total_entries += int(res.get("entries") or 0)
-                    # If global root only lists category folders (<=30 subdirs, no loose files), warm 1 level down
-                    if _hi_is_global_root([p]) and not (res.get("files") or []) and 0 < len(res.get("subdirs") or []) <= 30:
-                        for _sname, surl in (res.get("subdirs") or [])[:12]:
+            visited = set()
+            warmed_n = 0
+
+            async def _warm_path(path_str: str, depth: int = 0):
+                nonlocal total_entries, warmed_n
+                if path_str in visited or warmed_n >= 24:
+                    return
+                visited.add(path_str)
+                warmed_n += 1
+                res = await _hi_get_root_index(src, path_str, force=True)
+                total_entries += int(res.get("entries") or 0)
+                subdirs = res.get("subdirs") or []
+                has_loose = bool(res.get("files"))
+                if depth < 2 and not has_loose and 0 < len(subdirs) <= 30:
+                    should_descend = _hi_is_global_root([path_str]) or all(
+                        _hi_is_category_folder(sn) for sn, _ in subdirs[:6]
+                    )
+                    if should_descend:
+                        for _sname, surl in subdirs[:12]:
                             sp = urlparse(surl).path or "/"
-                            if sp not in all_paths:
+                            if sp not in visited and warmed_n < 24:
                                 try:
-                                    sres = await _hi_get_root_index(src, sp, force=True)
-                                    total_entries += int(sres.get("entries") or 0)
+                                    await _warm_path(sp, depth=depth + 1)
                                 except Exception:
                                     pass
+
+            for p in all_paths:
+                try:
+                    await _warm_path(p, depth=0)
                 except Exception as exc:
                     errors.append(f"{src.get('name')} {p}: {exc}")
+        _HI_CAT_META_CACHE.clear()
         _HI_CACHE_VER[0] += 1
         HTTP_INDEX_STATE["last_refresh_at"] = int(time.time())
         HTTP_INDEX_STATE["last_error"] = "; ".join(errors[:3])
@@ -2364,33 +2399,68 @@ async def _hi_unwrap_stream_handler(request):
         pass
     return resp
 
+_HI_CAT_CONTAINERS = frozenset({
+    "movie", "movies", "film", "films", "cinema", "series", "show", "shows",
+    "tv", "tvs", "drama", "dramas", "kdrama", "kdramas", "cdrama", "cdramas",
+    "jdrama", "jdramas", "anime", "animes", "remux", "collections", "collection",
+    "pack", "packs", "uploads", "misc", "others", "other", "documentaries",
+})
+_HI_CAT_MODIFIERS = frozenset({
+    "web", "4k", "uhd", "hd", "fhd", "1080p", "720p", "480p", "hdr", "dv", "hevc",
+    "bluray", "webdl", "rip", "hindi", "telugu", "tamil", "malayalam", "kannada",
+    "bengali", "marathi", "punjabi", "english", "korean", "japanese", "chinese",
+    "bollywood", "hollywood", "tollywood", "kollywood", "south", "indian", "asian",
+    "dual", "multi", "audio", "dubbed", "subbed", "new", "latest", "top", "all",
+    "old", "classic", "k", "c", "j", "thai", "netflix", "prime", "hotstar", "disney",
+})
+_HI_SKIP_CAT_DIR_RE = re.compile(
+    r"^(?:\d{4}|movies?|films?|series|tv|tvs|shows?|anime|dramas?|kdramas?|cdramas?|jdramas?|"
+    r"4k|uhd|1080p|720p|remux|bluray|web-?dl|hindi|telugu|tamil|malayalam|kannada|"
+    r"english|bollywood|hollywood|tollywood|kollywood|south|dual\s*audio|collections?|packs?|uploads?|misc|others?)$",
+    re.I,
+)
+
+
+def _hi_is_category_folder(name: str) -> bool:
+    s = _hi_html.unescape(str(name or "")).strip().rstrip("/")
+    if not s:
+        return True
+    if _HI_SKIP_CAT_DIR_RE.match(s):
+        return True
+    # Protect real title folders with trailing year like "Indian (2001)" or "1917 (2019)"
+    if _HI_YEAR_TAIL_RE.search(s):
+        return False
+    toks = [t.lower() for t in re.split(r"[\s._\-/&|+()\[\]]+", s) if t]
+    if not toks:
+        return True
+    if len(toks) == 1:
+        return toks[0] in _HI_CAT_CONTAINERS or bool(re.fullmatch(r"(?:19|20)\d{2}", toks[0]))
+    has_container = any(t in _HI_CAT_CONTAINERS for t in toks)
+    all_cat = all(t in _HI_CAT_CONTAINERS or t in _HI_CAT_MODIFIERS or bool(re.fullmatch(r"(?:19|20)\d{2}", t)) for t in toks)
+    return bool(has_container and all_cat)
+
+
 def _hi_classify_cached_bucket(src: dict, rel_path: str) -> str:
     """Returns 'movie', 'series', or 'both' for a cached (source_id, rel_path) bucket."""
-    low_p = str(rel_path or "").lower()
-    if any(k in low_p for k in ("/tv", "/series", "/show", "/drama", "/kdrama", "/asiandrama")):
+    dec_p = unquote(str(rel_path or "")).lower()
+    has_s = bool(_HI_SERIES_HINT_RE.search(dec_p))
+    has_m = bool(_HI_MOVIE_HINT_RE.search(dec_p))
+    if has_s and not has_m:
         return "series"
-    if any(k in low_p for k in ("/movie", "/film", "/4k", "/uhd", "/remux")):
+    if has_m and not has_s:
         return "movie"
-    if "/anime" in low_p:
+    if (has_s and has_m) or bool(re.search(r"\banime\b", dec_p)):
         return "both"
-    m_paths = set(src.get("movie_paths") or []) if src else set()
-    s_paths = set(src.get("series_paths") or []) if src else set()
-    in_m = rel_path in m_paths
-    in_s = rel_path in s_paths
+    norm_rp = "/" + dec_p.strip("/") + ("/" if dec_p.strip("/") else "")
+    m_paths = {"/" + unquote(str(p)).lower().strip("/") + ("/" if unquote(str(p)).strip("/") else "") for p in ((src or {}).get("movie_paths") or [])}
+    s_paths = {"/" + unquote(str(p)).lower().strip("/") + ("/" if unquote(str(p)).strip("/") else "") for p in ((src or {}).get("series_paths") or [])}
+    in_m = norm_rp in m_paths
+    in_s = norm_rp in s_paths
     if in_m and not in_s:
         return "movie"
     if in_s and not in_m:
         return "series"
     return "both"
-
-
-_HI_SKIP_CAT_DIR_RE = re.compile(
-    r"^(?:\d{4}|movies?|films?|series|tv|tvs|shows?|anime|dramas?|kdrama|cdrama|"
-    r"4k|uhd|1080p|720p|remux|bluray|web-?dl|hindi|telugu|tamil|malayalam|kannada|"
-    r"english|bollywood|hollywood|south|dual\s*audio|collections?|pack|uploads?|misc|others?)$",
-    re.I,
-)
-_HI_DIR_SERIES_RE = re.compile(r"\b(?:s\d{1,2}(?:e\d{1,3})?|season\s*\d+|complete\s*series|tv\s*series|miniseries)\b", re.I)
 
 
 def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id: str = None) -> list:
@@ -2415,28 +2485,33 @@ def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id:
         if kind != "both" and kind != req_type:
             continue
 
-        # 1. Directories (parse clean title + year so scene-named folders match TMDB/Cinemeta posters)
+        # 1. Directories — ALWAYS parse with source_category="auto" so movies never masquerade as series
         for raw_nt, items in (entry.get("by_title") or {}).items():
             yr0, raw_name, url = items[0]
             if not raw_nt or url in seen:
                 continue
             disp = _hi_html.unescape(raw_name).rstrip("/")
-            if _HI_SKIP_CAT_DIR_RE.match(disp.strip()):
+            if _hi_is_category_folder(disp):
                 continue
-            p_dir = _video_parse_release_info(disp, source_category=("movie" if req_type == "movie" else "series"))
+            p_dir = _video_parse_release_info(disp, source_category="auto")
             clean_disp = (p_dir.get("clean_title") or _HI_YEAR_TAIL_RE.sub("", disp).strip() or disp).strip()
-            if _HI_SKIP_CAT_DIR_RE.match(clean_disp):
+            if _hi_is_category_folder(clean_disp):
                 continue
             yr = int(p_dir.get("year") or yr0 or 0) or None
             nt = _hi_norm_title(clean_disp) or raw_nt
             if not nt or nt in seen:
                 continue
-            if kind == "both":
-                is_dir_s = bool(_HI_DIR_SERIES_RE.search(disp)) or (
-                    p_dir.get("media_type") in ("series", "anime", "asian_drama") and not p_dir.get("is_anime_movie")
-                )
-                if (req_type == "series") != is_dir_s:
-                    continue
+
+            has_series_marker = (
+                bool(_HI_DIR_SERIES_RE.search(disp))
+                or (p_dir.get("season") is not None)
+                or (p_dir.get("episode") is not None)
+                or (p_dir.get("media_type") in ("series", "anime", "asian_drama") and not p_dir.get("is_anime_movie"))
+            )
+            if req_type == "movie" and has_series_marker:
+                continue
+            if kind == "both" and (req_type == "series") != has_series_marker:
+                continue
             if q and q not in nt and q not in clean_disp.lower() and q not in disp.lower():
                 continue
             seen.add(nt)
@@ -2450,17 +2525,24 @@ def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id:
             })
             out.append({
                 "cid": cid, "nt": nt, "name": clean_disp, "year": yr,
-                "rel_path": rel_path, "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
+                "rel_path": rel_path, "bucket_kind": kind,
+                "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
                 "url": url, "is_dir": True, "size_bytes": 0, "raw_name": disp,
             })
 
-        # 2. Loose root video files
+        # 2. Loose root video files — ALWAYS parse with source_category="auto"
         for f_nt, f_yr, fname, furl, fsz in (entry.get("files") or []):
             if not f_nt or f_nt in seen or furl in seen:
                 continue
-            p = _video_parse_release_info(fname, source_category=("movie" if req_type == "movie" else "series"))
-            is_ep = bool(p.get("episode") is not None)
-            if (req_type == "series") != is_ep and kind == "both":
+            p = _video_parse_release_info(fname, source_category="auto")
+            is_ep = (
+                (p.get("episode") is not None)
+                or (p.get("season") is not None)
+                or bool(_HI_DIR_SERIES_RE.search(fname))
+            )
+            if req_type == "movie" and is_ep:
+                continue
+            if req_type == "series" and not is_ep:
                 continue
             clean_disp = (p.get("clean_title") or fname).strip()
             if q and q not in f_nt and q not in clean_disp.lower():
@@ -2476,13 +2558,13 @@ def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id:
             })
             out.append({
                 "cid": cid, "nt": f_nt, "name": clean_disp, "year": int(f_yr) if f_yr else None,
-                "rel_path": rel_path, "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
+                "rel_path": rel_path, "bucket_kind": kind,
+                "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
                 "url": furl, "is_dir": False, "size_bytes": int(fsz or 0), "raw_name": fname,
             })
 
     out.sort(key=lambda m: (-(m["year"] or 0), m["name"].lower()))
     return out
-
 
 def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, limit: int = 60) -> list:
     raw = _hi_collect_catalog_raw(req_type, search_q=search_q)
@@ -2517,12 +2599,13 @@ async def http_index_catalog_metas_async(req_type: str, search_q: str = "", skip
 
     sem = asyncio.Semaphore(6)
 
-    async def _enrich_one(r: dict) -> dict:
+    async def _enrich_one(r: dict):
         ck = f"{req_type}::{r['nt']}::{r['year'] or 0}"
         hit = _HI_CAT_META_CACHE.get(ck)
         if hit is not None:
-            return hit
+            return None if hit is False else hit
         meta = {}
+        is_mixed = (r.get("bucket_kind") == "both")
         try:
             async with sem:
                 meta = await asyncio.wait_for(
@@ -2530,11 +2613,20 @@ async def http_index_catalog_metas_async(req_type: str, search_q: str = "", skip
                         r["name"], year=r["year"],
                         media_type=("movie" if req_type == "movie" else "series"),
                         is_anime_movie=False,
+                        allow_type_fallback=is_mixed,
                     ),
                     timeout=3.5,
                 )
         except Exception:
             meta = {}
+
+        res_t = str(meta.get("resolved_media_type") or "").lower()
+        if res_t:
+            res_is_mov = (res_t == "movie") or bool(meta.get("resolved_is_anime_movie"))
+            if (req_type == "movie") != res_is_mov:
+                _HI_CAT_META_CACHE.set(ck, False)
+                return None
+
         imdb_id = meta.get("imdb_id")
         final_id = imdb_id or r["cid"]
         obj = {
@@ -2552,8 +2644,8 @@ async def http_index_catalog_metas_async(req_type: str, search_q: str = "", skip
         _HI_CAT_META_CACHE.set(ck, obj)
         return obj
 
-    return list(await asyncio.gather(*(_enrich_one(r) for r in page)))
-
+    enriched = await asyncio.gather(*(_enrich_one(r) for r in page))
+    return [m for m in enriched if isinstance(m, dict)]
 
 def http_index_dav_loose_movies() -> list:
     """Returns flat loose HTTP movie files so 01 - Global / 01 - Movies stays 100% flat (no folders)."""
@@ -2765,9 +2857,8 @@ async def http_index_get_meta(req_type: str, raw_id: str) -> dict:
     if not id_info:
         prefix = "httpidx_m" if req_type == "movie" else "httpidx_s"
         for (_sid, rel_path), entry in list(_HI_ROOT_CACHE.items()):
-            low_p = str(rel_path or "").lower()
-            is_s = any(k in low_p for k in ("/tv", "/series", "/drama", "/kdrama", "/asiandrama"))
-            if (req_type == "series") != is_s and "/anime" not in low_p:
+            kind = _hi_classify_cached_bucket(_hi_get_source_by_id(_sid), rel_path)
+            if kind != "both" and kind != req_type:
                 continue
             for nt, items in (entry.get("by_title") or {}).items():
                 yr, raw_name, _url = items[0]
