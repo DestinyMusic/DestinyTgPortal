@@ -768,12 +768,12 @@ _V_LEADING_PREFIX_RES = (
     re.compile(r"^[\[\(\{【][^\]\)\}】]{1,65}[\]\)\}】]\s*(?:[-–—:|~_]+\s*)?"),
     # Single hostname + TLD before spaced dash or : | ~ • (NEVER matches dot-separated "Rauls.S01E01...WEB-DL")
     re.compile(rf"^(?:www\.)?[A-Za-z0-9][A-Za-z0-9-]{{2,30}}\.(?:{_V_LEADING_TLDS})(?:\s+[-–—]+\s+|\s*[:|~•]+\s*)", re.I),
-    # Single hostname + strict non-word TLD followed by space ("SSRmovies.COM The Curious Case...")
-    re.compile(rf"^(?:www\.)?[A-Za-z0-9][A-Za-z0-9-]{{3,30}}\.(?:{_V_STRICT_TLDS})\s+", re.I),
+    # Single hostname + strict non-word TLD followed by space/underscore/dot/dash ("Site.com_Title")
+    re.compile(rf"^(?:www\.)?[A-Za-z0-9][A-Za-z0-9-]{{3,30}}\.(?:{_V_STRICT_TLDS})[\s._\-–—:|~•]+", re.I),
 )
 _V_INLINE_DOMAIN_RE = re.compile(
-    rf"\b(?:https?://\S+|t\.me/\S+|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{{2,10}}|"
-    rf"[a-z0-9][a-z0-9-]{{3,30}}\.(?:{_V_STRICT_TLDS}))\b",
+    rf"(?<![A-Za-z0-9])(?:https?://\S+|t\.me/\S+|www\.[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{{2,10}}|"
+    rf"[a-z0-9][a-z0-9-]{{3,30}}\.(?:{_V_STRICT_TLDS}))(?![A-Za-z0-9])",
     re.I,
 )
 _V_HARD_TITLE_NOISE = frozenset({
