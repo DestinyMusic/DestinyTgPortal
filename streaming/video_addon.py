@@ -5847,6 +5847,9 @@ _V_RT_SCORE_RE = re.compile(r'tomatometerscore="(\d{1,3})"', re.I)
 _V_RT_YEAR_RE = re.compile(r'(?:releaseyear|startyear)="(\d{4})"', re.I)
 _V_RT_TITLE_RE = re.compile(r'slot="title"[^>]*>\s*([^<]+?)\s*<', re.I | re.S)
 _V_RT_HREF_RE = re.compile(r'href="(https?://www\.rottentomatoes\.com/(?:m|tv)/[^"]+)"', re.I)
+_V_RT_AUD_RE = re.compile(r'audiencescore="(\d{1,3})"', re.I)
+_V_RT_JSON_CRIT_RE = re.compile(r'"criticsScore"\s*:\s*\{[^}]*"score"\s*:\s*"?(\d{1,3})"?', re.I)
+_V_RT_JSON_AUD_RE = re.compile(r'"audienceScore"\s*:\s*\{[^}]*"score"\s*:\s*"?(\d{1,3})"?', re.I)
 _V_TMDB_PCT_RE = re.compile(r'data-percent="(\d{1,3})(?:\.\d+)?"', re.I)
 _V_BROWSER_HDRS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -5861,12 +5864,60 @@ def _v_poster_safe_key(cid: str) -> str:
     return f"{clean}_{h}"
 
 
+async def _v_fetch_public_text(sess, url: str, params: dict = None, timeout_sec: float = 4.5) -> str:
+    """Fetches a public web page directly, retrying once via CF WORKER_POOL if the VPS IP gets 202/403/503."""
+    full_url = url
+    if params:
+        qs = "&".join(f"{quote(str(k), safe='')}={quote(str(v), safe='')}" for k, v in params.items())
+        full_url = f"{url}{'&' if '?' in url else '?'}{qs}"
+    try:
+        async with sess.get(
+            full_url,
+            headers=_V_BROWSER_HDRS,
+            allow_redirects=True,
+            timeout=aiohttp.ClientTimeout(total=timeout_sec),
+        ) as resp:
+            if resp.status == 200:
+                return await resp.text(errors="ignore")
+            if resp.status not in (202, 403, 429, 503):
+                return ""
+    except Exception:
+        pass
+
+    # Fallback via Cloudflare Worker edge IP when datacenter IP is bot-challenged
+    wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
+    if wp is not None:
+        try:
+            cf_u = wp.build_http_stream_url(
+                target_url=full_url,
+                headers=_V_BROWSER_HDRS,
+                filename="page.html",
+                mime="text/html",
+                file_size=0,
+                feature="direct_stream",
+                ttl=180,
+                count_dispatch=False,
+            )
+            if cf_u:
+                async with sess.get(
+                    cf_u,
+                    headers={"User-Agent": _V_BROWSER_HDRS["User-Agent"]},
+                    allow_redirects=True,
+                    timeout=aiohttp.ClientTimeout(total=timeout_sec + 1.0),
+                ) as cresp:
+                    if cresp.status == 200:
+                        return await cresp.text(errors="ignore")
+        except Exception:
+            pass
+    return ""
+
+
 async def _v_fetch_multi_ratings(
     imdb_id: str, tmdb_id, is_movie: bool, local_items: list, title: str = "", year=None
 ) -> dict:
     """
-    100% zero-key public multi-rating fetcher (IMDb, Letterboxd, Rotten Tomatoes, TMDB, Metacritic, MAL).
-    Uses optional MDBList/OMDb if configured, otherwise fetches all public sources in parallel and disk-caches for 14d.
+    Zero-key public multi-rating fetcher (IMDb, Letterboxd, Rotten Tomatoes, TMDB, Metacritic, MAL)
+    with CF Worker 403 bypass + IMDb GraphQL + optional MDBList single-call accelerator.
     """
     cache_id = imdb_id or (f"tmdb_{'m' if is_movie else 's'}_{tmdb_id}" if tmdb_id else "")
     r_path = os.path.join(_V_POSTER_RATING_DIR, f"{_v_poster_safe_key(cache_id)}.json") if cache_id else ""
@@ -5882,7 +5933,6 @@ async def _v_fetch_multi_ratings(
     year = int(year or first.get("year") or 0) or None
     mal_id = first.get("mal_id")
 
-    # Seed from already-stored local metadata
     if first.get("rating"):
         try:
             rv = float(first["rating"])
@@ -5901,7 +5951,7 @@ async def _v_fetch_multi_ratings(
     sess = await _video_http()
     mdblist_key = (cfg.get("mdblist_api_key") or os.environ.get("MDBLIST_API_KEY") or "").strip()
 
-    # 1. Optional single-call MDBList accelerator if user ever sets MDBLIST_API_KEY
+    # 1. Optional single-call MDBList API (1,000/day free, returns all 6 platforms with zero WAF blocks)
     if mdblist_key and imdb_id and imdb_id.startswith("tt"):
         kind = "movie" if is_movie else "show"
         try:
@@ -5912,6 +5962,7 @@ async def _v_fetch_multi_ratings(
             ) as resp:
                 if resp.status == 200:
                     data = await resp.json()
+                    aud_rt = None
                     for r in (data.get("ratings") or []):
                         src = str(r.get("source") or "").lower()
                         val = r.get("value")
@@ -5927,16 +5978,20 @@ async def _v_fetch_multi_ratings(
                             scores["letterboxd"] = f"{fv:.1f}"
                         elif src == "tomatoes" and fv > 0:
                             scores["rt"] = f"{int(round(fv))}%"
+                        elif src == "tomatoesaudience" and fv > 0:
+                            aud_rt = f"{int(round(fv))}%"
                         elif src == "tmdb" and fv > 0:
                             scores["tmdb"] = f"{int(round(fv if fv > 10 else fv * 10))}%"
                         elif src == "metacritic" and fv > 0:
                             scores["metacritic"] = f"{int(round(fv))}"
                         elif src == "mal" and fv > 0:
                             scores["mal"] = f"{fv:.1f}"
+                    if "rt" not in scores and aud_rt:
+                        scores["rt"] = aud_rt
         except Exception:
             pass
 
-    # 2. Zero-key parallel public fetchers (Cinemeta, IMDb+Metacritic, Letterboxd, Rotten Tomatoes, TMDB, Jikan MAL)
+    # 2. Zero-key parallel public fetchers
     tasks = {}
 
     async def _get_cinemeta():
@@ -5958,93 +6013,101 @@ async def _v_fetch_multi_ratings(
 
     async def _get_imdb_and_mc():
         out = {}
+        # A. Fast JSON endpoint (avoids AWS WAF on HTML title pages)
         try:
-            async with sess.get(
-                f"https://www.imdb.com/title/{imdb_id}/",
-                headers=_V_BROWSER_HDRS,
-                allow_redirects=True,
-                timeout=aiohttp.ClientTimeout(total=4.5),
+            gql = {"query": f'{{ title(id: "{imdb_id}") {{ ratingsSummary {{ aggregateRating }} metacritic {{ metascore {{ score }} }} }} }}'}
+            async with sess.post(
+                "https://caching.graphql.imdb.com/",
+                json=gql,
+                headers={"Content-Type": "application/json", "Origin": "https://www.imdb.com", "Referer": "https://www.imdb.com/", "User-Agent": _V_BROWSER_HDRS["User-Agent"]},
+                timeout=aiohttp.ClientTimeout(total=4),
             ) as resp:
                 if resp.status == 200:
-                    txt = await resp.text(errors="ignore")
-                    m_im = _V_IMDB_AGG_RE.search(txt[:65000])
-                    if m_im:
-                        v = float(m_im.group(1))
-                        if 0 < v <= 10:
-                            out["imdb"] = f"{v:.1f}"
-                    m_mc = _V_IMDB_MC_RE.search(txt)
-                    if m_mc:
-                        mc_v = int(m_mc.group(1))
-                        if 1 <= mc_v <= 100:
-                            out["metacritic"] = str(mc_v)
+                    t_obj = ((await resp.json()).get("data") or {}).get("title") or {}
+                    agg = (t_obj.get("ratingsSummary") or {}).get("aggregateRating")
+                    if agg and 0 < float(agg) <= 10:
+                        out["imdb"] = f"{float(agg):.1f}"
+                    mc = ((t_obj.get("metacritic") or {}).get("metascore") or {}).get("score")
+                    if mc and 1 <= int(mc) <= 100:
+                        out["metacritic"] = str(int(mc))
+                    if out:
+                        return out
         except Exception:
             pass
+        # B. HTML fallback via direct / CF Worker
+        txt = await _v_fetch_public_text(sess, f"https://www.imdb.com/title/{imdb_id}/")
+        if txt:
+            m_im = _V_IMDB_AGG_RE.search(txt[:65000])
+            if m_im and 0 < float(m_im.group(1)) <= 10:
+                out["imdb"] = f"{float(m_im.group(1)):.1f}"
+            m_mc = _V_IMDB_MC_RE.search(txt)
+            if m_mc and 1 <= int(m_mc.group(1)) <= 100:
+                out["metacritic"] = str(int(m_mc.group(1)))
         return out
 
     async def _get_letterboxd():
-        try:
-            async with sess.get(
-                f"https://letterboxd.com/imdb/{imdb_id}/",
-                headers=_V_BROWSER_HDRS,
-                allow_redirects=True,
-                timeout=aiohttp.ClientTimeout(total=4.5),
-            ) as resp:
-                if resp.status == 200:
-                    txt = await resp.text(errors="ignore")
-                    head = txt[:30000]
-                    m = _V_LB_TW_RE.search(head) or _V_LB_RATING_RE.search(head)
-                    if m:
-                        val = float(m.group(1))
-                        if 0.5 <= val <= 5.0:
-                            return f"{val:.1f}"
-        except Exception:
-            pass
+        txt = await _v_fetch_public_text(sess, f"https://letterboxd.com/imdb/{imdb_id}/")
+        if txt:
+            head = txt[:35000]
+            m = _V_LB_TW_RE.search(head) or _V_LB_RATING_RE.search(head)
+            if m:
+                val = float(m.group(1))
+                if 0.5 <= val <= 5.0:
+                    return f"{val:.1f}"
         return None
 
     async def _get_rotten_tomatoes(q_title: str, q_year):
         if not q_title:
             return None
         want_seg = "/m/" if is_movie else "/tv/"
-        try:
-            async with sess.get(
-                "https://www.rottentomatoes.com/search",
-                params={"search": q_title},
-                headers=_V_BROWSER_HDRS,
-                allow_redirects=True,
-                timeout=aiohttp.ClientTimeout(total=4.5),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                txt = await resp.text(errors="ignore")
-                best_sc, best_score = 0.0, None
-                for m in _V_RT_ROW_RE.finditer(txt):
-                    attrs, body = m.group(1), m.group(2)
-                    sm = _V_RT_SCORE_RE.search(attrs)
-                    if not sm:
-                        continue
-                    href_m = _V_RT_HREF_RE.search(body)
-                    if href_m and want_seg not in href_m.group(1):
-                        continue
-                    tm = _V_RT_TITLE_RE.search(body)
-                    if not tm:
-                        continue
-                    r_title = _html.unescape(tm.group(1)).strip()
-                    ym = _V_RT_YEAR_RE.search(attrs)
-                    r_year = int(ym.group(1)) if ym else 0
-                    if q_year and r_year and abs(int(q_year) - r_year) > (1 if is_movie else 2):
-                        continue
-                    sim = _v_title_similarity(q_title, r_title)
-                    if sim < 0.78:
-                        continue
-                    bonus = 0.15 if (q_year and r_year == int(q_year)) else 0.0
-                    if sim + bonus > best_sc:
-                        pct = int(sm.group(1))
-                        if 1 <= pct <= 100:
-                            best_sc = sim + bonus
-                            best_score = f"{pct}%"
-                return best_score
-        except Exception:
+        # A. Search page (direct or CF Worker fallback) — reads Tomatometer or Popcornmeter Audience score
+        txt = await _v_fetch_public_text(sess, "https://www.rottentomatoes.com/search", params={"search": q_title})
+        if txt:
+            best_sc, best_score, best_aud = 0.0, None, None
+            for m in _V_RT_ROW_RE.finditer(txt):
+                attrs, body = m.group(1), m.group(2)
+                href_m = _V_RT_HREF_RE.search(body)
+                if href_m and want_seg not in href_m.group(1):
+                    continue
+                tm = _V_RT_TITLE_RE.search(body)
+                if not tm:
+                    continue
+                r_title = _html.unescape(tm.group(1)).strip()
+                ym = _V_RT_YEAR_RE.search(attrs)
+                r_year = int(ym.group(1)) if ym else 0
+                if q_year and r_year and abs(int(q_year) - r_year) > (1 if is_movie else 2):
+                    continue
+                sim = _v_title_similarity(q_title, r_title)
+                if sim < 0.78:
+                    continue
+                bonus = 0.15 if (q_year and r_year == int(q_year)) else 0.0
+                sm = _V_RT_SCORE_RE.search(attrs)
+                am = _V_RT_AUD_RE.search(attrs)
+                if sm and 1 <= int(sm.group(1)) <= 100 and (sim + bonus) > best_sc:
+                    best_sc = sim + bonus
+                    best_score = f"{int(sm.group(1))}%"
+                elif am and 1 <= int(am.group(1)) <= 100 and not best_aud:
+                    best_aud = f"{int(am.group(1))}%"
+            if best_score or best_aud:
+                return best_score or best_aud
+
+        # B. Direct RT slug page fallback (/m/the_man_from_nowhere_2010 or /m/the_man_from_nowhere)
+        slug = re.sub(r"[^a-z0-9]+", "_", _v_fold_accents(q_title).lower()).strip("_")
+        if not slug:
             return None
+        prefix = "m" if is_movie else "tv"
+        slugs = [f"{slug}_{q_year}", slug] if (is_movie and q_year) else [slug]
+        for sl in slugs:
+            ptxt = await _v_fetch_public_text(sess, f"https://www.rottentomatoes.com/{prefix}/{sl}")
+            if not ptxt:
+                continue
+            cm = _V_RT_JSON_CRIT_RE.search(ptxt)
+            if cm and 1 <= int(cm.group(1)) <= 100:
+                return f"{int(cm.group(1))}%"
+            am = _V_RT_JSON_AUD_RE.search(ptxt)
+            if am and 1 <= int(am.group(1)) <= 100:
+                return f"{int(am.group(1))}%"
+        return None
 
     async def _get_tmdb():
         tid = tmdb_id
@@ -6061,28 +6124,16 @@ async def _v_fetch_multi_ratings(
                 if det.get("vote_average"):
                     return f"{round(float(det['vote_average']) * 10)}%"
             return None
-        # Zero-key fallback via public TMDB page if tmdb_id is known
         if tid:
-            try:
-                async with sess.get(
-                    f"https://www.themoviedb.org/{ep}/{tid}",
-                    headers=_V_BROWSER_HDRS,
-                    timeout=aiohttp.ClientTimeout(total=4),
-                ) as resp:
-                    if resp.status == 200:
-                        m = _V_TMDB_PCT_RE.search((await resp.text(errors="ignore"))[:60000])
-                        if m and 1 <= int(m.group(1)) <= 100:
-                            return f"{int(m.group(1))}%"
-            except Exception:
-                pass
+            txt = await _v_fetch_public_text(sess, f"https://www.themoviedb.org/{ep}/{tid}")
+            m = _V_TMDB_PCT_RE.search(txt[:60000]) if txt else None
+            if m and 1 <= int(m.group(1)) <= 100:
+                return f"{int(m.group(1))}%"
         return None
 
     async def _get_mal():
         try:
-            async with sess.get(
-                f"https://api.jikan.moe/v4/anime/{int(mal_id)}",
-                timeout=aiohttp.ClientTimeout(total=4),
-            ) as resp:
+            async with sess.get(f"https://api.jikan.moe/v4/anime/{int(mal_id)}", timeout=aiohttp.ClientTimeout(total=4)) as resp:
                 if resp.status == 200:
                     sc = ((await resp.json()).get("data") or {}).get("score")
                     if sc and float(sc) > 0:
@@ -6091,7 +6142,6 @@ async def _v_fetch_multi_ratings(
             pass
         return None
 
-    # If title is missing (e.g., HTTP Index item not in SQLite), pull Cinemeta first so RT gets the title
     if imdb_id and imdb_id.startswith("tt") and not title:
         cm_seed = await _get_cinemeta()
         title = cm_seed.pop("_title", "") or title
