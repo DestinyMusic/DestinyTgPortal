@@ -1032,6 +1032,8 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
         resolution = "720p"
     elif re.search(r"\b(480p|576p)\b", low_c) or height >= 400:
         resolution = "480p"
+    elif re.search(r"\b360p\b", low_c) or height >= 300:
+        resolution = "360p"
     else:
         resolution = "SD"
 
@@ -1107,7 +1109,7 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
     }
 
 def _video_quality_rank(item: dict) -> int:
-    res_score = {"2160p": 5000, "1440p": 4000, "1080p": 3000, "720p": 2000, "480p": 1000, "SD": 500}.get(item.get("resolution") or "SD", 500)
+    res_score = {"2160p": 5000, "1440p": 4000, "1080p": 3000, "720p": 2000, "480p": 1000, "360p": 750, "SD": 500}.get(item.get("resolution") or "SD", 500)
     rip_score = {"BluRay REMUX": 400, "REMUX": 400, "BluRay": 300, "WEB-DL": 250, "WEBRip": 200, "HDRip": 150}.get(item.get("rip") or "", 0)
     hdr_score = 120 if item.get("hdr") else 0
     return res_score + rip_score + hdr_score
@@ -5931,8 +5933,18 @@ async def _v_fetch_multi_ratings(
     first = local_items[0] if local_items else {}
     title = (title or first.get("title") or first.get("clean_title") or "").strip()
     year = int(year or first.get("year") or 0) or None
-    mal_id = first.get("mal_id")
-
+    mal_id = next((it.get("mal_id") for it in local_items if it.get("mal_id")), None)
+    is_anime = bool(mal_id) or any(
+        (it.get("media_type") == "anime")
+        or it.get("anilist_id")
+        or it.get("kitsu_id")
+        or (
+            str(it.get("original_language") or "").lower() == "ja"
+            and "animation" in {str(g).lower() for g in (it.get("genres") or [])}
+        )
+        for it in local_items
+    )
+    
     if first.get("rating"):
         try:
             rv = float(first["rating"])
@@ -6195,11 +6207,16 @@ async def _v_fetch_multi_ratings(
 
     async def _get_mal():
         try:
-            async with sess.get(f"https://api.jikan.moe/v4/anime/{int(mal_id)}", timeout=aiohttp.ClientTimeout(total=4)) as resp:
-                if resp.status == 200:
-                    sc = ((await resp.json()).get("data") or {}).get("score")
-                    if sc and float(sc) > 0:
-                        return f"{float(sc):.1f}"
+            if mal_id:
+                async with sess.get(f"https://api.jikan.moe/v4/anime/{int(mal_id)}", timeout=aiohttp.ClientTimeout(total=4)) as resp:
+                    if resp.status == 200:
+                        sc = ((await resp.json()).get("data") or {}).get("score")
+                        if sc and float(sc) > 0:
+                            return f"{float(sc):.1f}"
+            if title:
+                jhit = await _jikan_mal_search(title, year=year, is_movie=is_movie)
+                if jhit and jhit.get("rating"):
+                    return str(jhit["rating"])
         except Exception:
             pass
         return None
@@ -6222,7 +6239,7 @@ async def _v_fetch_multi_ratings(
         tasks["rt"] = _get_rotten_tomatoes(title, year)
     if "tmdb" not in scores:
         tasks["tmdb"] = _get_tmdb()
-    if mal_id and "mal" not in scores:
+    if (mal_id or is_anime) and "mal" not in scores:
         tasks["mal"] = _get_mal()
 
     if tasks:
@@ -6255,12 +6272,29 @@ def _v_extract_poster_tech_badges(items: list) -> tuple:
     pills = []
 
     res = str(best.get("resolution") or "").upper()
+    if res in ("", "SD"):
+        fn_low = str(best.get("fileName") or "").lower()
+        if re.search(r"\b360p\b", fn_low):
+            res = "360P"
+        elif re.search(r"\b(480p|576p)\b", fn_low):
+            res = "480P"
+
     if res == "2160P":
         pills.append(("4K", (245, 197, 24)))
     elif res == "1440P":
         pills.append(("2K", (96, 165, 250)))
     elif res == "1080P":
         pills.append(("1080p", (56, 189, 248)))
+    elif res == "720P":
+        pills.append(("720p", (148, 163, 184)))
+    elif res in ("576P", "480P"):
+        pills.append(("480p", (217, 119, 6)))
+    elif res == "360P":
+        pills.append(("360p", (168, 162, 158)))
+    elif res == "SD":
+        pills.append(("SD", (113, 113, 122)))
+    elif res == "720P":
+        pills.append(("720p", (148, 163, 184)))
 
     hdr_s = str(best.get("hdr") or "").upper()
     if "DV" in hdr_s:
