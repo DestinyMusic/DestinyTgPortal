@@ -623,10 +623,15 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             else:
                 return []
         else:
-            raw_entries = await _v_resolve_zip64_entries(_gd_read, raw_size)
+            gd_zdiag = {}
+            raw_entries = await _v_resolve_zip64_entries(_gd_read, raw_size, diag=gd_zdiag)
+            if not raw_entries:
+                logger.warning(f"⚠️ [GDrive] ZIP skipped ({fname}, total={_v_pretty_size(raw_size)}): diag={gd_zdiag}")
+                return []
         if not raw_entries:
             return []
 
+        raw_entries.sort(key=lambda x: str(x.get("name") or x.get("base") or "").lower())
         for zidx, e in enumerate(raw_entries):
             e_base, e_ext = _v_decode_percent(e["base"]), e["ext"]
             e_off = int(e["data_offset"])
@@ -653,6 +658,8 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             entries.append({
                 "zip_idx": zidx,
                 "is_zip_entry": True,
+                "name": e.get("name") or e_base,
+                "base": e_base,
                 "fileName": e_base,
                 "ext": e_ext,
                 "sizeBytes": e_sz,
@@ -691,57 +698,63 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
 
     out_items = []
     source_key = f"gdrive:{acc_id}"
-    for ent in entries:
+    eff_cat = folder_cat
+    pack_meta_cache = {}
+
+    if is_zip_top and entries and entries[0].get("is_zip_entry"):
+        _pk, eff_cat, planned_rows = _v_plan_zip_entries(
+            fname, entries, caption=folder_path_str, source_category=folder_cat,
+            folder_season=folder_season, width=width, height=height,
+        )
+        # Re-index zip_idx cleanly after junk-clip filtering & deterministic sort
+        iter_plan = []
+        for new_zidx, (ent, parsed, mkey) in enumerate(planned_rows):
+            ent = dict(ent)
+            ent["zip_idx"] = new_zidx
+            iter_plan.append((ent, parsed, mkey))
+    else:
+        iter_plan = []
+        for ent in entries:
+            efname = ent["fileName"]
+            stem = efname.rsplit(".", 1)[0] if "." in efname else efname
+            parse_name = efname
+            if folder_title:
+                pre = _video_parse_release_info(efname, caption=folder_path_str, source_category=folder_cat, width=width, height=height)
+                ct = (pre.get("clean_title") or "").strip()
+                if (
+                    not ct
+                    or len(ct) <= 2
+                    or ct.isdigit()
+                    or bool(_GD_GENERIC_STEM_RE.match(ct))
+                    or bool(_GD_GENERIC_STEM_RE.match(stem.strip()))
+                ):
+                    s_prefix = f"S{folder_season:02d} " if (folder_season and not re.search(r"\bS\d{1,2}\b", efname, re.I)) else ""
+                    parse_name = f"{folder_title} {s_prefix}{efname}"
+            parsed = _video_parse_release_info(parse_name, caption=f"{fname}\n{folder_path_str}", source_category=folder_cat, width=width, height=height)
+            if folder_season and parsed.get("media_type") in ("series", "anime", "asian_drama") and not parsed.get("is_anime_movie"):
+                if not parsed.get("season") or (parsed["season"] == 1 and not re.search(r"\bS0?1\b|Season[\s._-]*0?1\b", efname, re.I)):
+                    parsed["season"] = folder_season
+            iter_plan.append((ent, parsed, None))
+
+    for ent, parsed, mkey in iter_plan:
         efname = ent["fileName"]
         eext = ent["ext"]
-        stem = efname.rsplit(".", 1)[0] if "." in efname else efname
-        parse_name = efname
-        if folder_title:
-            pre = _video_parse_release_info(efname, caption=folder_path_str, source_category=folder_cat, width=width, height=height)
-            ct = (pre.get("clean_title") or "").strip()
-            if (
-                not ct
-                or len(ct) <= 2
-                or ct.isdigit()
-                or bool(_GD_GENERIC_STEM_RE.match(ct))
-                or bool(_GD_GENERIC_STEM_RE.match(stem.strip()))
-            ):
-                s_prefix = f"S{folder_season:02d} " if (folder_season and not re.search(r"\bS\d{1,2}\b", efname, re.I)) else ""
-                parse_name = f"{folder_title} {s_prefix}{efname}"
 
-        parsed_fn = _video_parse_release_info(parse_name, caption=f"{fname}\n{folder_path_str}", source_category=folder_cat, width=width, height=height)
-        if ent.get("is_zip_entry"):
-            parsed_zip = _video_parse_release_info(fname, caption=folder_path_str, source_category=folder_cat, width=width, height=height)
-            if _v_score_parsed_candidate(parsed_zip, fname, is_caption=True) > _v_score_parsed_candidate(parsed_fn, efname, is_caption=False):
-                parsed = dict(parsed_zip)
-                if parsed.get("season") is None and parsed.get("episode") is None and (
-                    parsed_fn.get("season") is not None or parsed_fn.get("episode") is not None
-                ):
-                    parsed["season"] = parsed_fn["season"]
-                    parsed["episode"] = parsed_fn["episode"]
-                    parsed["episode_end"] = parsed_fn["episode_end"]
-            else:
-                parsed = dict(parsed_fn)
-                if parsed.get("year") is None and parsed_zip.get("year") is not None:
-                    parsed["year"] = parsed_zip["year"]
-        else:
-            parsed = parsed_fn
-
-        if folder_season and parsed.get("media_type") in ("series", "anime", "asian_drama") and not parsed.get("is_anime_movie"):
-            if not parsed.get("season") or (parsed["season"] == 1 and not re.search(r"\bS0?1\b|Season[\s._-]*0?1\b", efname, re.I)):
-                parsed["season"] = folder_season
-
-        async with _GD_SYNC_META_SEM:
-            meta = await _resolve_video_metadata(
-                parsed["clean_title"],
-                year=parsed["year"],
-                media_type=parsed["media_type"],
-                is_anime_movie=parsed["is_anime_movie"],
-                season=parsed.get("season"),
-                episode=parsed.get("episode"),
-                hints=_v_build_release_hints(parsed),
-                explicit_id=_v_extract_explicit_id(f"{folder_path_str}\n{fname}\n{efname}"),
-            )
+        meta = pack_meta_cache.get(mkey) if mkey is not None else None
+        if meta is None:
+            async with _GD_SYNC_META_SEM:
+                meta = await _resolve_video_metadata(
+                    parsed["clean_title"],
+                    year=parsed["year"],
+                    media_type=parsed["media_type"],
+                    is_anime_movie=parsed["is_anime_movie"],
+                    season=parsed.get("season"),
+                    episode=parsed.get("episode"),
+                    hints=_v_build_release_hints(parsed),
+                    explicit_id=_v_extract_explicit_id(f"{folder_path_str}\n{fname}\n{efname}"),
+                )
+            if mkey is not None:
+                pack_meta_cache[mkey] = meta
 
         item = {
             "id": _gd_make_item_id(acc_id, file_id, zip_idx=ent["zip_idx"]),
@@ -792,6 +805,8 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             "genres": meta.get("genres"),
             "rating": meta.get("rating"),
             "meta_source": meta.get("meta_source"),
+            "resolved_media_type": meta.get("resolved_media_type"),
+            "resolved_is_anime_movie": meta.get("resolved_is_anime_movie"),
             "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
             "resolution": parsed["resolution"],
             "hdr": parsed["hdr"],
@@ -811,7 +826,7 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             "mimeType": VIDEO_EXT_TO_MIME.get(eext, f.get("mimeType") or "video/x-matroska"),
             "added_at": created_ts,
         }
-        _v_refine_media_type(item, folder_cat)
+        _v_refine_media_type(item, eff_cat)
         out_items.append({k: v for k, v in item.items() if v is not None})
     return out_items
 
