@@ -57,7 +57,9 @@ class TenantSQLiteStore:
         self.lock = threading.RLock()
         self.has_fts5 = False
         self._music_ver = 0
+        self._video_ver = 0
         self._sub_cache = {}
+        self._v_cache = {}
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -71,7 +73,7 @@ class TenantSQLiteStore:
             elif tier == "medium":
                 cache_kb, mmap_b = -16000, 33554432    # 16 MB cache, 32 MB OS mmap
             else:
-                cache_kb, mmap_b = -4000, 0            # 4 MB cache, 0 mmap (pure SSD)
+                cache_kb, mmap_b = -8000, 16777216     # 8 MB cache, 16 MB OS-evictable mmap
 
             c.execute("PRAGMA journal_mode=WAL;")
             c.execute("PRAGMA synchronous=NORMAL;")
@@ -155,6 +157,8 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_mt_artist_id ON music_tracks(artist_id);
                 CREATE INDEX IF NOT EXISTS idx_mt_album_id ON music_tracks(album_id);
                 CREATE INDEX IF NOT EXISTS idx_mt_title_l ON music_tracks(LOWER(title));
+                CREATE INDEX IF NOT EXISTS idx_mt_dav_cover ON music_tracks(src_dir_l, src_dir, qual_dir_l, qual_dir, alb_dir_l, alb_dir);
+                CREATE INDEX IF NOT EXISTS idx_mt_art_cover ON music_tracks(artist_id, artist, album_id, has_art, id);
 
                 CREATE TABLE IF NOT EXISTS music_msg_refs (
                     chat_id INTEGER NOT NULL,
@@ -205,6 +209,7 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_vi_prov_type ON video_items(provider, media_type, added_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_vi_matched ON video_items(matched);
                 CREATE INDEX IF NOT EXISTS idx_vi_dav_tree ON video_items(dav_p0_l, dav_p1_l, dav_p2_l, dav_p3_l);
+                CREATE INDEX IF NOT EXISTS idx_vi_dav_cover ON video_items(dav_p0_l, dav_p0, dav_p1_l, dav_p1, dav_p2_l, dav_p2, dav_p3_l, dav_p3);
                 CREATE INDEX IF NOT EXISTS idx_vi_dav_full ON video_items(dav_full_norm);
                 CREATE INDEX IF NOT EXISTS idx_vi_dav_fn ON video_items(dav_fname);
 
@@ -593,23 +598,61 @@ class TenantSQLiteStore:
     # ---------- MUSIC WEBDAV QUERIES (ZERO RAM TREE) ----------
     def dav_list_sources(self) -> list:
         with self.lock:
-            return [r[0] for r in self.conn.execute(
+            c = self._sub_cache.get("dav_src")
+            if c and c[0] == self._music_ver:
+                return c[1]
+            res = [r[0] for r in self.conn.execute(
                 "SELECT DISTINCT src_dir FROM music_tracks ORDER BY src_dir_l"
             ).fetchall() if r[0]]
+            self._sub_cache["dav_src"] = (self._music_ver, res)
+            return res
 
     def dav_list_qualities(self, src_dir: str) -> list:
+        sl = src_dir.lower()
+        ck = ("dav_q", sl)
         with self.lock:
-            return [r[0] for r in self.conn.execute(
+            c = self._sub_cache.get(ck)
+            if c and c[0] == self._music_ver:
+                return c[1]
+            res = [r[0] for r in self.conn.execute(
                 "SELECT DISTINCT qual_dir FROM music_tracks WHERE src_dir_l = ? ORDER BY qual_dir_l",
-                (src_dir.lower(),),
+                (sl,),
             ).fetchall() if r[0]]
+            self._sub_cache[ck] = (self._music_ver, res)
+            return res
 
     def dav_list_albums(self, src_dir: str, qual_dir: str) -> list:
+        sl, ql = src_dir.lower(), qual_dir.lower()
+        ck = ("dav_a", sl, ql)
         with self.lock:
-            return [r[0] for r in self.conn.execute(
+            c = self._sub_cache.get(ck)
+            if c and c[0] == self._music_ver:
+                return c[1]
+            res = [r[0] for r in self.conn.execute(
                 "SELECT DISTINCT alb_dir FROM music_tracks WHERE src_dir_l = ? AND qual_dir_l = ? ORDER BY alb_dir_l",
-                (src_dir.lower(), qual_dir.lower()),
+                (sl, ql),
             ).fetchall() if r[0]]
+            if len(self._sub_cache) > 256:
+                self._sub_cache.clear()
+            self._sub_cache[ck] = (self._music_ver, res)
+            return res
+
+    def get_next_album_track_id(self, tid: str):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT src_dir_l, qual_dir_l, alb_dir_l, dav_fname, msg_id FROM music_tracks WHERE id = ?",
+                (str(tid),),
+            ).fetchone()
+            if not cur:
+                return None
+            nxt = self.conn.execute("""
+                SELECT id FROM music_tracks
+                WHERE src_dir_l = ? AND qual_dir_l = ? AND alb_dir_l = ?
+                  AND (dav_fname > ? OR (dav_fname = ? AND msg_id > ?))
+                ORDER BY dav_fname ASC, msg_id ASC
+                LIMIT 1
+            """, (cur[0], cur[1], cur[2], cur[3], cur[3], cur[4])).fetchone()
+            return nxt[0] if nxt else None
 
     def dav_list_files(self, src_dir: str, qual_dir: str, alb_dir: str) -> list:
         with self.lock:
@@ -949,6 +992,8 @@ class TenantSQLiteStore:
                     ref_rows,
                 )
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def get_video_item(self, iid: str):
         with self.lock:
@@ -1159,7 +1204,21 @@ class TenantSQLiteStore:
     def video_dav_list_dir(self, segs_lower: list):
         """Returns (canonical_dir_tuple, child_dir_names_or_None, leaf_items_or_None)."""
         n = len(segs_lower)
+        ck = ("vdav", tuple(segs_lower)) if n < 4 else None
         with self.lock:
+            if ck is not None:
+                hit = self._v_cache.get(ck)
+                if hit and hit[0] == self._video_ver:
+                    return hit[1]
+            res = self._video_dav_list_dir_uncached(segs_lower, n)
+            if ck is not None and res[0] is not None:
+                if len(self._v_cache) > 512:
+                    self._v_cache.clear()
+                self._v_cache[ck] = (self._video_ver, res)
+            return res
+
+    def _video_dav_list_dir_uncached(self, segs_lower: list, n: int):
+        if True:
             if n == 0:
                 dirs = [r[0] for r in self.conn.execute(
                     "SELECT DISTINCT dav_p0 FROM video_items ORDER BY dav_p0_l"
@@ -1256,6 +1315,8 @@ class TenantSQLiteStore:
                 ) VALUES (?,?,?,?,?,?,?,?)
             """, rows)
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def get_video_subtitle(self, sid: str):
         with self.lock:
@@ -1302,6 +1363,8 @@ class TenantSQLiteStore:
             self.conn.executemany("DELETE FROM video_items WHERE id = ?", params)
             self.conn.executemany("DELETE FROM video_msg_refs WHERE item_id = ?", params)
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def delete_video_items_by_source(self, source_key: str):
         with self.lock:
@@ -1311,6 +1374,8 @@ class TenantSQLiteStore:
             )
             self.conn.execute("DELETE FROM video_items WHERE source_key = ?", (str(source_key),))
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def delete_video_subtitles(self, ids: list):
         if not ids:
@@ -1318,22 +1383,30 @@ class TenantSQLiteStore:
         with self.lock:
             self.conn.executemany("DELETE FROM video_subtitles WHERE id = ?", [(str(x),) for x in ids])
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def delete_video_subtitles_by_source(self, source_key: str):
         with self.lock:
             self.conn.execute("DELETE FROM video_subtitles WHERE source_key = ?", (str(source_key),))
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def clear_video(self):
         with self.lock:
             self.conn.execute("DELETE FROM video_items")
             self.conn.execute("DELETE FROM video_msg_refs")
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     def clear_video_subtitles(self):
         with self.lock:
             self.conn.execute("DELETE FROM video_subtitles")
             self.conn.commit()
+            self._video_ver += 1
+            self._v_cache.clear()
 
     # ---------- STREAMING EXPORT (ZERO RAM SPIKE FOR BACKUPS) ----------
     def iter_raw_json(self, table: str, batch_size: int = 1000):
@@ -1361,6 +1434,7 @@ class TenantSQLiteStore:
     def close(self):
         with self.lock:
             self._sub_cache.clear()
+            self._v_cache.clear()
             try:
                 self.conn.execute("PRAGMA optimize;")
             except Exception:
