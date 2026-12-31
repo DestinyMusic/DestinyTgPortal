@@ -5506,31 +5506,36 @@ async def _v_nuvio_collection_handler(request):
             for c in matched
         ]
         env_url = (os.environ.get(_V_NUVIO_ENV_KEYS.get(fid, "")) or "").strip()
+        cext = None
         if env_url:
             f_img = env_url
         else:
             _, cext = _v_find_custom_art(fid)
             f_img = f"{base}/art/{fid}{cext or '.jpg'}"
 
+        is_gif = (cext == ".gif") or f_img.lower().endswith((".gif", ".gifv"))
         folders.append({
             "id": fid,
             "title": ftitle,
+            "coverImageUrl": f_img,
+            "focusGifUrl": f_img if is_gif else None,
+            "focusGifEnabled": bool(is_gif),
+            "coverEmoji": None,
             "tileShape": "LANDSCAPE",
             "hideTitle": True,
-            "image": f_img,
-            "thumbnail": f_img,
-            "backgroundImageUrl": f_img,
-            "banner": f_img,
-            "poster": f_img,
-            "backdrop": f_img,
-            "artwork": f_img,
             "sources": sources,
             "catalogSources": cat_sources,
         })
 
+    hero_bg = folders[0]["coverImageUrl"] if folders else f"{base}/logo.png"
     payload = [{
         "id": "collection-destiny-tg",
         "title": f"{addon_name} Library",
+        "backdropImageUrl": hero_bg,
+        "pinToTop": False,
+        "focusGlowEnabled": True,
+        "viewMode": "ROWS",
+        "showAllTab": False,
         "folders": folders,
     }]
     return web.json_response(
