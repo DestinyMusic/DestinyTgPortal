@@ -2644,8 +2644,9 @@ async def http_index_catalog_metas_async(req_type: str, search_q: str = "", skip
         _HI_CAT_META_CACHE.set(ck, obj)
         return obj
 
-    enriched = await asyncio.gather(*(_enrich_one(r) for r in page))
-    return [m for m in enriched if isinstance(m, dict)]
+    enriched = [m for m in await asyncio.gather(*(_enrich_one(r) for r in page)) if isinstance(m, dict)]
+    enriched.sort(key=lambda m: 0 if m.get("poster") else 1)
+    return enriched
 
 def http_index_dav_loose_movies() -> list:
     """Returns flat loose HTTP movie files so 01 - Global / 01 - Movies stays 100% flat (no folders)."""
