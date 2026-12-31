@@ -3092,6 +3092,17 @@ async def prewarm_client_dcs(
     else:
         await _run()
 
+    if warmed_dcs:
+        raw_warm_fn = globals().get("_tg_get_media_session")
+        if callable(raw_warm_fn):
+            async def _warm_raw_probes(_c=client, _dcs=tuple(warmed_dcs)):
+                for _dc in _dcs:
+                    try:
+                        await asyncio.wait_for(raw_warm_fn(_c, _dc), timeout=15.0)
+                    except Exception:
+                        pass
+            asyncio.create_task(_warm_raw_probes())
+
     if not quiet or warmed_dcs:
         live_dcs = sorted(k for k, s in media_sessions.items() if _is_media_session_alive(s))
         if quiet:
