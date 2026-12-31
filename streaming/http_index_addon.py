@@ -1987,8 +1987,8 @@ async def _api_http_index_save_config(request):
         cfg["max_streams_per_query"] = max(1, min(40, int(data["max_streams_per_query"] or 15)))
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
+    _HI_CACHE_VER[0] += 1
     return web.json_response({"status": "success", "message": "HTTP Index settings saved."})
-
 
 async def _api_http_index_add_source(request):
     uid = request["authenticated_user_id"]
@@ -2023,6 +2023,7 @@ async def _api_http_index_add_source(request):
     cfg.setdefault("sources", []).append(src)
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
+    _HI_CACHE_VER[0] += 1
     return web.json_response({"status": "success", "message": f"Added HTTP Index '{src['name']}'.", "source": src})
 
 
@@ -2071,6 +2072,7 @@ async def _api_http_index_update_source(request):
     _HI_META_CACHE.clear()
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
+    _HI_CACHE_VER[0] += 1
     return web.json_response({"status": "success", "message": "HTTP Index source updated."})
 
 async def _api_http_index_delete_source(request):
@@ -2090,8 +2092,8 @@ async def _api_http_index_delete_source(request):
     _HI_META_CACHE.clear()
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
+    _HI_CACHE_VER[0] += 1
     return web.json_response({"status": "success", "message": "HTTP Index source removed."})
-
 
 async def _api_http_index_refresh(request):
     uid = request["authenticated_user_id"]
@@ -2372,6 +2374,15 @@ def _hi_classify_cached_bucket(src: dict, rel_path: str) -> str:
     return "both"
 
 
+_HI_SKIP_CAT_DIR_RE = re.compile(
+    r"^(?:\d{4}|movies?|films?|series|tv|tvs|shows?|anime|dramas?|kdrama|cdrama|"
+    r"4k|uhd|1080p|720p|remux|bluray|web-?dl|hindi|telugu|tamil|malayalam|kannada|"
+    r"english|bollywood|hollywood|south|dual\s*audio|collections?|pack|uploads?|misc|others?)$",
+    re.I,
+)
+_HI_DIR_SERIES_RE = re.compile(r"\b(?:s\d{1,2}(?:e\d{1,3})?|season\s*\d+|complete\s*series|tv\s*series|miniseries)\b", re.I)
+
+
 def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id: str = None) -> list:
     cfg = HTTP_INDEX_STATE.get("config") or {}
     if not cfg.get("enabled", False):
@@ -2394,14 +2405,29 @@ def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id:
         if kind != "both" and kind != req_type:
             continue
 
-        # 1. Directories
-        for nt, items in (entry.get("by_title") or {}).items():
-            yr, raw_name, url = items[0]
-            if not nt or nt in seen or url in seen:
+        # 1. Directories (parse clean title + year so scene-named folders match TMDB/Cinemeta posters)
+        for raw_nt, items in (entry.get("by_title") or {}).items():
+            yr0, raw_name, url = items[0]
+            if not raw_nt or url in seen:
                 continue
             disp = _hi_html.unescape(raw_name).rstrip("/")
-            clean_disp = _HI_YEAR_TAIL_RE.sub("", disp).strip() or disp
-            if q and q not in nt and q not in clean_disp.lower():
+            if _HI_SKIP_CAT_DIR_RE.match(disp.strip()):
+                continue
+            p_dir = _video_parse_release_info(disp, source_category=("movie" if req_type == "movie" else "series"))
+            clean_disp = (p_dir.get("clean_title") or _HI_YEAR_TAIL_RE.sub("", disp).strip() or disp).strip()
+            if _HI_SKIP_CAT_DIR_RE.match(clean_disp):
+                continue
+            yr = int(p_dir.get("year") or yr0 or 0) or None
+            nt = _hi_norm_title(clean_disp) or raw_nt
+            if not nt or nt in seen:
+                continue
+            if kind == "both":
+                is_dir_s = bool(_HI_DIR_SERIES_RE.search(disp)) or (
+                    p_dir.get("media_type") in ("series", "anime", "asian_drama") and not p_dir.get("is_anime_movie")
+                )
+                if (req_type == "series") != is_dir_s:
+                    continue
+            if q and q not in nt and q not in clean_disp.lower() and q not in disp.lower():
                 continue
             seen.add(nt)
             seen.add(url)
@@ -2409,11 +2435,11 @@ def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id:
             _HI_ID_CACHE.set(f"{req_type}::{cid}", {
                 "fetched_at": time.time(),
                 "title": clean_disp,
-                "year": int(yr) if yr else None,
-                "alts": [nt] if _hi_norm_title(clean_disp) != nt else [],
+                "year": yr,
+                "alts": list(dict.fromkeys(x for x in [nt, raw_nt] if x and x != _hi_norm_title(clean_disp))),
             })
             out.append({
-                "cid": cid, "nt": nt, "name": clean_disp, "year": int(yr) if yr else None,
+                "cid": cid, "nt": nt, "name": clean_disp, "year": yr,
                 "rel_path": rel_path, "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
                 "url": url, "is_dir": True, "size_bytes": 0, "raw_name": disp,
             })
@@ -2786,8 +2812,13 @@ async def http_index_get_meta(req_type: str, raw_id: str) -> dict:
 
     async def _collect_episodes():
         for src in sources:
-            for rel_path in (src.get("series_paths") or ["/tvs/"]):
-                idx = _HI_ROOT_CACHE.get((str(src["id"]), rel_path))
+            sid_s = str(src["id"])
+            cached_paths = [
+                rp for (k_sid, rp) in list(_HI_ROOT_CACHE.keys())
+                if str(k_sid) == sid_s
+            ] or (src.get("series_paths") or ["/"])
+            for rel_path in cached_paths:
+                idx = _HI_ROOT_CACHE.get((sid_s, rel_path))
                 if not idx:
                     continue
                 for f_nt, _f_yr, fname, _furl, _fsz in (idx.get("files") or []):
