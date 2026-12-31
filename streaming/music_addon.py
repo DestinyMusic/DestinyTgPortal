@@ -247,7 +247,7 @@ _M_PART_BEFORE_EXT_RE = re.compile(rf"(?i)[._\-\s]part(\d{{2,3}})\.({_M_SPLIT_EX
 _M_NORM_SPLIT_RE = re.compile(r"[\.\-_ ]+")
 _M_SPLIT_SCAN_WINDOW = 20
 
-_M_FS_CAP = 1 if _MUSIC_RAM_TIER == "low" else (3 if _MUSIC_RAM_TIER == "medium" else 8)
+_M_FS_CAP = 3 if _MUSIC_RAM_TIER == "low" else (5 if _MUSIC_RAM_TIER == "medium" else 10)
 _M_TAG_CAP = 8 if _MUSIC_RAM_TIER == "low" else (32 if _MUSIC_RAM_TIER == "medium" else 128)
 _M_TAIL_CAP = 4 if _MUSIC_RAM_TIER == "low" else (16 if _MUSIC_RAM_TIER == "medium" else 64)
 _M_ART_CAP = 8 if _MUSIC_RAM_TIER == "low" else (32 if _MUSIC_RAM_TIER == "medium" else 128)
@@ -4239,6 +4239,15 @@ async def _music_stream_audio(track_id, request):
         bg = MUSIC_PREWARM_TASKS.pop(tid, None)
         if bg and not bg.done():
             bg.cancel()
+        if start == 0:
+            async def _warm_next_track(_uid=owner_id, _tid=tid):
+                try:
+                    nxt_id = await asyncio.to_thread(_music_store(_uid).get_next_album_track_id, _tid)
+                    if nxt_id:
+                        await _music_prewarm_preamble(nxt_id)
+                except Exception:
+                    pass
+            create_tenant_task(owner_id, _warm_next_track())
 
     if request.transport is None or request.transport.is_closing():
         return web.Response(status=499)
@@ -4500,7 +4509,9 @@ async def _music_webdav_handler(request):
         status_code, xml_body = await asyncio.to_thread(_build_dav_xml)
         if status_code == 404:
             return web.Response(status=404, text=xml_body, headers=_music_cors_headers())
-        return web.Response(status=207, text=xml_body, content_type="application/xml", charset="utf-8", headers=_music_cors_headers({"DAV": "1, 2"}))
+        resp = web.Response(status=207, text=xml_body, content_type="application/xml", charset="utf-8", headers=_music_cors_headers({"DAV": "1, 2"}))
+        resp.enable_compression()
+        return resp
 
     if method in ("GET", "HEAD"):
         if not subpath:
@@ -4537,7 +4548,9 @@ def _subsonic_envelope(request, body_dict=None, status="ok", error=None):
 
     fmt = (request.query.get("f") or "xml").lower()
     if fmt == "json":
-        return web.json_response({"subsonic-response": payload}, headers=_music_cors_headers())
+        resp = web.json_response({"subsonic-response": payload}, headers=_music_cors_headers())
+        resp.enable_compression()
+        return resp
 
     # Minimal XML envelope for legacy ping/license checks
     if error:
