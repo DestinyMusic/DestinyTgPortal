@@ -5321,17 +5321,17 @@ async def _v_manifest_handler(request):
     }
     return web.json_response(manifest, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
 
-
 _V_NUVIO_ART_DIR = os.path.join(os.environ.get("SQLITE_CACHE_DIR", "/app/data"), "nuvio_art")
+_V_NUVIO_ART_SEM = asyncio.Semaphore(1 if _V_LOW_RAM else 2)
 _V_NUVIO_ART_STYLES = {
-    "folder-destiny-tg":        ("TELEGRAM",        (56, 189, 248),  "destiny_movies"),
-    "folder-destiny-gd":        ("GOOGLE DRIVE",    (52, 211, 153),  "gdrive_movies"),
-    "folder-destiny-http":      ("HTTP INDEX",      (167, 139, 250), "destiny_movies"),
-    "folder-destiny-imdb":      ("IMDB & TRENDING", (250, 204, 21),  "imdb_popular_m"),
-    "folder-destiny-indian":    ("INDIAN CINEMA",   (251, 146, 60),  "auto_south_indian_m"),
-    "folder-destiny-hollywood": ("HOLLYWOOD",       (96, 165, 250),  "auto_hollywood_m"),
-    "folder-destiny-asian":     ("ASIAN DRAMAS",    (244, 114, 182), "auto_kdrama_s"),
-    "folder-destiny-ott":       ("OTT NETWORKS",    (248, 113, 113), "auto_netflix_m"),
+    "folder-destiny-tg":        ("TELEGRAM",        (42, 171, 238),  (10, 32, 54),  "destiny_movies"),
+    "folder-destiny-gd":        ("GOOGLE DRIVE",    (52, 168, 83),   (14, 34, 28),  "gdrive_movies"),
+    "folder-destiny-http":      ("HTTP INDEX",      (167, 139, 250), (28, 16, 52),  "destiny_movies"),
+    "folder-destiny-imdb":      ("IMDb & TRENDING", (245, 197, 24),  (42, 32, 8),   "imdb_popular_m"),
+    "folder-destiny-indian":    ("INDIAN CINEMA",   (255, 153, 51),  (44, 22, 10),  "auto_south_indian_m"),
+    "folder-destiny-hollywood": ("HOLLYWOOD",       (96, 165, 250),  (14, 24, 48),  "auto_hollywood_m"),
+    "folder-destiny-asian":     ("ASIAN DRAMAS",    (244, 114, 182), (46, 14, 34),  "auto_kdrama_s"),
+    "folder-destiny-ott":       ("OTT NETWORKS",    (229, 9, 20),    (38, 10, 18),  "auto_netflix_m"),
 }
 _V_NUVIO_ENV_KEYS = {
     "folder-destiny-tg": "NUVIO_ART_TG",
@@ -5346,49 +5346,16 @@ _V_NUVIO_ENV_KEYS = {
 _V_ART_MIME = {".gif": "image/gif", ".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
 
-def _v_find_custom_art(fid: str):
+def _v_find_custom_art(key: str):
     for ext in (".gif", ".webp", ".png", ".jpg", ".jpeg"):
-        p = os.path.join(_V_NUVIO_ART_DIR, f"{fid}{ext}")
+        p = os.path.join(_V_NUVIO_ART_DIR, f"{key}{ext}")
         if os.path.isfile(p):
             return p, ext
     return None, None
 
 
-def _v_render_nuvio_banner_sync(title: str, accent: tuple, bg_bytes: bytes = None) -> bytes:
-    from PIL import ImageFont, ImageOps
-
-    W, H = 800, 450
-    resamp = getattr(Image, "Resampling", Image).LANCZOS
-    base_img = None
-    if bg_bytes:
-        try:
-            src = Image.open(io.BytesIO(bg_bytes)).convert("RGB")
-            base_img = ImageOps.fit(src, (W, H), method=resamp)
-        except Exception:
-            base_img = None
-
-    if base_img is None:
-        base_img = Image.new("RGB", (W, H), (12, 18, 32))
-        dr = ImageDraw.Draw(base_img)
-        for y in range(H):
-            t = y / float(H)
-            r = int(12 + accent[0] * 0.24 * (1.0 - t))
-            g = int(18 + accent[1] * 0.24 * (1.0 - t))
-            b = int(32 + accent[2] * 0.28 * (1.0 - t))
-            dr.line([(0, y), (W, y)], fill=(r, g, b))
-
-    # Dark cinematic bottom/left vignette so white typography pops cleanly
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    od = ImageDraw.Draw(overlay)
-    for y in range(H):
-        t = y / float(H)
-        alpha = int(45 + 185 * (t ** 1.45))
-        od.line([(0, y), (W, y)], fill=(8, 12, 22, min(235, alpha)))
-    # Crisp accent bar on bottom edge + left title marker
-    od.rectangle((0, H - 8, W, H), fill=(*accent, 240))
-    od.rounded_rectangle((36, H - 104, 46, H - 38), radius=4, fill=(*accent, 255))
-
-    font = None
+def _v_load_bold_font(size: int):
+    from PIL import ImageFont
     for fpath in (
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
@@ -5396,23 +5363,281 @@ def _v_render_nuvio_banner_sync(title: str, accent: tuple, bg_bytes: bytes = Non
     ):
         if os.path.isfile(fpath):
             try:
-                font = ImageFont.truetype(fpath, 50)
-                break
+                return ImageFont.truetype(fpath, size)
             except Exception:
                 pass
-    if font is None:
-        try:
-            font = ImageFont.load_default(size=46)
-        except Exception:
-            font = ImageFont.load_default()
+    try:
+        return ImageFont.load_default(size=size)
+    except Exception:
+        return ImageFont.load_default()
 
-    # Subtle drop shadow + bright white title
-    od.text((66, H - 98), title, font=font, fill=(0, 0, 0, 190))
-    od.text((64, H - 100), title, font=font, fill=(255, 255, 255, 255))
 
-    out = Image.alpha_composite(base_img.convert("RGBA"), overlay).convert("RGB")
+def _v_draw_folder_emblem(img: Image.Image, fid: str, accent: tuple, pulse: float = 0.0, active_ott: int = -1):
+    """Draws high-DPI antialiased vector brand emblems on a dark studio canvas."""
+    import math
+    from PIL import ImageFilter
+
+    W, H = img.size
+    cx, cy = W // 2, int(H * 0.43)
+    s = min(W, H) / 450.0  # Scale factor relative to 800x450 base
+
+    # Neon halo behind emblem
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    rad = int((115 + 18 * pulse) * s)
+    gd.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), fill=(*accent, int(75 + 45 * pulse)))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=int(42 * s)))
+    img.alpha_composite(glow)
+
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    if fid == "folder-destiny-tg":
+        # Telegram circle + crisp paper plane
+        r = int(86 * s)
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(36, 161, 222, 255), outline=(147, 224, 255, 220), width=max(2, int(4 * s)))
+        shift = int(6 * pulse * s)
+        pts = [
+            (cx - int(46 * s) + shift, cy + int(2 * s) - shift // 2),
+            (cx + int(44 * s) + shift, cy - int(36 * s) - shift // 2),
+            (cx + int(26 * s) + shift, cy + int(42 * s) - shift // 2),
+            (cx - int(6 * s) + shift, cy + int(18 * s) - shift // 2),
+            (cx - int(22 * s) + shift, cy + int(34 * s) - shift // 2),
+            (cx - int(26 * s) + shift, cy + int(10 * s) - shift // 2),
+        ]
+        d.polygon(pts, fill=(255, 255, 255, 255))
+        d.polygon([pts[5], (cx + int(24 * s) + shift, cy - int(20 * s) - shift // 2), pts[3]], fill=(186, 230, 253, 255))
+
+    elif fid == "folder-destiny-gd":
+        # Google Drive tri-color ribbon triangle
+        r = int(82 * s)
+        top = (cx, cy - r)
+        bl = (cx - int(r * 0.92), cy + int(r * 0.65))
+        br = (cx + int(r * 0.92), cy + int(r * 0.65))
+        t = int(28 * s)
+        # Left green bar
+        d.polygon([(top[0] - t // 2, top[1]), (top[0] + t // 2, top[1] + t), (bl[0] + t, bl[1]), (bl[0], bl[1] - t // 2)], fill=(15, 157, 88, 255))
+        # Right yellow bar
+        d.polygon([(top[0] - t // 2, top[1]), (top[0] + t // 2, top[1]), (br[0], br[1] - t // 2), (br[0] - t, br[1] - t // 2)], fill=(244, 180, 0, 255))
+        # Bottom blue bar
+        d.polygon([(bl[0] + t // 2, bl[1]), (br[0], br[1]), (br[0] - t // 2, br[1] - t), (bl[0] + t, bl[1] - t)], fill=(66, 133, 244, 255))
+
+    elif fid == "folder-destiny-http":
+        # Glowing web globe + fast lightning arrow
+        r = int(76 * s)
+        lw = max(2, int(5 * s))
+        d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(196, 181, 253, 255), width=lw)
+        d.ellipse((cx - int(r * 0.48), cy - r, cx + int(r * 0.48), cy + r), outline=(167, 139, 250, 220), width=max(2, int(4 * s)))
+        d.line([(cx - r, cy), (cx + r, cy)], fill=(167, 139, 250, 220), width=max(2, int(4 * s)))
+        d.line([(cx - int(r * 0.85), cy - int(r * 0.45)), (cx + int(r * 0.85), cy - int(r * 0.45))], fill=(167, 139, 250, 170), width=max(2, int(3 * s)))
+        d.line([(cx - int(r * 0.85), cy + int(r * 0.45)), (cx + int(r * 0.85), cy + int(r * 0.45))], fill=(167, 139, 250, 170), width=max(2, int(3 * s)))
+        bolt = [(cx + int(8 * s), cy - int(42 * s)), (cx - int(20 * s), cy + int(6 * s)), (cx, cy + int(6 * s)), (cx - int(10 * s), cy + int(44 * s)), (cx + int(24 * s), cy - int(6 * s)), (cx + int(4 * s), cy - int(6 * s))]
+        d.polygon(bolt, fill=(250, 204, 21, 255))
+
+    elif fid == "folder-destiny-imdb":
+        # Classic IMDb gold badge
+        bw, bh = int(210 * s), int(104 * s)
+        d.rounded_rectangle((cx - bw // 2, cy - bh // 2, cx + bw // 2, cy + bh // 2), radius=int(18 * s), fill=(245, 197, 24, 255))
+        f_imdb = _v_load_bold_font(int(68 * s))
+        bb = d.textbbox((0, 0), "IMDb", font=f_imdb)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        d.text((cx - tw // 2 - bb[0], cy - th // 2 - bb[1]), "IMDb", font=f_imdb, fill=(10, 10, 12, 255))
+
+    elif fid == "folder-destiny-indian":
+        # Tricolor glowing cinema reel ring + play icon
+        r = int(78 * s)
+        lw = max(3, int(9 * s))
+        d.arc((cx - r, cy - r, cx + r, cy + r), 200, 340, fill=(255, 153, 51, 255), width=lw)
+        d.arc((cx - r, cy - r, cx + r, cy + r), 340, 20, fill=(255, 255, 255, 240), width=lw)
+        d.arc((cx - r, cy - r, cx + r, cy + r), 20, 160, fill=(19, 136, 8, 255), width=lw)
+        d.arc((cx - r, cy - r, cx + r, cy + r), 160, 200, fill=(255, 255, 255, 240), width=lw)
+        # Inner cinema play triangle
+        d.polygon([(cx - int(22 * s), cy - int(30 * s)), (cx + int(34 * s), cy), (cx - int(22 * s), cy + int(30 * s))], fill=(255, 255, 255, 255))
+
+    elif fid == "folder-destiny-hollywood":
+        # Golden 5-point Walk of Fame star + spotlight beams
+        pts = []
+        r_out, r_in = 80 * s, 34 * s
+        for i in range(10):
+            ang = math.radians(-90 + i * 36)
+            rr = r_out if i % 2 == 0 else r_in
+            pts.append((cx + rr * math.cos(ang), cy + rr * math.sin(ang)))
+        d.polygon(pts, fill=(250, 204, 21, 255), outline=(255, 251, 235, 240))
+
+    elif fid == "folder-destiny-asian":
+        # Stylized Torii / Drama gate silhouette in sakura-crimson glow
+        gw = int(146 * s)
+        d.rounded_rectangle((cx - gw // 2, cy - int(66 * s), cx + gw // 2, cy - int(46 * s)), radius=int(8 * s), fill=(244, 63, 94, 255))
+        d.rectangle((cx - int(58 * s), cy - int(28 * s), cx + int(58 * s), cy - int(14 * s)), fill=(251, 113, 133, 255))
+        d.rectangle((cx - int(46 * s), cy - int(48 * s), cx - int(30 * s), cy + int(66 * s)), fill=(244, 63, 94, 255))
+        d.rectangle((cx + int(30 * s), cy - int(48 * s), cx + int(46 * s), cy + int(66 * s)), fill=(244, 63, 94, 255))
+        d.rectangle((cx - int(8 * s), cy - int(46 * s), cx + int(8 * s), cy - int(18 * s)), fill=(255, 228, 230, 255))
+
+    elif fid == "folder-destiny-ott":
+        # Multi-OTT 4-badge showcase inside one unified tile (Netflix, Prime, Hotstar, Crunchyroll)
+        badges = [
+            ("N",     (229, 9, 20),   (255, 255, 255), int(54 * s)),
+            ("prime", (0, 168, 225),  (255, 255, 255), int(30 * s)),
+            ("★",     (15, 118, 255), (255, 255, 255), int(50 * s)),
+            ("CR",    (244, 117, 33), (255, 255, 255), int(40 * s)),
+        ]
+        bw, bh, gap = int(124 * s), int(104 * s), int(22 * s)
+        total_w = len(badges) * bw + (len(badges) - 1) * gap
+        start_x = cx - total_w // 2
+        for idx, (lbl, bg_c, fg_c, fsz) in enumerate(badges):
+            bx = start_x + idx * (bw + gap)
+            by = cy - bh // 2
+            is_hi = (active_ott == idx)
+            pad = int(6 * s) if is_hi else 0
+            border_c = (255, 255, 255, 255) if is_hi else (*bg_c, 220)
+            fill_c = (*bg_c, 255) if is_hi else (18, 22, 34, 245)
+            d.rounded_rectangle((bx - pad, by - pad, bx + bw + pad, by + bh + pad), radius=int(18 * s), fill=fill_c, outline=border_c, width=max(2, int((4 if is_hi else 3) * s)))
+            f_b = _v_load_bold_font(fsz)
+            bb = d.textbbox((0, 0), lbl, font=f_b)
+            tw, th = bb[2] - bb[0], bb[3] - bb[1]
+            txt_c = fg_c if is_hi else bg_c
+            d.text((bx + (bw - tw) // 2 - bb[0], by + (bh - th) // 2 - bb[1]), lbl, font=f_b, fill=(*txt_c, 255))
+
+    img.alpha_composite(layer)
+
+
+def _v_render_cover_frame(fid: str, W: int = 800, H: int = 450, pulse: float = 0.0, sheen: float = -1.0, active_ott: int = -1) -> Image.Image:
+    title, accent, dark_bg, _ = _V_NUVIO_ART_STYLES.get(fid, (fid.upper(), (56, 189, 248), (12, 18, 32), "destiny_movies"))
+    s = min(W, H) / 450.0
+    img = Image.new("RGBA", (W, H), (8, 10, 16, 255))
+    dr = ImageDraw.Draw(img)
+    for y in range(H):
+        t = y / float(H)
+        mix = 1.0 - abs(t - 0.35)
+        r = int(8 + dark_bg[0] * max(0.0, mix) * (0.9 + 0.2 * pulse))
+        g = int(10 + dark_bg[1] * max(0.0, mix) * (0.9 + 0.2 * pulse))
+        b = int(16 + dark_bg[2] * max(0.0, mix) * (0.9 + 0.2 * pulse))
+        dr.line([(0, y), (W, y)], fill=(min(255, r), min(255, g), min(255, b), 255))
+
+    _v_draw_folder_emblem(img, fid, accent, pulse=pulse, active_ott=active_ott)
+
+    # Diagonal animated light sheen sweep (used in focus GIF)
+    if 0.0 <= sheen <= 1.0:
+        sh = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(sh)
+        x0 = int((sheen * 1.6 - 0.3) * W)
+        sw = int(90 * s)
+        sd.polygon([(x0, 0), (x0 + sw, 0), (x0 + sw - int(160 * s), H), (x0 - int(160 * s), H)], fill=(255, 255, 255, 36))
+        img.alpha_composite(sh)
+
+    # Bold centered studio label at bottom + accent underline
+    od = ImageDraw.Draw(img)
+    font = _v_load_bold_font(int(42 * s))
+    bb = od.textbbox((0, 0), title, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    tx, ty = (W - tw) // 2 - bb[0], int(H * 0.78) - th // 2 - bb[1]
+    od.text((tx + 2, ty + 2), title, font=font, fill=(0, 0, 0, 190))
+    od.text((tx, ty), title, font=font, fill=(255, 255, 255, 255))
+    od.rectangle((0, H - max(4, int(6 * s)), W, H), fill=(*accent, int(210 + 45 * pulse)))
+    return img
+
+
+def _v_render_nuvio_cover_sync(fid: str) -> bytes:
+    img = _v_render_cover_frame(fid, W=800, H=450, pulse=0.35, sheen=-1.0, active_ott=-1).convert("RGB")
     buf = io.BytesIO()
-    out.save(buf, format="JPEG", quality=86, optimize=True)
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _v_render_nuvio_logo_sync(fid: str) -> bytes:
+    from PIL import ImageFilter
+    title, accent, _, _ = _V_NUVIO_ART_STYLES.get(fid, (fid.upper(), (56, 189, 248), (12, 18, 32), "destiny_movies"))
+    W, H = 900, 220
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    font = _v_load_bold_font(78)
+    d = ImageDraw.Draw(img)
+    bb = d.textbbox((0, 0), title, font=font)
+    tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    if tw > W - 60:
+        font = _v_load_bold_font(int(78 * (W - 60) / float(tw)))
+        bb = d.textbbox((0, 0), title, font=font)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+    tx, ty = (W - tw) // 2 - bb[0], (H - th) // 2 - bb[1]
+
+    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).text((tx, ty), title, font=font, fill=(*accent, 210))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=14))
+    img.alpha_composite(glow)
+    d.text((tx + 3, ty + 3), title, font=font, fill=(0, 0, 0, 180))
+    d.text((tx, ty), title, font=font, fill=(255, 255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _v_render_nuvio_hero_sync(fid: str, poster_blobs: list) -> bytes:
+    """Renders a tilted multi-poster wall backdrop like Streaming Services / Prism Wallpapers."""
+    from PIL import ImageOps
+    title, accent, dark_bg, _ = _V_NUVIO_ART_STYLES.get(fid, (fid.upper(), (56, 189, 248), (12, 18, 32), "destiny_movies"))
+    W, H = 1280, 720
+    resamp = getattr(Image, "Resampling", Image).LANCZOS
+
+    posters = []
+    for raw in (poster_blobs or []):
+        try:
+            posters.append(ImageOps.fit(Image.open(io.BytesIO(raw)).convert("RGB"), (220, 330), method=resamp))
+        except Exception:
+            continue
+
+    if posters:
+        # Build oversized grid, rotate -11 deg, center-crop to 1280x720
+        cols, rows, pw, ph, gap = 6, 3, 220, 330, 14
+        wall = Image.new("RGB", (cols * (pw + gap), rows * (ph + gap)), (10, 12, 18))
+        idx = 0
+        for r in range(rows):
+            for c in range(cols):
+                p = posters[idx % len(posters)]
+                wall.paste(p, (c * (pw + gap), r * (ph + gap)))
+                idx += 1
+        rot = wall.rotate(11, resample=getattr(Image, "Resampling", Image).BICUBIC, expand=True, fillcolor=(10, 12, 18))
+        cx, cy = rot.width // 2, rot.height // 2
+        base_img = rot.crop((cx - W // 2, cy - H // 2, cx + W // 2, cy + H // 2))
+    else:
+        base_img = _v_render_cover_frame(fid, W=W, H=H, pulse=0.3).convert("RGB")
+
+    # Cinematic dark left + bottom vignette so Nuvio header text & logo stay super legible
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    for x in range(W):
+        tx = 1.0 - min(1.0, x / float(W * 0.78))
+        a = int(215 * (tx ** 1.35))
+        if a > 4:
+            od.line([(x, 0), (x, H)], fill=(8, 10, 16, a))
+    for y in range(H):
+        ty = y / float(H)
+        a = int(225 * (ty ** 2.2))
+        if a > 4:
+            od.line([(0, y), (W, y)], fill=(8, 10, 16, a))
+    od.rectangle((0, H - 6, W, H), fill=(*accent, 230))
+    out = Image.alpha_composite(base_img.convert("RGBA"), ov).convert("RGB")
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=85, optimize=True)
+    return buf.getvalue()
+
+
+def _v_render_nuvio_gif_sync(fid: str) -> bytes:
+    """Generates a smooth 14-frame looping animated focus GIF (480x270, ~180 KB)."""
+    import math
+    n_frames = 14
+    pal_mode = getattr(Image, "Palette", Image).ADAPTIVE
+    frames = []
+    for i in range(n_frames):
+        phase = i / float(n_frames)
+        pulse = 0.5 + 0.5 * math.sin(phase * 2.0 * math.pi)
+        sheen = phase
+        active_ott = (i * 4 // n_frames) if fid == "folder-destiny-ott" else -1
+        fr = _v_render_cover_frame(fid, W=480, H=270, pulse=pulse, sheen=sheen, active_ott=active_ott).convert("RGB")
+        frames.append(fr.convert("P", palette=pal_mode, colors=96))
+    buf = io.BytesIO()
+    frames[0].save(
+        buf, format="GIF", save_all=True, append_images=frames[1:],
+        duration=85, loop=0, optimize=True,
+    )
     return buf.getvalue()
 
 
@@ -5420,55 +5645,87 @@ async def _v_nuvio_art_handler(request):
     if not _video_check_secret(request):
         return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
     raw_fid = str(request.match_info.get("fid") or "").strip()
-    fid = re.sub(r"\.(?:gif|webp|png|jpe?g)$", "", raw_fid, flags=re.I)
-    if not re.fullmatch(r"[A-Za-z0-9_-]{2,64}", fid):
+    stem = re.sub(r"\.(?:gif|webp|png|jpe?g)$", "", raw_fid, flags=re.I)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{2,80}", stem):
         return web.Response(status=404, text="Not found", headers=_v_cors_headers())
 
-    # 1. Serve user-dropped custom artwork first (supports animated .gif / .webp + .png / .jpg)
-    cpath, cext = _v_find_custom_art(fid)
+    # 1. Serve user-dropped custom artwork first (e.g. folder-destiny-tg_focus.gif or folder-destiny-tg_cover.png)
+    cpath, cext = _v_find_custom_art(stem)
     if cpath:
         data = await asyncio.to_thread(lambda p=cpath: open(p, "rb").read())
         return web.Response(
             body=data,
-            content_type=_V_ART_MIME.get(cext, "image/jpeg"),
+            content_type=_V_ART_MIME.get(cext, "image/png"),
             headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}),
         )
 
-    # 2. Serve cached auto-generated banner from disk (unless ?regen=1)
-    auto_path = os.path.join(_V_NUVIO_ART_DIR, f"_auto_{fid}.jpg")
+    # Parse variant suffix (_cover, _logo, _hero, _focus)
+    variant = "cover"
+    fid = stem
+    for suf in ("_cover", "_logo", "_hero", "_focus"):
+        if stem.endswith(suf):
+            variant = suf[1:]
+            fid = stem[:-len(suf)]
+            break
+
+    ext_out = ".gif" if variant == "focus" else (".jpg" if variant == "hero" else ".png")
+    mime_out = _V_ART_MIME[ext_out]
+    auto_path = os.path.join(_V_NUVIO_ART_DIR, f"_auto_{fid}_{variant}{ext_out}")
     if request.query.get("regen") != "1" and os.path.isfile(auto_path):
         data = await asyncio.to_thread(lambda p=auto_path: open(p, "rb").read())
         return web.Response(
             body=data,
-            content_type="image/jpeg",
+            content_type=mime_out,
             headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}),
         )
 
-    # 3. Auto-generate 16:9 banner using a real backdrop from this folder's catalog
-    title, accent, sample_cat = _V_NUVIO_ART_STYLES.get(fid, (fid.upper(), (56, 189, 248), "destiny_movies"))
-    bg_bytes = None
-    try:
-        entries = await asyncio.to_thread(_v_group_catalog_entries, sample_cat)
-        bg_url = next((e.get("background") for e in entries if e.get("background")), None) or next(
-            (e.get("poster") for e in entries if e.get("poster")), None
-        )
-        if bg_url:
-            sess = await _video_http()
-            async with sess.get(bg_url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
-                if resp.status == 200:
-                    bg_bytes = await resp.read()
-    except Exception:
-        bg_bytes = None
+    async with _V_NUVIO_ART_SEM:
+        if request.query.get("regen") != "1" and os.path.isfile(auto_path):
+            data = await asyncio.to_thread(lambda p=auto_path: open(p, "rb").read())
+            return web.Response(body=data, content_type=mime_out, headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}))
 
-    jpg_bytes = await asyncio.to_thread(_v_render_nuvio_banner_sync, title, accent, bg_bytes)
-    try:
-        os.makedirs(_V_NUVIO_ART_DIR, exist_ok=True)
-        await asyncio.to_thread(lambda p=auto_path, b=jpg_bytes: open(p, "wb").write(b))
-    except Exception:
-        pass
+        if variant == "logo":
+            out_bytes = await asyncio.to_thread(_v_render_nuvio_logo_sync, fid)
+        elif variant == "focus":
+            out_bytes = await asyncio.to_thread(_v_render_nuvio_gif_sync, fid)
+        elif variant == "hero":
+            _, _, _, sample_cat = _V_NUVIO_ART_STYLES.get(fid, (fid.upper(), (56, 189, 248), (12, 18, 32), "destiny_movies"))
+            poster_urls = []
+            try:
+                entries = await asyncio.to_thread(_v_group_catalog_entries, sample_cat)
+                poster_urls = [e["poster"] for e in entries if e.get("poster")][:12]
+                if len(poster_urls) < 6 and sample_cat != "destiny_movies":
+                    extra_e = await asyncio.to_thread(_v_group_catalog_entries, "destiny_movies")
+                    poster_urls.extend(e["poster"] for e in extra_e if e.get("poster") and e["poster"] not in poster_urls)
+                    poster_urls = poster_urls[:12]
+            except Exception:
+                poster_urls = []
+
+            blobs = []
+            if poster_urls:
+                sess = await _video_http()
+                async def _dl(u):
+                    try:
+                        async with sess.get(u, timeout=aiohttp.ClientTimeout(total=5)) as r:
+                            return await r.read() if r.status == 200 else None
+                    except Exception:
+                        return None
+                res_b = await asyncio.gather(*(_dl(u) for u in poster_urls))
+                blobs = [b for b in res_b if b]
+            out_bytes = await asyncio.to_thread(_v_render_nuvio_hero_sync, fid, blobs)
+        else:
+            out_bytes = await asyncio.to_thread(_v_render_nuvio_cover_sync, fid)
+
+        try:
+            os.makedirs(_V_NUVIO_ART_DIR, exist_ok=True)
+            await asyncio.to_thread(lambda p=auto_path, b=out_bytes: open(p, "wb").write(b))
+        except Exception:
+            pass
+        gc.collect()
+
     return web.Response(
-        body=jpg_bytes,
-        content_type="image/jpeg",
+        body=out_bytes,
+        content_type=mime_out,
         headers=_v_cors_headers({"Cache-Control": "public, max-age=86400"}),
     )
 
@@ -5506,20 +5763,25 @@ async def _v_nuvio_collection_handler(request):
             for c in matched
         ]
         env_url = (os.environ.get(_V_NUVIO_ENV_KEYS.get(fid, "")) or "").strip()
-        cext = None
-        if env_url:
-            f_img = env_url
-        else:
-            _, cext = _v_find_custom_art(fid)
-            f_img = f"{base}/art/{fid}{cext or '.jpg'}"
+        _, cov_ext = _v_find_custom_art(f"{fid}_cover")
+        _, logo_ext = _v_find_custom_art(f"{fid}_logo")
+        _, hero_ext = _v_find_custom_art(f"{fid}_hero")
+        _, gif_ext = _v_find_custom_art(f"{fid}_focus")
 
-        is_gif = (cext == ".gif") or f_img.lower().endswith((".gif", ".gifv"))
+        cover_url = env_url or f"{base}/art/{fid}_cover{cov_ext or '.png'}"
+        logo_url = f"{base}/art/{fid}_logo{logo_ext or '.png'}"
+        hero_url = f"{base}/art/{fid}_hero{hero_ext or '.jpg'}"
+        focus_gif_url = f"{base}/art/{fid}_focus{gif_ext or '.gif'}"
+
         folders.append({
             "id": fid,
             "title": ftitle,
-            "coverImageUrl": f_img,
-            "focusGifUrl": f_img if is_gif else None,
-            "focusGifEnabled": bool(is_gif),
+            "coverImageUrl": cover_url,
+            "titleLogoUrl": logo_url,
+            "heroBackdropUrl": hero_url,
+            "heroVideoUrl": "",
+            "focusGifUrl": focus_gif_url,
+            "focusGifEnabled": True,
             "coverEmoji": None,
             "tileShape": "LANDSCAPE",
             "hideTitle": True,
@@ -5527,7 +5789,7 @@ async def _v_nuvio_collection_handler(request):
             "catalogSources": cat_sources,
         })
 
-    hero_bg = folders[0]["coverImageUrl"] if folders else f"{base}/logo.png"
+    hero_bg = folders[0]["heroBackdropUrl"] if folders else f"{base}/logo.png"
     payload = [{
         "id": "collection-destiny-tg",
         "title": f"{addon_name} Library",
