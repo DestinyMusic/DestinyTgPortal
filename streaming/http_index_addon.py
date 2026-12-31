@@ -703,18 +703,24 @@ def _hi_match_root_dirs(idx: dict, norm_titles: list, year=None, is_series: bool
     return matched[:4]
 
 
-def _hi_episode_matches(fname: str, season_filter: int, ep_filter: int) -> bool:
-    p = _video_parse_release_info(fname, source_category="series")
+def _hi_episode_matches(fname: str, season_filter: int, ep_filter: int, inner_path: str = "", is_pack: bool = False) -> bool:
+    s_in, e1_in, e2_in = _v_extract_inner_se(fname, inner_path=inner_path, is_multi_pack=is_pack)
+    if e1_in is not None:
+        s = s_in if s_in is not None else 1
+        e2 = e2_in or e1_in
+        if s == season_filter and e1_in <= ep_filter <= e2:
+            return True
+        if season_filter == 1 and s_in is None and e1_in <= ep_filter <= e2:
+            return True
+    p = _video_parse_release_info(fname, caption=inner_path, source_category="series")
     s = int(p.get("season") or 1)
     e1 = int(p.get("episode") or 0)
     e2 = int(p.get("episode_end") or e1)
     if e1 > 0 and s == season_filter and e1 <= ep_filter <= e2:
         return True
-    # Anime / single-season fallback when season==1 and filename only has E05 / - 05
-    if season_filter == 1 and e1 > 0 and e1 <= ep_filter <= e2 and not re.search(r"\bS0?[2-9]\d?\b", fname, re.I):
+    if season_filter == 1 and e1 > 0 and e1 <= ep_filter <= e2 and not re.search(r"\bS0?[2-9]\d?\b", f"{inner_path} {fname}", re.I):
         return True
     return False
-
 
 def _hi_get_source_by_id(source_id: str):
     if not source_id:
@@ -795,8 +801,8 @@ async def _hi_read_zip_cd_fast(_h_read, raw_size: int):
 
     cd_sz, cd_off = _u32(tail, epos + 12), _u32(tail, epos + 16)
     if cd_off == 0xFFFFFFFF or cd_sz == 0xFFFFFFFF:
-        lp = epos - 20
-        if lp < 0 or tail[lp:lp + 4] != b"PK\x06\x07":
+        lp = tail.rfind(b"PK\x06\x07", 0, epos)
+        if lp < 0 or lp + 20 > len(tail):
             return None, True
         z64_off = _u64(tail, lp + 8)
         if tail_base <= z64_off and z64_off + 56 <= raw_size:
@@ -854,6 +860,7 @@ async def _hi_read_zip_cd_fast(_h_read, raw_size: int):
         if m not in (0, 8) or us <= 0:
             continue
         rows.append({
+            "name": fn,
             "base": base_f,
             "ext": ext,
             "method": m,
@@ -917,7 +924,10 @@ async def _hi_unwrap_entry(entry: dict, req_type: str = "movie", season_filter=N
             if req_type != "movie" and ep_filter is not None:
                 targets = [
                     r for r in cd_rows
-                    if _hi_episode_matches(r["base"], season_filter or 1, ep_filter)
+                    if _hi_episode_matches(
+                        r["base"], season_filter or 1, ep_filter,
+                        inner_path=r.get("name", ""), is_pack=(len(cd_rows) >= 2),
+                    )
                 ]
             sem = asyncio.Semaphore(6)
 
