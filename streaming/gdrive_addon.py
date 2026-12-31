@@ -413,7 +413,7 @@ def _gd_resolve_folder_path(parent_ids: list, folder_map: dict, drive_names: dic
     chain = []
     seen = set()
     cur = parent_ids[0] if parent_ids else None
-    while cur and cur not in seen and len(chain) < 12:
+    while cur and cur not in seen and len(chain) < 30:
         seen.add(cur)
         if cur in drive_names:
             chain.append(drive_names[cur])
@@ -879,7 +879,7 @@ async def _gd_build_subtitle_item(account: dict, f: dict, path_parts: list) -> d
 # Multi-Account Recursive Indexer (My Drive + Shared Drives + Starred + Folders)
 # ------------------------------------------------------------------------------
 
-async def _gd_resolve_parents_lazy(account: dict, seed_parent_ids: set, folder_map: dict, drive_names: dict, acc_label: str, max_depth: int = 4):
+async def _gd_resolve_parents_lazy(account: dict, seed_parent_ids: set, folder_map: dict, drive_names: dict, acc_label: str, max_depth: int = 30):
     """Fetches ONLY the parent folders of actual videos (up to 4 levels up) instead of scanning every folder in Drive."""
     sem = asyncio.Semaphore(4)
     frontier = {p for p in seed_parent_ids if p and p not in folder_map and p not in drive_names}
@@ -928,8 +928,8 @@ async def _gd_walk_selected_folders(account: dict, root_folder_ids: list, folder
     seen_folders = set()
     queue = [fid for fid in root_folder_ids if fid]
 
-    # Resolve names of the root selected folders so category/title hints work
-    await _gd_resolve_parents_lazy(account, set(queue), folder_map, {}, acc_label, max_depth=2)
+    # Resolve full parent chain above selected folders until Drive root (zero parents left)
+    await _gd_resolve_parents_lazy(account, set(queue), folder_map, {}, acc_label, max_depth=30)
 
     fields = "id,name,size,mimeType,parents,driveId,starred,thumbnailLink,createdTime,modifiedTime,videoMediaMetadata"
     while queue and not GDRIVE_STATE["stop_requested"]:
@@ -1145,7 +1145,7 @@ async def _gd_sync_single_account(account: dict):
                 if f.get("parents")
             }
             parent_ids.discard(None)
-            await _gd_resolve_parents_lazy(account, parent_ids, folder_map, drive_names, acc_label, max_depth=4)
+            await _gd_resolve_parents_lazy(account, parent_ids, folder_map, drive_names, acc_label, max_depth=30)
 
         # 3. Enrich & catalog ONLY new/changed videos concurrently in batches of 10
         total_dirty_v = len(dirty_videos)
