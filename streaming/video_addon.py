@@ -5854,7 +5854,7 @@ async def _v_sub_file_handler(request):
 
 async def _v_stream_video(item_id: str, request):
     iid = str(item_id)
-    item = VIDEO_BY_ID.get(iid)
+    item = await asyncio.to_thread(_video_store().get_video_item, iid)
     if not item:
         return web.Response(status=404, text="Video not found", headers=_v_cors_headers())
 
@@ -6624,7 +6624,7 @@ async def _v_webdav_handler(request):
 
     if method == "PROPFIND":
         def _build_xml():
-            is_inf = (depth.lower() == "infinity")
+            is_inf = (depth.lower() == "infinity" and len(segs_lower) >= 2)
             parts = ['<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n']
             low_key = tuple(segs_lower)
 
@@ -6770,104 +6770,6 @@ def _v_build_nfo_bytes(item: dict) -> bytes:
         lines.append(f"  <genre>{_html.escape(str(g))}</genre>")
     lines.append(f"</{tag}>")
     return "\n".join(lines).encode("utf-8")
-
-
-async def _v_webdav_handler(request):
-    method = request.method.upper()
-    if method == "OPTIONS":
-        return web.Response(status=200, headers=_v_cors_headers({"DAV": "1, 2", "MS-Author-Via": "DAV", "Allow": "OPTIONS, GET, HEAD, PROPFIND"}))
-    if _video_is_rate_limited(request):
-        return web.Response(status=429, text="Too Many Requests", headers=_v_cors_headers({"Retry-After": "60"}))
-    if not _video_check_webdav_auth(request):
-        _video_note_auth_result(request, False)
-        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers({"WWW-Authenticate": 'Basic realm="DestinyStremio WebDAV"'}))
-    _video_note_auth_result(request, True)
-
-    secret = request.match_info.get("secret", "")
-    base_prefix = f"/stremio/{secret}/dav" if secret else "/stremio/dav"
-    subpath = unquote(request.match_info.get("subpath", "")).strip("/")
-    depth = request.headers.get("Depth", "1")
-
-    store = _video_store()
-    if method == "PROPFIND":
-        def _build_v_dav_xml():
-            is_inf = depth.lower() == "infinity"
-            parts = ['<?xml version="1.0" encoding="utf-8" ?>\n<D:multistatus xmlns:D="DAV:">\n']
-
-            def _emit_dir_children(segs_lower, cur_segs, recursive):
-                _, child_dirs, leaf_items = store.video_dav_list_dir(segs_lower)
-                if leaf_items is not None:
-                    if leaf_items and leaf_items[0].get("matched"):
-                        nfo_name = "movie.nfo" if ((leaf_items[0].get("media_type") == "movie") or leaf_items[0].get("is_anime_movie")) else "tvshow.nfo"
-                        nfo_sz = len(_v_build_nfo_bytes(leaf_items[0]))
-                        parts.append(
-                            f"  <D:response><D:href>{_v_dav_href(base_prefix, *cur_segs, nfo_name)}</D:href><D:propstat><D:prop>"
-                            f"<D:resourcetype/><D:displayname>{nfo_name}</D:displayname>"
-                            f"<D:getcontentlength>{nfo_sz}</D:getcontentlength>"
-                            f"<D:getcontenttype>text/xml; charset=utf-8</D:getcontenttype>"
-                            f"</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n"
-                        )
-                    for it in sorted(leaf_items, key=lambda x: (int(x.get("segment_part") or 0), str(x.get("_dav_filename") or "").lower())):
-                        fn = it.get("_dav_filename") or it.get("fileName") or f"{it['id']}.mkv"
-                        parts.append(_v_dav_file_xml(_v_dav_href(base_prefix, *cur_segs, fn), fn, it))
-                elif child_dirs:
-                    for k in child_dirs:
-                        nxt_segs = cur_segs + (k,)
-                        parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *nxt_segs, is_dir=True), k))
-                        if recursive:
-                            _emit_dir_children(segs_lower + [k.lower()], nxt_segs, True)
-
-            if not subpath:
-                parts.append(_v_dav_col_xml(f"{base_prefix}/", "DestinyCinema Library"))
-                if depth != "0":
-                    _emit_dir_children([], (), is_inf)
-                parts.append("</D:multistatus>")
-                return 207, "".join(parts)
-
-            segs_lower = [s.strip().lower() for s in subpath.split("/") if s]
-            dir_tuple, _, _ = store.video_dav_list_dir(segs_lower)
-            if dir_tuple is not None:
-                parts.append(_v_dav_col_xml(_v_dav_href(base_prefix, *dir_tuple, is_dir=True), dir_tuple[-1]))
-                if depth != "0":
-                    _emit_dir_children(segs_lower, dir_tuple, is_inf)
-                parts.append("</D:multistatus>")
-                return 207, "".join(parts)
-
-            iid = store.video_dav_resolve_item_id(segs_lower)
-            item = store.get_video_item(iid) if iid else None
-            if not item:
-                return 404, "Not found"
-            fn = item.get("_dav_filename") or item.get("fileName") or f"{item['id']}.mkv"
-            parts.append(_v_dav_file_xml(_v_dav_href(base_prefix, *(item.get("_dav_parts") or ()), fn), fn, item))
-            parts.append("</D:multistatus>")
-            return 207, "".join(parts)
-
-        status_code, xml_body = await asyncio.to_thread(_build_v_dav_xml)
-        if status_code == 404:
-            return web.Response(status=404, text=xml_body, headers=_v_cors_headers())
-        resp = web.Response(status=207, text=xml_body, content_type="application/xml", charset="utf-8", headers=_v_cors_headers({"DAV": "1, 2"}))
-        resp.enable_compression()
-        return resp
-
-    if method in ("GET", "HEAD"):
-        if not subpath:
-            tot = (await asyncio.to_thread(store.count_video))[0]
-            return web.Response(status=200, text="" if method == "HEAD" else f"DestinyCinema WebDAV active ({tot} videos).", headers=_v_cors_headers())
-        segs_lower = [s.strip().lower() for s in subpath.split("/") if s]
-        if segs_lower and segs_lower[-1] in ("movie.nfo", "tvshow.nfo") and len(segs_lower) == 5:
-            _, _, leaf_items = await asyncio.to_thread(store.video_dav_list_dir, segs_lower[:-1])
-            if leaf_items:
-                nfo_b = _v_build_nfo_bytes(leaf_items[0])
-                return web.Response(
-                    body=b"" if method == "HEAD" else nfo_b,
-                    headers=_v_cors_headers({"Content-Type": "text/xml; charset=utf-8", "Content-Length": str(len(nfo_b))}),
-                )
-        iid = await asyncio.to_thread(store.video_dav_resolve_item_id, segs_lower)
-        if not iid or not await asyncio.to_thread(store.has_video_item, iid):
-            return web.Response(status=404, text="File not found", headers=_v_cors_headers())
-        return await _v_stream_video(iid, request)
-
-    return web.Response(status=405, text="Method Not Allowed", headers=_v_cors_headers({"Allow": "OPTIONS, GET, HEAD, PROPFIND"}))
 
 
 # ------------------------------------------------------------------------------
