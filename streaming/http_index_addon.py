@@ -52,6 +52,9 @@ _HI_ID2PATH_CACHE = TenantLRUProxy(lambda: _VideoLRU(200 if _V_LOW_RAM else 500)
 _HI_GDI_SOURCES = TenantDictProxy(dict, group="stremio")
 _HI_GDI_JSON_SOURCES = TenantSetProxy(set, group="stremio")
 _HI_STREAM_CACHE = TenantLRUProxy(lambda: _VideoLRU(80 if _V_LOW_RAM else 200), group="stremio")
+_HI_CAT_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(250 if _V_LOW_RAM else 800), group="stremio")
+_HI_DAV_FILE_CACHE = TenantLRUProxy(lambda: _VideoLRU(400 if _V_LOW_RAM else 1200), group="stremio")
+_HI_CACHE_VER = [0]
 
 _HI_SUBDIR_TTL_SEC = 1800
 _HI_ID_TTL_SEC = 86400
@@ -1831,8 +1834,19 @@ async def refresh_http_indexes(source_id: str = None) -> dict:
                 try:
                     res = await _hi_get_root_index(src, p, force=True)
                     total_entries += int(res.get("entries") or 0)
+                    # If global root only lists category folders (<=30 subdirs, no loose files), warm 1 level down
+                    if _hi_is_global_root([p]) and not (res.get("files") or []) and 0 < len(res.get("subdirs") or []) <= 30:
+                        for _sname, surl in (res.get("subdirs") or [])[:12]:
+                            sp = urlparse(surl).path or "/"
+                            if sp not in all_paths:
+                                try:
+                                    sres = await _hi_get_root_index(src, sp, force=True)
+                                    total_entries += int(sres.get("entries") or 0)
+                                except Exception:
+                                    pass
                 except Exception as exc:
                     errors.append(f"{src.get('name')} {p}: {exc}")
+        _HI_CACHE_VER[0] += 1
         HTTP_INDEX_STATE["last_refresh_at"] = int(time.time())
         HTTP_INDEX_STATE["last_error"] = "; ".join(errors[:3])
         if errors and total_entries == 0:
@@ -2338,19 +2352,49 @@ async def _hi_unwrap_stream_handler(request):
         pass
     return resp
 
-def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, limit: int = 60) -> list:
+def _hi_classify_cached_bucket(src: dict, rel_path: str) -> str:
+    """Returns 'movie', 'series', or 'both' for a cached (source_id, rel_path) bucket."""
+    low_p = str(rel_path or "").lower()
+    if any(k in low_p for k in ("/tv", "/series", "/show", "/drama", "/kdrama", "/asiandrama")):
+        return "series"
+    if any(k in low_p for k in ("/movie", "/film", "/4k", "/uhd", "/remux")):
+        return "movie"
+    if "/anime" in low_p:
+        return "both"
+    m_paths = set(src.get("movie_paths") or []) if src else set()
+    s_paths = set(src.get("series_paths") or []) if src else set()
+    in_m = rel_path in m_paths
+    in_s = rel_path in s_paths
+    if in_m and not in_s:
+        return "movie"
+    if in_s and not in_m:
+        return "series"
+    return "both"
+
+
+def _hi_collect_catalog_raw(req_type: str, search_q: str = "", source_filter_id: str = None) -> list:
     cfg = HTTP_INDEX_STATE.get("config") or {}
     if not cfg.get("enabled", False):
         return []
+    srcs_by_id = {str(s["id"]): s for s in (cfg.get("sources") or []) if s.get("enabled", True)}
     q = str(search_q or "").strip().lower()
     seen = set()
-    metas = []
+    out = []
     prefix = "httpidx_m" if req_type == "movie" else "httpidx_s"
-    for (_sid, rel_path), entry in list(_HI_ROOT_CACHE.items()):
-        low_p = str(rel_path or "").lower()
-        is_series_path = any(k in low_p for k in ("/tv", "/series", "/drama", "/kdrama", "/asiandrama"))
-        if (req_type == "series") != is_series_path and "/anime" not in low_p:
+
+    for (sid, rel_path), entry in list(_HI_ROOT_CACHE.items()):
+        if source_filter_id and str(sid) != str(source_filter_id):
             continue
+        src = srcs_by_id.get(str(sid))
+        if not src:
+            continue
+        if _hi_is_global_root([rel_path]) and not (entry.get("files") or []) and 0 < len(entry.get("subdirs") or []) <= 30:
+            continue
+        kind = _hi_classify_cached_bucket(src, rel_path)
+        if kind != "both" and kind != req_type:
+            continue
+
+        # 1. Directories
         for nt, items in (entry.get("by_title") or {}).items():
             yr, raw_name, url = items[0]
             if not nt or nt in seen or url in seen:
@@ -2368,16 +2412,312 @@ def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, l
                 "year": int(yr) if yr else None,
                 "alts": [nt] if _hi_norm_title(clean_disp) != nt else [],
             })
-            metas.append({
-                "id": cid,
-                "type": req_type,
-                "name": clean_disp,
-                "releaseInfo": str(yr) if yr else None,
-                "description": f"HTTP Index • {rel_path}",
+            out.append({
+                "cid": cid, "nt": nt, "name": clean_disp, "year": int(yr) if yr else None,
+                "rel_path": rel_path, "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
+                "url": url, "is_dir": True, "size_bytes": 0, "raw_name": disp,
             })
-    metas.sort(key=lambda m: m["name"].lower())
-    return [{k: v for k, v in m.items() if v is not None} for m in metas[skip:skip + limit]]
 
+        # 2. Loose root video files
+        for f_nt, f_yr, fname, furl, fsz in (entry.get("files") or []):
+            if not f_nt or f_nt in seen or furl in seen:
+                continue
+            p = _video_parse_release_info(fname, source_category=("movie" if req_type == "movie" else "series"))
+            is_ep = bool(p.get("episode") is not None)
+            if (req_type == "series") != is_ep and kind == "both":
+                continue
+            clean_disp = (p.get("clean_title") or fname).strip()
+            if q and q not in f_nt and q not in clean_disp.lower():
+                continue
+            seen.add(f_nt)
+            seen.add(furl)
+            cid = f"{prefix}:{hashlib.md5(f'{f_nt}:{f_yr or 0}'.encode()).hexdigest()[:12]}"
+            _HI_ID_CACHE.set(f"{req_type}::{cid}", {
+                "fetched_at": time.time(),
+                "title": clean_disp,
+                "year": int(f_yr) if f_yr else None,
+                "alts": [f_nt] if _hi_norm_title(clean_disp) != f_nt else [],
+            })
+            out.append({
+                "cid": cid, "nt": f_nt, "name": clean_disp, "year": int(f_yr) if f_yr else None,
+                "rel_path": rel_path, "source_id": str(sid), "source_name": src.get("name") or "HTTP Index",
+                "url": furl, "is_dir": False, "size_bytes": int(fsz or 0), "raw_name": fname,
+            })
+
+    out.sort(key=lambda m: (-(m["year"] or 0), m["name"].lower()))
+    return out
+
+
+def http_index_catalog_metas(req_type: str, search_q: str = "", skip: int = 0, limit: int = 60) -> list:
+    raw = _hi_collect_catalog_raw(req_type, search_q=search_q)
+    page = raw[skip:skip + limit]
+    return [
+        {k: v for k, v in {
+            "id": r["cid"],
+            "type": req_type,
+            "name": r["name"],
+            "releaseInfo": str(r["year"]) if r["year"] else None,
+            "description": f"HTTP Index • {r['source_name']} ({r['rel_path']})",
+        }.items() if v is not None}
+        for r in page
+    ]
+
+
+async def http_index_catalog_metas_async(req_type: str, search_q: str = "", skip: int = 0, limit: int = 40) -> list:
+    """Enriches the current Stremio page with real posters, ratings, genres & canonical IMDb IDs (cached)."""
+    cfg = HTTP_INDEX_STATE.get("config") or {}
+    if not cfg.get("enabled", False):
+        return []
+    if not _HI_ROOT_CACHE and (cfg.get("sources") or []):
+        try:
+            await asyncio.wait_for(refresh_http_indexes(), timeout=12.0)
+        except Exception:
+            pass
+
+    raw = await asyncio.to_thread(_hi_collect_catalog_raw, req_type, search_q)
+    page = raw[skip:skip + min(limit, 40)]
+    if not page:
+        return []
+
+    sem = asyncio.Semaphore(6)
+
+    async def _enrich_one(r: dict) -> dict:
+        ck = f"{req_type}::{r['nt']}::{r['year'] or 0}"
+        hit = _HI_CAT_META_CACHE.get(ck)
+        if hit is not None:
+            return hit
+        meta = {}
+        try:
+            async with sem:
+                meta = await asyncio.wait_for(
+                    _resolve_video_metadata(
+                        r["name"], year=r["year"],
+                        media_type=("movie" if req_type == "movie" else "series"),
+                        is_anime_movie=False,
+                    ),
+                    timeout=3.5,
+                )
+        except Exception:
+            meta = {}
+        imdb_id = meta.get("imdb_id")
+        final_id = imdb_id or r["cid"]
+        obj = {
+            "id": final_id,
+            "type": req_type,
+            "name": meta.get("title") or r["name"],
+            "poster": meta.get("poster"),
+            "background": meta.get("background"),
+            "releaseInfo": str(meta.get("year") or r["year"]) if (meta.get("year") or r["year"]) else None,
+            "imdbRating": meta.get("rating"),
+            "genres": meta.get("genres"),
+            "description": meta.get("description") or f"HTTP Index • {r['source_name']} ({r['rel_path']})",
+        }
+        obj = {k: v for k, v in obj.items() if v is not None}
+        _HI_CAT_META_CACHE.set(ck, obj)
+        return obj
+
+    return list(await asyncio.gather(*(_enrich_one(r) for r in page)))
+
+
+def http_index_dav_loose_movies() -> list:
+    """Returns flat loose HTTP movie files so 01 - Global / 01 - Movies stays 100% flat (no folders)."""
+    raw = _hi_collect_catalog_raw("movie")
+    out = []
+    for r in raw:
+        if r["is_dir"]:
+            continue
+        p = _video_parse_release_info(r["raw_name"], source_category="movie")
+        ext = r["raw_name"].rsplit(".", 1)[-1].lower() if "." in r["raw_name"] else "mkv"
+        tech = " ".join(x for x in [p.get("resolution"), p.get("hdr"), p.get("rip")] if x)
+        t_clean = re.sub(r"[:/\\?%*\"<>|]+", " - ", r["name"]).strip()
+        yr_s = f" ({r['year']})" if r["year"] else ""
+        fname = f"{t_clean}{yr_s} - {tech} [HTTP].{ext}" if tech else f"{t_clean}{yr_s} [HTTP].{ext}"
+        rec = {
+            "url": r["url"],
+            "size_bytes": r["size_bytes"],
+            "mime": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
+            "source_id": r["source_id"],
+            "source_name": r["source_name"],
+            "filename": r["raw_name"],
+            "display_name": fname,
+            "year": r["year"] or 0,
+            "resolution": p.get("resolution") or "HD",
+            "hdr": p.get("hdr"),
+        }
+        _HI_DAV_FILE_CACHE.set(fname.lower(), rec)
+        out.append(rec)
+    return out
+
+
+async def http_index_dav_list_dir(segs_lower: list):
+    """
+    Lazy WebDAV adapter for /stremio/dav/04 - HTTP Index/...
+    Returns (canonical_tuple_or_None, child_dirs_or_None, child_files_or_None).
+    """
+    cfg = HTTP_INDEX_STATE.get("config") or {}
+    if not cfg.get("enabled", False):
+        return None, None, None
+    sources = [s for s in (cfg.get("sources") or []) if s.get("enabled", True) and s.get("base_url")]
+    if not sources:
+        return None, None, None
+    if not _HI_ROOT_CACHE:
+        try:
+            await asyncio.wait_for(refresh_http_indexes(), timeout=12.0)
+        except Exception:
+            pass
+
+    n = len(segs_lower)
+    if n == 0:
+        return (), ["01 - Movies", "02 - Series", "03 - By Site"], None
+
+    def _entries_for(req_type: str, sid=None):
+        raw = _hi_collect_catalog_raw(req_type, source_filter_id=sid)
+        dirs, files = [], []
+        seen_d = set()
+        for r in raw:
+            if r["is_dir"]:
+                t_clean = re.sub(r"[:/\\?%*\"<>|]+", " - ", r["name"]).strip()
+                dname = f"{t_clean} ({r['year']})" if r["year"] else t_clean
+                dl = dname.lower()
+                if dl not in seen_d:
+                    seen_d.add(dl)
+                    dirs.append((dname, r["url"], r["source_id"]))
+            else:
+                ext = r["raw_name"].rsplit(".", 1)[-1].lower() if "." in r["raw_name"] else "mkv"
+                rec = {
+                    "url": r["url"], "size_bytes": r["size_bytes"],
+                    "mime": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
+                    "source_id": r["source_id"], "source_name": r["source_name"],
+                    "filename": r["raw_name"], "display_name": r["raw_name"],
+                }
+                _HI_DAV_FILE_CACHE.set(r["raw_name"].lower(), rec)
+                files.append(rec)
+        return dirs, files
+
+    async def _list_remote_dir(dir_url: str, sid: str, base_tuple: tuple, tail_segs: list):
+        src = _hi_get_source_by_id(sid)
+        cur_url = dir_url
+        cur_tuple = list(base_tuple)
+        for seg in tail_segs:
+            rows = await _hi_get_subdir_rows(cur_url, source=src)
+            hit = next((r for r in rows if r[2] and r[0].rstrip("/").lower() == seg), None)
+            if not hit:
+                return None, None, None
+            cur_tuple.append(hit[0].rstrip("/"))
+            cur_url = hit[1]
+        rows = await _hi_get_subdir_rows(cur_url, source=src)
+        c_dirs, c_files = [], []
+        for nm, furl, is_d, fsz in rows:
+            if is_d:
+                c_dirs.append(nm.rstrip("/"))
+            elif _hi_is_video_name(nm):
+                ext = nm.rsplit(".", 1)[-1].lower() if "." in nm else "mkv"
+                rec = {
+                    "url": furl, "size_bytes": int(fsz or 0),
+                    "mime": VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
+                    "source_id": sid, "source_name": (src or {}).get("name") or "HTTP Index",
+                    "filename": nm, "display_name": nm,
+                }
+                _HI_DAV_FILE_CACHE.set(nm.lower(), rec)
+                c_files.append(rec)
+        return tuple(cur_tuple), c_dirs, c_files
+
+    s0 = segs_lower[0]
+    if s0 in ("01 - movies", "02 - series"):
+        req_t = "movie" if s0 == "01 - movies" else "series"
+        disp0 = "01 - Movies" if req_t == "movie" else "02 - Series"
+        dirs, files = await asyncio.to_thread(_entries_for, req_t)
+        if n == 1:
+            return (disp0,), [d[0] for d in dirs], files
+        hit = next((d for d in dirs if d[0].lower() == segs_lower[1]), None)
+        if not hit:
+            return None, None, None
+        return await _list_remote_dir(hit[1], hit[2], (disp0, hit[0]), segs_lower[2:])
+
+    if s0 == "03 - by site":
+        if n == 1:
+            return ("03 - By Site",), [s.get("name") or s["id"] for s in sources], None
+        src = next((s for s in sources if (s.get("name") or s["id"]).lower() == segs_lower[1]), None)
+        if not src:
+            return None, None, None
+        sname = src.get("name") or src["id"]
+        if n == 2:
+            return ("03 - By Site", sname), ["01 - Movies", "02 - Series"], None
+        if segs_lower[2] in ("01 - movies", "02 - series"):
+            req_t = "movie" if segs_lower[2] == "01 - movies" else "series"
+            disp2 = "01 - Movies" if req_t == "movie" else "02 - Series"
+            dirs, files = await asyncio.to_thread(_entries_for, req_t, str(src["id"]))
+            if n == 3:
+                return ("03 - By Site", sname, disp2), [d[0] for d in dirs], files
+            hit = next((d for d in dirs if d[0].lower() == segs_lower[3]), None)
+            if not hit:
+                return None, None, None
+            return await _list_remote_dir(hit[1], hit[2], ("03 - By Site", sname, disp2, hit[0]), segs_lower[4:])
+    return None, None, None
+
+
+async def http_index_dav_handle_file(segs_lower: list, request):
+    """Serves HEAD/GET for any HTTP Index WebDAV file via 302 Direct or CF Worker offload (0% VPS BW)."""
+    if not segs_lower:
+        return None
+    rec = _HI_DAV_FILE_CACHE.get(segs_lower[-1])
+    if not rec and len(segs_lower) >= 2:
+        # Warm parent folder if cache entry was evicted
+        await http_index_dav_list_dir(segs_lower[:-1])
+        rec = _HI_DAV_FILE_CACHE.get(segs_lower[-1])
+    if not rec:
+        return None
+
+    sz = int(rec.get("size_bytes") or 0)
+    mime = rec.get("mime") or "video/x-matroska"
+    if request.method == "HEAD" and sz > 0:
+        return web.Response(
+            status=200,
+            headers=_v_cors_headers({
+                "Content-Type": mime,
+                "Content-Length": str(sz),
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-store",
+            }),
+        )
+
+    src = _hi_get_source_by_id(rec.get("source_id"))
+    cfg = HTTP_INDEX_STATE.get("config") or {}
+    auth_hdrs = _hi_source_headers(src)
+    use_proxy = (src or {}).get("proxied_playback")
+    if use_proxy is None:
+        use_proxy = bool(cfg.get("proxied_playback", False))
+
+    wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
+    if (use_proxy or auth_hdrs) and wp is not None:
+        cf_u = wp.build_http_stream_url(
+            target_url=rec["url"],
+            headers=_hi_http_headers(rec["url"], source=src),
+            filename=rec["filename"],
+            mime=mime,
+            file_size=sz,
+            feature="direct_stream",
+            ttl=43200,
+            count_dispatch=True,
+        )
+        if cf_u:
+            return web.Response(status=302, headers=_v_cors_headers({"Location": cf_u, "Cache-Control": "no-store"}))
+
+    if not auth_hdrs:
+        return web.Response(status=302, headers=_v_cors_headers({"Location": rec["url"], "Cache-Control": "no-store"}))
+
+    # Auth required + CF Worker OFF: stream through VPS with auth header
+    tok = hashlib.md5(f"hi_dav:{rec['url']}".encode()).hexdigest()[:16]
+    _HI_PROXY_REGISTRY.set(tok, {
+        "source_id": rec.get("source_id"),
+        "parts": [{"url": rec["url"], "start": 0, "end": sz, "size": sz}],
+        "size": sz,
+        "mime": mime,
+        "offset": 0,
+        "method": 0,
+    })
+    request.match_info["token"] = tok
+    return await _hi_unwrap_stream_handler(request)
 
 async def http_index_get_meta(req_type: str, raw_id: str) -> dict:
     cache_key = f"{req_type}::{raw_id}"
