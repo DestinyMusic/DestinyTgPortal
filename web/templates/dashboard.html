@@ -3405,11 +3405,11 @@
                     <details class="modern-drawer" id="gd-upload-drawer" open>
                         <summary>📤 Add Account via .pickle File (token.pickle / custom name)</summary>
                         <div class="modern-drawer-body" style="padding-top: 12px;">
-                            <p style="font-size: 11.5px; color: var(--subtext); margin: 0 0 12px;">Upload any named pickle (e.g. <code>sagara.pickle</code>, <code>token.pickle</code>). Each upload gets its own isolated ID in MongoDB so identical filenames never collide.</p>
+                            <p style="font-size: 11.5px; color: var(--subtext); margin: 0 0 12px;">Upload any named pickle (e.g. <code>destinytgportal.pickle</code>, <code>token.pickle</code>). Each upload gets its own isolated ID in MongoDB so identical filenames never collide.</p>
                             <div class="srv-form-grid">
                                 <div class="input-group" style="margin-bottom: 0;">
                                     <label>Account Label (Optional — auto-uses email or filename)</label>
-                                    <input type="text" id="gd-pkl-label" placeholder="e.g. Sagara Main Drive">
+                                    <input type="text" id="gd-pkl-label" placeholder="e.g. Destinytgportal Main Drive">
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
                                     <label>Select .pickle File</label>
@@ -3444,7 +3444,7 @@
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
                                     <label>Save Pickle Filename</label>
-                                    <input type="text" id="gd-oauth-filename" data-no-i18n="1" placeholder="e.g. sagara.pickle (default: token.pickle)">
+                                    <input type="text" id="gd-oauth-filename" data-no-i18n="1" placeholder="e.g. destinytgportal.pickle (default: token.pickle)">
                                 </div>
                             </div>
 
@@ -3954,7 +3954,7 @@
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
                                     <label>Worker Base URL</label>
-                                    <input type="url" id="wp-add-url" data-no-i18n="1" placeholder="https://destinytgportal.justsagaraus.workers.dev">
+                                    <input type="url" id="wp-add-url" data-no-i18n="1" placeholder="Ex : https://destinytgportal.workers.dev">
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
                                     <label>STREAM_SECRET (Must match Cloudflare Secret)</label>
@@ -6176,11 +6176,11 @@
                     }
                 } else {
                     document.getElementById('cd-loading').innerText = "❌ " + data.message;
-                    alert("⚠️ Backend Error:\\n" + data.message);
+                    alert("⚠️ Backend Error:\n" + data.message);
                 }
             } catch (err) {
                 document.getElementById('cd-loading').innerText = "❌ Network Error or Invalid JSON.";
-                alert("⚠️ Fetch Error:\\n" + err.message);
+                alert("⚠️ Fetch Error:\n" + err.message);
             }
         }
         async function fetchChatsList() {
@@ -6203,14 +6203,14 @@
             });
 
             // 🟢 FIX: Added double backslashes so Python doesn't break the JS string!
-            let txt = "DESTINY TG FORWARDER - CHATS & IDs EXPORT\\n";
-            txt += "=========================================\\n\\n";
+            let txt = "DESTINY TG PORTAL - CHATS & IDs EXPORT\n";
+            txt += "======================================\n\n";
 
             const appendSection = (title, items) => {
                 if (items.length === 0) return;
-                txt += `--- ${title} (${items.length}) ---\\n`;
-                items.forEach(i => txt += `${i.name.replace(/\\[.*?\\]\\s*/, '')} | ID: ${i.id}\\n`);
-                txt += "\\n";
+                txt += `--- ${title} (${items.length}) ---\n`;
+                items.forEach(i => txt += `${i.name.replace(/\[.*?\]\s*/, '')} | ID: ${i.id}\n`);
+                txt += "\n";
             };
 
             appendSection("GROUPS & SUPERGROUPS", groups);
