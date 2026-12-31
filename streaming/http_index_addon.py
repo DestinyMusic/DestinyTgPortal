@@ -1408,21 +1408,33 @@ async def _hi_collect_source_files(
                     "folder_path": rel_path.strip("/"),
                 })
 
-        # 2. Match directories for this title
+        # 2. Match directories for this title and walk folder-within-folder recursively (BFS)
         dirs = _hi_match_root_dirs(idx, norm_titles, year=year, is_series=(req_type != "movie"))
         for _yr, dir_name, dir_url in dirs:
-            try:
-                rows = await _hi_get_subdir_rows(dir_url, source=source)
-            except Exception:
-                continue
+            queue = [(dir_url, f"{rel_path.strip('/')}/{dir_name}".strip("/"), 0)]
+            seen_dirs = {dir_url}
+            visited_dirs = 0
+            while queue and visited_dirs < 24:
+                cur_url, cur_fp, depth = queue.pop(0)
+                visited_dirs += 1
+                try:
+                    rows = await _hi_get_subdir_rows(cur_url, source=source)
+                except Exception:
+                    continue
 
-            sub_dirs = []
-            for name, furl, is_dir, fsz in rows:
-                if is_dir:
-                    sub_dirs.append((name, furl))
-                elif _hi_is_video_name(name) and furl not in seen_urls:
-                    if req_type == "series" and ep_filter is not None and not _hi_episode_matches(name, season_filter or 1, ep_filter):
+                child_dirs = []
+                for name, furl, is_dir, fsz in rows:
+                    if is_dir:
+                        if furl not in seen_dirs:
+                            child_dirs.append((name, furl))
                         continue
+                    if not _hi_is_video_name(name) or furl in seen_urls:
+                        continue
+                    if req_type == "movie" and _HI_DIR_SERIES_RE.search(name):
+                        continue
+                    if req_type != "movie" and ep_filter is not None:
+                        if not name.lower().endswith(".zip") and not _hi_episode_matches(name, season_filter or 1, ep_filter, inner_path=cur_fp):
+                            continue
                     seen_urls.add(furl)
                     found.append({
                         "source_id": source.get("id"),
@@ -1431,68 +1443,32 @@ async def _hi_collect_source_files(
                         "filename": name,
                         "url": furl,
                         "size_bytes": fsz,
-                        "folder_path": f"{rel_path.strip('/')}/{dir_name}",
+                        "folder_path": cur_fp,
                     })
 
-            # 3. For series (or movie subfolders like 4K/Season 01), descend 1 level into matching subfolders
-            target_subs = []
-            if req_type != "movie" and season_filter is not None:
-                for sname, surl in sub_dirs:
-                    sm = _HI_SEASON_DIR_RE.search(sname)
-                    if sm and int(sm.group(1)) == int(season_filter):
-                        target_subs.append((sname, surl))
-                if not target_subs and int(season_filter) == 1:
-                    # Handle non-numbered single-season subfolders
-                    target_subs = [x for x in sub_dirs if not _HI_SEASON_DIR_RE.search(x[0])][:2]
-            else:
-                target_subs = sub_dirs[:3]
-
-            for sname, surl in target_subs[:3]:
-                try:
-                    sub_rows = await _hi_get_subdir_rows(surl, source=source)
-                except Exception:
+                if depth >= 8 or not child_dirs:
                     continue
-                nested_dirs = []
-                for fname, furl, is_dir, fsz in sub_rows:
-                    if is_dir:
-                        nested_dirs.append((fname, furl))
-                        continue
-                    if not _hi_is_video_name(fname) or furl in seen_urls:
-                        continue
-                    if req_type != "movie" and ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
-                        continue
-                    seen_urls.add(furl)
-                    found.append({
-                        "source_id": source.get("id"),
-                        "source_name": source.get("name") or "HTTP Index",
-                        "proxied_override": source.get("proxied_playback"),
-                        "filename": fname,
-                        "url": furl,
-                        "size_bytes": fsz,
-                        "folder_path": f"{rel_path.strip('/')}/{dir_name}/{sname}",
-                    })
 
-                if not found and nested_dirs:
-                    for n_name, n_url in nested_dirs[:4]:
-                        try:
-                            n_rows = await _hi_get_subdir_rows(n_url, source=source)
-                        except Exception:
-                            continue
-                        for fname, furl, is_dir, fsz in n_rows:
-                            if is_dir or not _hi_is_video_name(fname) or furl in seen_urls:
-                                continue
-                            if req_type != "movie" and ep_filter is not None and not _hi_episode_matches(fname, season_filter or 1, ep_filter):
-                                continue
-                            seen_urls.add(furl)
-                            found.append({
-                                "source_id": source.get("id"),
-                                "source_name": source.get("name") or "HTTP Index",
-                                "proxied_override": source.get("proxied_playback"),
-                                "filename": fname,
-                                "url": furl,
-                                "size_bytes": fsz,
-                                "folder_path": f"{rel_path.strip('/')}/{dir_name}/{sname}/{n_name}",
-                            })
+                # Prune wrong-season folders when looking for a specific season, keep quality/codec subfolders
+                next_dirs = []
+                if req_type != "movie" and season_filter is not None:
+                    season_matched = []
+                    non_season = []
+                    for cname, curl in child_dirs:
+                        sm = _HI_SEASON_DIR_RE.search(cname)
+                        if sm:
+                            if int(sm.group(1)) == int(season_filter):
+                                season_matched.append((cname, curl))
+                        else:
+                            non_season.append((cname, curl))
+                    next_dirs = season_matched if season_matched else non_season
+                else:
+                    next_dirs = child_dirs
+
+                for cname, curl in next_dirs[:10]:
+                    if curl not in seen_dirs:
+                        seen_dirs.add(curl)
+                        queue.append((curl, f"{cur_fp}/{cname}".strip("/"), depth + 1))
 
     await asyncio.gather(*(_scan_path(p, allow_expand=True) for p in paths), return_exceptions=True)
     return await _hi_finalize_entries(
@@ -2931,21 +2907,27 @@ async def http_index_get_meta(req_type: str, raw_id: str) -> dict:
                         rows = await _hi_get_subdir_rows(dir_url, source=src)
                     except Exception:
                         continue
-                    sub_dirs = []
-                    for name, furl, is_dir, _sz in rows:
-                        if is_dir:
-                            sub_dirs.append((name, furl))
-                        elif _hi_is_video_name(name):
-                            _record_file(name)
-                    season_dirs = [x for x in sub_dirs if _HI_SEASON_DIR_RE.search(x[0])] or sub_dirs
-                    for sname, surl in season_dirs[:12]:
+                    q_meta = [(dir_url, "", 0)]
+                    seen_m = {dir_url}
+                    visited_m = 0
+                    while q_meta and visited_m < 24:
+                        m_url, m_hint, m_depth = q_meta.pop(0)
+                        visited_m += 1
                         try:
-                            srows = await _hi_get_subdir_rows(surl, source=src)
+                            m_rows = rows if (m_depth == 0 and m_url == dir_url) else await _hi_get_subdir_rows(m_url, source=src)
                         except Exception:
                             continue
-                        for fname, _furl, is_dir, _sz in srows:
-                            if not is_dir and _hi_is_video_name(fname):
-                                _record_file(fname, hint_folder=sname)
+                        c_dirs = []
+                        for fname, furl, is_dir, _sz in m_rows:
+                            if is_dir:
+                                if furl not in seen_m:
+                                    c_dirs.append((fname, furl))
+                            elif _hi_is_video_name(fname):
+                                _record_file(fname, hint_folder=m_hint)
+                        if m_depth < 6:
+                            for cname, curl in c_dirs[:12]:
+                                seen_m.add(curl)
+                                q_meta.append((curl, f"{m_hint}/{cname}".strip("/"), m_depth + 1))
 
     try:
         await asyncio.wait_for(_collect_episodes(), timeout=10.0)
