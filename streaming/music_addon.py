@@ -1195,8 +1195,11 @@ async def _music_sniff_chunk_with_pool(owner_id, chat_id, msg_id, offset, limit,
 
     return b""
 
-async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fname: str, seed_caption: str = ""):
-    """Batched ±20 message split gatherer supporting .zip.001/.flac.001 and _part001.* (up to 100 parts)."""
+async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fname: str, seed_caption: str = "", meta_out: dict = None):
+    """
+    Jumble- & interleave-aware split gatherer supporting .zip.001/.flac.001 and _part001.* (up to 100 parts).
+    Isolates back-to-back & interleaved same-name albums via media_group_id / caption / FIFO open-run tracking.
+    """
     sp = _m_parse_split_info(seed_fname, seed_caption)
     if not sp or client is None:
         return None, 0, seed_fname, False
@@ -1208,7 +1211,13 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
     seed_med = getattr(seed_msg, "document", None) or getattr(seed_msg, "audio", None)
     seed_sz = int(getattr(seed_med, "file_size", 0) or 0) if seed_med else 0
     if seed_sz > 0:
-        found_by_mid[seed_id] = {"part": seed_pnum, "size": seed_sz}
+        found_by_mid[seed_id] = {
+            "part": seed_pnum,
+            "size": seed_sz,
+            "caption": seed_caption or "",
+            "fname": seed_fname or "",
+            "mgid": getattr(seed_msg, "media_group_id", None),
+        }
 
     async def _scan_ids(id_list):
         if not id_list:
@@ -1236,7 +1245,13 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                     if inf and inf[0] == norm_key:
                         sz = int(getattr(med, "file_size", 0) or 0)
                         if sz > 0:
-                            found_by_mid[int(m.id)] = {"part": inf[1], "size": sz}
+                            found_by_mid[int(m.id)] = {
+                                "part": inf[1],
+                                "size": sz,
+                                "caption": cap,
+                                "fname": fn,
+                                "mgid": getattr(m, "media_group_id", None),
+                            }
                 return
             except Exception as exc:
                 fw_s = _tg_extract_flood_seconds(exc)
@@ -1246,27 +1261,70 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                 logger.warning(f"[MusicAddon] Split gather failed for {chat_id} near #{seed_msg.id}: {exc}")
                 return
 
+    def _cap_tag(cap_txt: str, fn_txt: str) -> str:
+        if not cap_txt:
+            return ""
+        s = re.sub(r"\s+", " ", str(cap_txt).strip()).lower()
+        fl = re.sub(r"\s+", " ", str(fn_txt or "").strip()).lower()
+        if not s or s == fl or _m_parse_split_info(s, ""):
+            return ""
+        return s[:80]
+
+    def _is_run_closed(r: dict) -> bool:
+        if 1 not in r or len(r) < 2:
+            return False
+        max_p = max(r.keys())
+        return r[max_p]["size"] < int(r[1]["size"] * 0.95)
+
     def _segment_runs():
+        part_counts = {}
+        for rec in found_by_mid.values():
+            part_counts[rec["part"]] = part_counts.get(rec["part"], 0) + 1
+
         runs = []
-        cur = {}
         for mid in sorted(found_by_mid.keys()):
             rec = found_by_mid[mid]
-            pnum, sz = rec["part"], rec["size"]
-            start_new = False
-            if cur:
-                if pnum == 1 and 1 in cur:
-                    start_new = True
-                elif pnum in cur:
-                    max_p = max(cur.keys())
-                    prev_was_tail = (1 in cur and max_p >= 2 and cur[max_p]["size"] < int(cur[1]["size"] * 0.95))
-                    if pnum < max_p or prev_was_tail:
-                        start_new = True
-            if start_new:
-                runs.append(cur)
-                cur = {}
-            cur[pnum] = {"msg_id": mid, "size": sz}
-        if cur:
-            runs.append(cur)
+            pnum, sz, mgid = rec["part"], rec["size"], rec.get("mgid")
+            ctag = _cap_tag(rec.get("caption") or "", rec.get("fname") or "")
+            entry = {"msg_id": mid, "size": sz, "caption": rec.get("caption") or "", "mgid": mgid, "ctag": ctag}
+
+            target = None
+            if mgid is not None:
+                for r in runs:
+                    if pnum not in r and any(v.get("mgid") == mgid for v in r.values()):
+                        target = r
+                        break
+
+            if target is None and ctag:
+                for r in reversed(runs):
+                    if pnum not in r and any(v.get("ctag") == ctag for v in r.values()):
+                        target = r
+                        break
+
+            if target is None:
+                if pnum == 1:
+                    elig = [
+                        r for r in runs
+                        if 1 not in r and (mid - max(v["msg_id"] for v in r.values())) <= 40
+                    ]
+                    if elig:
+                        target = elig[-1]
+                else:
+                    elig = [
+                        r for r in runs
+                        if pnum not in r
+                        and not _is_run_closed(r)
+                        and (mid - max(v["msg_id"] for v in r.values())) <= 60
+                        and (not ctag or not any(v.get("ctag") and v.get("ctag") != ctag for v in r.values()))
+                    ]
+                    if elig:
+                        target = elig[0] if (len(elig) > 1 and part_counts.get(pnum, 0) > 1) else elig[-1]
+
+            if target is None:
+                target = {}
+                runs.append(target)
+            target[pnum] = entry
+
         for r_idx, r in enumerate(runs):
             if any(v["msg_id"] == seed_id for v in r.values()):
                 return runs, r_idx, r
@@ -1276,36 +1334,51 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
     win_end = seed_id + _M_SPLIT_SCAN_WINDOW
     await _scan_ids(list(range(win_start, win_end + 1)))
 
+    back_misses = 0
     for _ in range(6):
         if MUSIC_STATE["stop_requested"] or win_start <= 1:
             break
         runs, r_idx, cur_run = _segment_runs()
-        if not cur_run or 1 in cur_run or r_idx > 0:
+        if not cur_run or 1 in cur_run or (r_idx > 0 and _is_run_closed(runs[r_idx - 1])):
             break
         prev_end = win_start - 1
         win_start = max(1, prev_end - _M_SPLIT_SCAN_WINDOW + 1)
         before_n = len(found_by_mid)
         await _scan_ids(list(range(win_start, prev_end + 1)))
         if len(found_by_mid) == before_n:
-            break
+            back_misses += 1
+            if back_misses >= 2:
+                break
+        else:
+            back_misses = 0
 
+    fwd_misses = 0
     for _ in range(8):
         if MUSIC_STATE["stop_requested"]:
             break
         runs, r_idx, cur_run = _segment_runs()
-        if not cur_run or r_idx < len(runs) - 1 or len(cur_run) >= 100:
+        if not cur_run or len(cur_run) >= 100 or _is_run_closed(cur_run):
             break
+        cnums = sorted(cur_run.keys())
+        has_gap = (len(cnums) == 1) or (cnums != list(range(1, cnums[-1] + 1)))
         max_mid = max(p["msg_id"] for p in cur_run.values())
-        if max_mid < win_end - 2:
+        if not has_gap and (r_idx < len(runs) - 1 or max_mid < win_end - 2):
             break
         nxt_start = win_end + 1
         win_end = nxt_start + _M_SPLIT_SCAN_WINDOW - 1
         before_n = len(found_by_mid)
         await _scan_ids(list(range(nxt_start, win_end + 1)))
         if len(found_by_mid) == before_n:
-            break
+            fwd_misses += 1
+            if fwd_misses >= 2:
+                break
+        else:
+            fwd_misses = 0
 
-    _, _, parts_by_num = _segment_runs()
+    runs, _, parts_by_num = _segment_runs()
+    if isinstance(meta_out, dict):
+        meta_out["all_found"] = dict(found_by_mid)
+        meta_out["runs"] = runs
 
     if len(parts_by_num) < 2:
         return None, 0, stripped_name, is_zip
@@ -1314,16 +1387,18 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
         logger.warning(f"[MusicAddon] Incomplete split '{stripped_name}' in {chat_id}: found parts {nums}")
         return None, 0, stripped_name, is_zip
 
+    if isinstance(meta_out, dict):
+        caps = [parts_by_num[n]["caption"].strip() for n in nums if parts_by_num[n].get("caption", "").strip()]
+        meta_out["caption"] = "\n".join(dict.fromkeys(caps))
+
     parts_map = []
     cum = 0
     for n in nums:
         p = parts_by_num[n]
         sz = p["size"]
         parts_map.append({"msg_id": p["msg_id"], "start": cum, "end": cum + sz, "size": sz})
-        _music_store().add_music_msg_ref(int(chat_id), p["msg_id"], "split")
         cum += sz
     return parts_map, cum, stripped_name, is_zip
-
 
 async def _m_purge_stale_split_docs(chat_id: int, anchor_msg_id: int, parts_map: list):
     if not parts_map or len(parts_map) < 2:
@@ -1364,6 +1439,8 @@ async def parse_music_track_message(msg, fallback_client, chat_id, topic_id=None
         is_split_audio = True
         anchor_msg_id = int(stitched[0]["msg_id"])
         file_name = stripped_fn
+        for _p in parts_map:
+            _music_store().add_music_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
     else:
         file_name = raw_fname
 
@@ -1765,6 +1842,51 @@ async def _m_read_zip64_central_directory(zip_read, zip_size: int):
     return entries
 
 
+def _m_inspect_zip_tail_sig(tail: bytes):
+    """Reads exact expected_total byte size & Entry #0 inner filename from a single tail part."""
+    if not tail:
+        return None
+    eocd = tail.rfind(b"PK\x05\x06")
+    if eocd < 0 or eocd + 22 > len(tail):
+        return None
+    cd_size = _m_u32(tail, eocd + 12)
+    cd_offset = _m_u32(tail, eocd + 16)
+    z64loc = tail.rfind(b"PK\x06\x07", 0, eocd)
+    if cd_offset == 0xFFFFFFFF or cd_size == 0xFFFFFFFF:
+        if z64loc < 0 or z64loc + 20 > len(tail):
+            return None
+        z64_off = _m_u64(tail, z64loc + 8)
+        z64_rec = tail.rfind(b"PK\x06\x06", 0, z64loc)
+        if z64_rec < 0 or z64_rec + 56 > len(tail):
+            return None
+        cd_size = _m_u64(tail, z64_rec + 40)
+        cd_offset = _m_u64(tail, z64_rec + 48)
+        expected_total = z64_off + (len(tail) - z64_rec)
+        cd_end = z64_rec
+    else:
+        expected_total = cd_offset + cd_size + (len(tail) - eocd)
+        cd_end = eocd
+
+    first_name = ""
+    if 0 < cd_size <= cd_end:
+        cd_buf = tail[cd_end - cd_size:cd_end]
+        pos = 0
+        while pos + 46 <= len(cd_buf) and cd_buf[pos:pos + 4] == b"PK\x01\x02":
+            nlen, elen, clen = _m_u16(cd_buf, pos + 28), _m_u16(cd_buf, pos + 30), _m_u16(cd_buf, pos + 32)
+            loc_off = _m_u32(cd_buf, pos + 42)
+            name = cd_buf[pos + 46:pos + 46 + nlen].decode("utf-8", "ignore")
+            extra = cd_buf[pos + 46 + nlen:pos + 46 + nlen + elen]
+            if loc_off == 0xFFFFFFFF:
+                _, _, loc_off = _m_zip64_extra(extra, 0, 0, need_offset=True, offset=loc_off)
+            if not first_name:
+                first_name = name
+            if loc_off == 0:
+                first_name = name
+                break
+            pos += 46 + nlen + elen + clen
+    return {"expected_total": int(expected_total), "first_name": first_name}
+
+
 async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, source_key=""):
     """
     ZIP64-aware multi-track audio archive inspector for single & split ZIPs (.zip, .zip.001, _part001.zip).
@@ -1779,12 +1901,17 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
     owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
     first_size = int(getattr(doc, "file_size", 0) or 0)
 
+    split_meta = {}
     sp = _m_parse_split_info(zip_name, zip_cap)
     if sp and sp[3]:
-        parts_map, total_zip_size, zip_name, _ = await _m_gather_split_parts_window(fallback_client, chat_id, msg, zip_name, zip_cap)
+        parts_map, total_zip_size, zip_name, _ = await _m_gather_split_parts_window(
+            fallback_client, chat_id, msg, zip_name, zip_cap, meta_out=split_meta
+        )
         if not parts_map:
             return []
         anchor_msg_id = int(parts_map[0]["msg_id"])
+        if split_meta.get("caption") and split_meta["caption"] not in zip_cap:
+            zip_cap = f"{split_meta['caption']}\n{zip_cap}".strip()
     else:
         anchor_msg_id = int(msg.id)
         parts_map = [{"msg_id": anchor_msg_id, "start": 0, "end": first_size, "size": first_size}]
@@ -1798,10 +1925,87 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
     if not magic.startswith(b"PK"):
         return []
 
-    # 2. Read full ZIP64-aware Central Directory
+    # 2. Read full ZIP64-aware Central Directory (+ self-heal jumbled split ZIPs on miss)
     entries = await _m_read_zip64_central_directory(zip_read, total_zip_size)
+    if not entries and len(parts_map) > 1:
+        all_found = split_meta.get("all_found") or {}
+        p1_mid = int(parts_map[0]["msg_id"])
+        p1_sz = int(parts_map[0]["size"])
+        lh0 = _m_parse_local_zip_hdr(await zip_read(0, 512))
+        p1_inner_name = lh0["name"] if lh0 else ""
+        cur_tail_mid = int(parts_map[-1]["msg_id"])
+
+        cand_tails = [
+            (m_id, rec) for m_id, rec in all_found.items()
+            if m_id not in (p1_mid, cur_tail_mid) and rec["part"] >= 2
+        ]
+        cand_tails.sort(key=lambda kv: (0 if kv[1]["size"] < int(p1_sz * 0.98) else 1, abs(kv[0] - p1_mid)))
+
+        for t_mid, t_rec in cand_tails[:8]:
+            t_sz = int(t_rec["size"])
+            t_len = min(262144, t_sz)
+            t_buf = await _music_read_parts_range(
+                owner_id, chat_id,
+                [{"msg_id": t_mid, "start": 0, "end": t_sz, "size": t_sz}],
+                t_sz - t_len, t_len, fallback_client,
+            )
+            sig = _m_inspect_zip_tail_sig(t_buf)
+            if not sig:
+                continue
+            exp_tot = sig["expected_total"]
+            rem_bytes = exp_tot - t_sz
+            if rem_bytes <= 0 or p1_sz <= 0 or (rem_bytes % p1_sz) != 0:
+                continue
+            need_n = (rem_bytes // p1_sz) + 1
+            if int(t_rec["part"]) != need_n:
+                continue
+            if p1_inner_name and sig.get("first_name") and sig["first_name"] != p1_inner_name:
+                continue
+
+            healed_mids = {1: (p1_mid, p1_sz), need_n: (t_mid, t_sz)}
+            cur_by_p = {i + 1: (int(p["msg_id"]), int(p["size"])) for i, p in enumerate(parts_map)}
+            ok_mid = True
+            for pn in range(2, need_n):
+                if pn in cur_by_p and cur_by_p[pn][1] == p1_sz and cur_by_p[pn][0] != t_mid:
+                    healed_mids[pn] = cur_by_p[pn]
+                else:
+                    cands_p = [
+                        (m_id, r["size"]) for m_id, r in all_found.items()
+                        if r["part"] == pn and r["size"] == p1_sz and m_id not in (p1_mid, t_mid)
+                    ]
+                    if not cands_p:
+                        ok_mid = False
+                        break
+                    cands_p.sort(key=lambda x: abs(x[0] - p1_mid) + abs(x[0] - t_mid))
+                    healed_mids[pn] = cands_p[0]
+            if not ok_mid:
+                continue
+
+            new_map, cum = [], 0
+            for pn in range(1, need_n + 1):
+                pm, psz = healed_mids[pn]
+                new_map.append({"msg_id": pm, "start": cum, "end": cum + psz, "size": psz})
+                cum += psz
+            if cum != exp_tot:
+                continue
+
+            parts_map[:] = new_map
+            total_zip_size = cum
+            entries = await _m_read_zip64_central_directory(zip_read, total_zip_size)
+            if entries:
+                logger.info(
+                    f"🩹 [MusicAddon] Self-healed jumbled split ZIP ({zip_name}): "
+                    f"matched tail #{t_mid} ({len(parts_map)} parts, {total_zip_size / (1024 * 1024):.1f} MB)"
+                )
+                break
+
     if not entries:
         return []
+
+    # Mark split parts as seen ONLY after ZIP structure is verified valid
+    if len(parts_map) > 1:
+        for _p in parts_map:
+            _music_store().add_music_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
 
     # 3. Collect all streamable STORED (0) & DEFLATE (8) audio tracks + optional album cover
     audio_entries = []
