@@ -46,7 +46,7 @@ VIDEO_HEAD_SLICE_BYTES = 256 * 1024        # 256 KB header probe cache
 VIDEO_TAIL_SLICE_BYTES = 512 * 1024        # 512 KB tail cache (MP4 moov / MKV Cues)
 
 VIDEO_FILE_EXTS = {
-    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts",
+    "mkv", "mk3d", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts",
     "flv", "wmv", "3gp", "3g2", "mpg", "mpeg", "ogv", "vob", "divx", "iso",
 }
 VIDEO_AUDIO_ONLY_EXTS = {
@@ -54,7 +54,7 @@ VIDEO_AUDIO_ONLY_EXTS = {
     "mp3", "m4a", "aac", "ogg", "opus", "wma", "ac3", "eac3", "ec3", "ac4", "dts",
 }
 VIDEO_EXT_TO_MIME = {
-    "mkv": "video/x-matroska", "mp4": "video/mp4", "m4v": "video/mp4",
+    "mkv": "video/x-matroska", "mk3d": "video/x-matroska", "mp4": "video/mp4", "m4v": "video/mp4",
     "webm": "video/webm", "mov": "video/quicktime", "avi": "video/x-msvideo",
     "ts": "video/mp2t", "m2ts": "video/mp2t", "mts": "video/mp2t",
     "flv": "video/x-flv", "wmv": "video/x-ms-wmv", "mpg": "video/mpeg",
@@ -269,7 +269,7 @@ VIDEO_SUB_BYTES_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_SUB_CAP), group="str
 VIDEO_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(_V_META_CAP), group="stremio")
 
 VIDEO_SUBTITLE_EXTS = (".srt", ".vtt", ".ass", ".ssa", ".sub")
-_V_SPLIT_EXTS_RX = r"mkv|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mts|mpg|mpeg|vob|iso|zip"
+_V_SPLIT_EXTS_RX = r"mkv|mk3d|mp4|avi|ts|m4v|mov|wmv|webm|flv|m2ts|mts|mpg|mpeg|vob|iso|zip"
 _V_TRAILING_SPLIT_RE = re.compile(rf"(?i)\.({_V_SPLIT_EXTS_RX})\.(\d{{2,3}})(?=$|\D)")
 # Only stitch pre-extension part001 for ZIPs; standalone part001.mkv / part002.mkv stay separate Part 1 / Part 2
 _V_PART_BEFORE_EXT_RE = re.compile(r"(?i)[._\-\s]part(\d{2,3})\.(zip)$")
@@ -747,7 +747,7 @@ _V_NETWORK_TAGS = [
 
 
 _V_STRIP_EXT_RE = re.compile(
-    r"(?:\.(?:mkv|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|iso|zip|rar|7z))+$",
+    r"(?:\.(?:mkv|mk3d|mp4|m4v|avi|mov|webm|ts|m2ts|mts|flv|wmv|mpg|mpeg|3gp|ogv|vob|divx|xvid|rmvb|asf|f4v|iso|zip|rar|7z))+$",
     re.I,
 )
 # Unambiguous non-English-word TLDs safe for inline/space stripping (never eats "Jurassic.World", "Fight.Club", "Player.One", "Lost.in")
@@ -2604,17 +2604,24 @@ async def _v_get_history_client():
             return uclient
     return None
 
-async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fname: str, seed_caption: str = ""):
+async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fname: str, seed_caption: str = "", meta_out: dict = None):
     """
-    Batched ±20 message split gatherer supporting .mkv.001/.zip.001 AND _part001.mkv/_part001.zip
-    (from either filename or caption), extending both backward and forward up to 100 parts.
+    Contiguous-run split gatherer supporting .mkv.001/.zip.001 AND _part001.zip.
+    Isolates consecutive back-to-back episodes sharing identical truncated filenames
+    (e.g. S01E01 001..008 followed immediately by S01E02 001..005) so parts never cross-stitch.
     """
     sp = _v_parse_split_info(seed_fname, seed_caption)
     if not sp or client is None:
         return None, 0, seed_fname, False
-    norm_key, _, stripped_name, is_zip = sp
+    norm_key, seed_pnum, stripped_name, is_zip = sp
     owner_id = int(VIDEO_STATE.get("owner_user_id") or 0)
-    parts_by_num = {}
+    seed_id = int(seed_msg.id)
+    found_by_mid = {}
+
+    seed_med = getattr(seed_msg, "document", None) or getattr(seed_msg, "video", None)
+    seed_sz = int(getattr(seed_med, "file_size", 0) or 0) if seed_med else 0
+    if seed_sz > 0:
+        found_by_mid[seed_id] = {"part": seed_pnum, "size": seed_sz, "caption": seed_caption or ""}
 
     async def _scan_ids(id_list):
         if not id_list:
@@ -2643,7 +2650,7 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                     if inf and inf[0] == norm_key:
                         sz = int(getattr(med, "file_size", 0) or 0)
                         if sz > 0:
-                            parts_by_num[inf[1]] = {"msg_id": int(m.id), "size": sz}
+                            found_by_mid[int(m.id)] = {"part": inf[1], "size": sz, "caption": cap}
                 return
             except Exception as exc:
                 fw_s = _v_extract_flood_seconds(exc)
@@ -2653,30 +2660,68 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
                 logger.warning(f"[VideoAddon] Split gather failed for {chat_id} near #{seed_msg.id}: {exc}")
                 return
 
-    seed_id = int(seed_msg.id)
+    def _segment_runs():
+        runs = []
+        cur = {}  # part_num -> {"msg_id": mid, "size": sz, "caption": cap}
+        for mid in sorted(found_by_mid.keys()):
+            rec = found_by_mid[mid]
+            pnum, sz = rec["part"], rec["size"]
+            start_new = False
+            if cur:
+                if pnum == 1 and 1 in cur:
+                    start_new = True
+                elif pnum in cur:
+                    max_p = max(cur.keys())
+                    prev_was_tail = (1 in cur and max_p >= 2 and cur[max_p]["size"] < int(cur[1]["size"] * 0.95))
+                    if pnum < max_p or prev_was_tail:
+                        start_new = True
+            if start_new:
+                runs.append(cur)
+                cur = {}
+            cur[pnum] = {"msg_id": mid, "size": sz, "caption": rec["caption"]}
+        if cur:
+            runs.append(cur)
+        for r_idx, r in enumerate(runs):
+            if any(v["msg_id"] == seed_id for v in r.values()):
+                return runs, r_idx, r
+        return runs, -1, {}
+
     win_start = max(1, seed_id - _V_SPLIT_SCAN_WINDOW)
     win_end = seed_id + _V_SPLIT_SCAN_WINDOW
     await _scan_ids(list(range(win_start, win_end + 1)))
 
-    # Extend backward if seed landed deep inside a multi-part upload
-    for _ in range(4):
-        if not parts_by_num or min(parts_by_num.keys()) == 1 or win_start <= 1 or VIDEO_STATE["stop_requested"]:
+    # Extend backward ONLY if our run hasn't reached part 1 and no earlier run already precedes it
+    for _ in range(6):
+        if VIDEO_STATE["stop_requested"] or win_start <= 1:
+            break
+        runs, r_idx, cur_run = _segment_runs()
+        if not cur_run or 1 in cur_run or r_idx > 0:
             break
         prev_end = win_start - 1
         win_start = max(1, prev_end - _V_SPLIT_SCAN_WINDOW + 1)
+        before_n = len(found_by_mid)
         await _scan_ids(list(range(win_start, prev_end + 1)))
-
-    # Extend forward for large 4K / multi-part splits
-    for _ in range(8):
-        if not parts_by_num or VIDEO_STATE["stop_requested"]:
+        if len(found_by_mid) == before_n:
             break
-        max_mid = max(p["msg_id"] for p in parts_by_num.values())
-        if max_mid < win_end - 2 or len(parts_by_num) >= 100:
+
+    # Extend forward ONLY if our run is the last run in window and touches the right edge
+    for _ in range(8):
+        if VIDEO_STATE["stop_requested"]:
+            break
+        runs, r_idx, cur_run = _segment_runs()
+        if not cur_run or r_idx < len(runs) - 1 or len(cur_run) >= 100:
+            break
+        max_mid = max(p["msg_id"] for p in cur_run.values())
+        if max_mid < win_end - 2:
             break
         nxt_start = win_end + 1
         win_end = nxt_start + _V_SPLIT_SCAN_WINDOW - 1
+        before_n = len(found_by_mid)
         await _scan_ids(list(range(nxt_start, win_end + 1)))
+        if len(found_by_mid) == before_n:
+            break
 
+    _, _, parts_by_num = _segment_runs()
     if len(parts_by_num) < 2:
         logger.debug(f"[VideoAddon] Split '{stripped_name}' has only {len(parts_by_num)} part(s) so far.")
         return None, 0, stripped_name, is_zip
@@ -2684,6 +2729,10 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
     if nums != list(range(1, len(nums) + 1)):
         logger.warning(f"[VideoAddon] Incomplete split '{stripped_name}' in {chat_id}: found parts {nums}")
         return None, 0, stripped_name, is_zip
+
+    if isinstance(meta_out, dict):
+        caps = [parts_by_num[n]["caption"].strip() for n in nums if parts_by_num[n].get("caption", "").strip()]
+        meta_out["caption"] = "\n".join(dict.fromkeys(caps))
 
     parts_map = []
     cum = 0
@@ -2694,7 +2743,6 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
         _video_store().add_video_msg_ref(int(chat_id), p["msg_id"], "split")
         cum += sz
     return parts_map, cum, stripped_name, is_zip
-
 
 # --- Zip64-Aware STORED Entry Resolver ---
 def _v_u16(b, o): return int.from_bytes(b[o:o + 2], "little")
@@ -3419,7 +3467,10 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
     if sp and not sp[3]:
         if client is None:
             return None
-        stitched, stitched_sz, stripped_fn, _ = await _v_gather_split_parts_window(client, chat_id, msg, raw_fname, caption)
+        split_meta = {}
+        stitched, stitched_sz, stripped_fn, _ = await _v_gather_split_parts_window(
+            client, chat_id, msg, raw_fname, caption, meta_out=split_meta
+        )
         if not stitched:
             return None
         parts_map = stitched
@@ -3427,6 +3478,8 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         is_split_video = True
         anchor_msg_id = int(stitched[0]["msg_id"])
         file_name = stripped_fn
+        if split_meta.get("caption") and split_meta["caption"] not in caption:
+            caption = f"{split_meta['caption']}\n{caption}".strip()
     else:
         file_name = raw_fname
 
@@ -3757,11 +3810,14 @@ def _v_plan_zip_entries(
                 if parsed.get("year") is None and parsed_zip.get("year") is not None:
                     parsed["year"] = parsed_zip["year"]
 
-            eff_season = inner_s or parsed_fn.get("season") or zip_season or parsed_zip.get("season") or 1
-            eff_ep = inner_e1 if inner_e1 is not None else (parsed_fn.get("episode") or (idx + 1))
+            cap_s, cap_e1, cap_e2 = (None, None, None)
+            if inner_e1 is None and n_files == 1 and caption:
+                cap_s, cap_e1, cap_e2 = _v_extract_inner_se(caption, is_multi_pack=False)
+            eff_season = inner_s or cap_s or parsed_fn.get("season") or zip_season or parsed_zip.get("season") or 1
+            eff_ep = inner_e1 if inner_e1 is not None else (cap_e1 if cap_e1 is not None else (parsed_fn.get("episode") or (idx + 1)))
             parsed["season"] = eff_season
             parsed["episode"] = eff_ep
-            parsed["episode_end"] = inner_e2
+            parsed["episode_end"] = inner_e2 or cap_e2
             if parsed.get("media_type") == "movie":
                 parsed["media_type"] = "series"
             parsed["is_anime_movie"] = False
@@ -3796,12 +3852,17 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
     first_size = int(getattr(doc, "file_size", 0) or 0)
 
     zip_cap = msg.caption or msg.text or ""
+    split_meta = {}
     sp = _v_parse_split_info(zip_name, zip_cap)
     if sp and sp[3]:
-        parts_map, total_zip_size, zip_name, _ = await _v_gather_split_parts_window(fallback_client, chat_id, msg, zip_name, zip_cap)
+        parts_map, total_zip_size, zip_name, _ = await _v_gather_split_parts_window(
+            fallback_client, chat_id, msg, zip_name, zip_cap, meta_out=split_meta
+        )
         if not parts_map:
             return []
         anchor_msg_id = int(parts_map[0]["msg_id"])
+        if split_meta.get("caption") and split_meta["caption"] not in zip_cap:
+            zip_cap = f"{split_meta['caption']}\n{zip_cap}".strip()
     else:
         anchor_msg_id = int(msg.id)
         parts_map = [{"msg_id": anchor_msg_id, "start": 0, "end": first_size, "size": first_size}]
@@ -3844,7 +3905,7 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
         )
         return []
 
-    caption = msg.caption or msg.text or ""
+    caption = zip_cap
     skey = source_key or _v_make_source_key(chat_id, topic_id)
     is_split = len(parts_map) > 1
     pack_kind, eff_cat, planned = _v_plan_zip_entries(
