@@ -6340,6 +6340,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
 
     # Auto-restore saved Multi-Worker pool & Google Drive addon in background (never blocks web boot)
     async def _boot_saved_network_managers():
+        if not await db.ensure_connected():
+            return
         try:
             await WORKER_POOL.init_and_boot(db=db)
         except Exception as exc:
