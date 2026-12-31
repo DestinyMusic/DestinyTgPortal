@@ -5829,6 +5829,560 @@ async def _v_nuvio_collection_handler(request):
         }),
     )
 
+
+# ------------------------------------------------------------------------------
+# Premium Disk-Cached Poster Badges (/stremio/{secret}/poster/{cid}.jpg)
+# ------------------------------------------------------------------------------
+
+_V_POSTER_CACHE_DIR = os.path.join(os.environ.get("SQLITE_CACHE_DIR", "/app/data"), "poster_cache")
+_V_POSTER_RATING_DIR = os.path.join(_V_POSTER_CACHE_DIR, "_ratings")
+_V_POSTER_SEM = asyncio.Semaphore(2 if _V_LOW_RAM else 4)
+_V_POSTER_TTL_SEC = 14 * 86400
+_V_LB_RATING_RE = re.compile(r'"ratingValue"\s*:\s*([0-9]+(?:\.[0-9]+)?)', re.I)
+_V_LB_TW_RE = re.compile(r'name="twitter:data2"\s+content="([0-9]+(?:\.[0-9]+)?)\s+out of 5"', re.I)
+_V_IMDB_AGG_RE = re.compile(r'"aggregateRating"\s*:\s*\{[^}]*"ratingValue"\s*:\s*([0-9]+(?:\.[0-9]+)?)', re.I)
+_V_IMDB_MC_RE = re.compile(r'"metascore"\s*:\s*\{\s*"score"\s*:\s*(\d{1,3})', re.I)
+_V_RT_ROW_RE = re.compile(r"<search-page-media-row\b([^>]*)>(.*?)</search-page-media-row>", re.I | re.S)
+_V_RT_SCORE_RE = re.compile(r'tomatometerscore="(\d{1,3})"', re.I)
+_V_RT_YEAR_RE = re.compile(r'(?:releaseyear|startyear)="(\d{4})"', re.I)
+_V_RT_TITLE_RE = re.compile(r'slot="title"[^>]*>\s*([^<]+?)\s*<', re.I | re.S)
+_V_RT_HREF_RE = re.compile(r'href="(https?://www\.rottentomatoes\.com/(?:m|tv)/[^"]+)"', re.I)
+_V_TMDB_PCT_RE = re.compile(r'data-percent="(\d{1,3})(?:\.\d+)?"', re.I)
+_V_BROWSER_HDRS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _v_poster_safe_key(cid: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "_", str(cid or "").strip())[:48]
+    h = hashlib.md5(str(cid or "").encode("utf-8")).hexdigest()[:8]
+    return f"{clean}_{h}"
+
+
+async def _v_fetch_multi_ratings(
+    imdb_id: str, tmdb_id, is_movie: bool, local_items: list, title: str = "", year=None
+) -> dict:
+    """
+    100% zero-key public multi-rating fetcher (IMDb, Letterboxd, Rotten Tomatoes, TMDB, Metacritic, MAL).
+    Uses optional MDBList/OMDb if configured, otherwise fetches all public sources in parallel and disk-caches for 14d.
+    """
+    cache_id = imdb_id or (f"tmdb_{'m' if is_movie else 's'}_{tmdb_id}" if tmdb_id else "")
+    r_path = os.path.join(_V_POSTER_RATING_DIR, f"{_v_poster_safe_key(cache_id)}.json") if cache_id else ""
+    if r_path and os.path.isfile(r_path) and (time.time() - os.path.getmtime(r_path)) < _V_POSTER_TTL_SEC:
+        try:
+            return await asyncio.to_thread(lambda p=r_path: json.load(open(p, "r", encoding="utf-8")))
+        except Exception:
+            pass
+
+    scores = {}
+    first = local_items[0] if local_items else {}
+    title = (title or first.get("title") or first.get("clean_title") or "").strip()
+    year = int(year or first.get("year") or 0) or None
+    mal_id = first.get("mal_id")
+
+    # Seed from already-stored local metadata
+    if first.get("rating"):
+        try:
+            rv = float(first["rating"])
+            if 0 < rv <= 10:
+                msrc = str(first.get("meta_source") or "").lower()
+                if "mal" in msrc or "anilist" in msrc:
+                    scores["mal"] = f"{rv:.1f}"
+                elif "tmdb" in msrc and "cinemeta" not in msrc and "imdb" not in msrc:
+                    scores["tmdb"] = f"{round(rv * 10)}%"
+                else:
+                    scores["imdb"] = f"{rv:.1f}"
+        except Exception:
+            pass
+
+    cfg = VIDEO_STATE.get("config") or {}
+    sess = await _video_http()
+    mdblist_key = (cfg.get("mdblist_api_key") or os.environ.get("MDBLIST_API_KEY") or "").strip()
+
+    # 1. Optional single-call MDBList accelerator if user ever sets MDBLIST_API_KEY
+    if mdblist_key and imdb_id and imdb_id.startswith("tt"):
+        kind = "movie" if is_movie else "show"
+        try:
+            async with sess.get(
+                f"https://api.mdblist.com/imdb/{kind}/{imdb_id}",
+                params={"apikey": mdblist_key},
+                timeout=aiohttp.ClientTimeout(total=4),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    for r in (data.get("ratings") or []):
+                        src = str(r.get("source") or "").lower()
+                        val = r.get("value")
+                        if val is None or val == 0:
+                            continue
+                        try:
+                            fv = float(val)
+                        except Exception:
+                            continue
+                        if src == "imdb" and fv > 0:
+                            scores["imdb"] = f"{fv:.1f}"
+                        elif src == "letterboxd" and fv > 0:
+                            scores["letterboxd"] = f"{fv:.1f}"
+                        elif src == "tomatoes" and fv > 0:
+                            scores["rt"] = f"{int(round(fv))}%"
+                        elif src == "tmdb" and fv > 0:
+                            scores["tmdb"] = f"{int(round(fv if fv > 10 else fv * 10))}%"
+                        elif src == "metacritic" and fv > 0:
+                            scores["metacritic"] = f"{int(round(fv))}"
+                        elif src == "mal" and fv > 0:
+                            scores["mal"] = f"{fv:.1f}"
+        except Exception:
+            pass
+
+    # 2. Zero-key parallel public fetchers (Cinemeta, IMDb+Metacritic, Letterboxd, Rotten Tomatoes, TMDB, Jikan MAL)
+    tasks = {}
+
+    async def _get_cinemeta():
+        det = await _cinemeta_detail(imdb_id, is_movie=is_movie)
+        out = {}
+        if det:
+            if det.get("imdbRating"):
+                try:
+                    out["imdb"] = f"{float(det['imdbRating']):.1f}"
+                except Exception:
+                    pass
+            if not title and det.get("name"):
+                out["_title"] = str(det["name"]).strip()
+            if not year:
+                yr_c = _v_year_from_str(det.get("releaseInfo") or det.get("year") or "")
+                if yr_c:
+                    out["_year"] = yr_c
+        return out
+
+    async def _get_imdb_and_mc():
+        out = {}
+        try:
+            async with sess.get(
+                f"https://www.imdb.com/title/{imdb_id}/",
+                headers=_V_BROWSER_HDRS,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=4.5),
+            ) as resp:
+                if resp.status == 200:
+                    txt = await resp.text(errors="ignore")
+                    m_im = _V_IMDB_AGG_RE.search(txt[:65000])
+                    if m_im:
+                        v = float(m_im.group(1))
+                        if 0 < v <= 10:
+                            out["imdb"] = f"{v:.1f}"
+                    m_mc = _V_IMDB_MC_RE.search(txt)
+                    if m_mc:
+                        mc_v = int(m_mc.group(1))
+                        if 1 <= mc_v <= 100:
+                            out["metacritic"] = str(mc_v)
+        except Exception:
+            pass
+        return out
+
+    async def _get_letterboxd():
+        try:
+            async with sess.get(
+                f"https://letterboxd.com/imdb/{imdb_id}/",
+                headers=_V_BROWSER_HDRS,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=4.5),
+            ) as resp:
+                if resp.status == 200:
+                    txt = await resp.text(errors="ignore")
+                    head = txt[:30000]
+                    m = _V_LB_TW_RE.search(head) or _V_LB_RATING_RE.search(head)
+                    if m:
+                        val = float(m.group(1))
+                        if 0.5 <= val <= 5.0:
+                            return f"{val:.1f}"
+        except Exception:
+            pass
+        return None
+
+    async def _get_rotten_tomatoes(q_title: str, q_year):
+        if not q_title:
+            return None
+        want_seg = "/m/" if is_movie else "/tv/"
+        try:
+            async with sess.get(
+                "https://www.rottentomatoes.com/search",
+                params={"search": q_title},
+                headers=_V_BROWSER_HDRS,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=4.5),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                txt = await resp.text(errors="ignore")
+                best_sc, best_score = 0.0, None
+                for m in _V_RT_ROW_RE.finditer(txt):
+                    attrs, body = m.group(1), m.group(2)
+                    sm = _V_RT_SCORE_RE.search(attrs)
+                    if not sm:
+                        continue
+                    href_m = _V_RT_HREF_RE.search(body)
+                    if href_m and want_seg not in href_m.group(1):
+                        continue
+                    tm = _V_RT_TITLE_RE.search(body)
+                    if not tm:
+                        continue
+                    r_title = _html.unescape(tm.group(1)).strip()
+                    ym = _V_RT_YEAR_RE.search(attrs)
+                    r_year = int(ym.group(1)) if ym else 0
+                    if q_year and r_year and abs(int(q_year) - r_year) > (1 if is_movie else 2):
+                        continue
+                    sim = _v_title_similarity(q_title, r_title)
+                    if sim < 0.78:
+                        continue
+                    bonus = 0.15 if (q_year and r_year == int(q_year)) else 0.0
+                    if sim + bonus > best_sc:
+                        pct = int(sm.group(1))
+                        if 1 <= pct <= 100:
+                            best_sc = sim + bonus
+                            best_score = f"{pct}%"
+                return best_score
+        except Exception:
+            return None
+
+    async def _get_tmdb():
+        tid = tmdb_id
+        ep = "movie" if is_movie else "tv"
+        if cfg.get("tmdb_api_key") or os.environ.get("TMDB_API_KEY"):
+            if not tid and imdb_id:
+                f = await _tmdb_get(f"/find/{imdb_id}", {"external_source": "imdb_id"}) or {}
+                hits = f.get("movie_results" if is_movie else "tv_results") or []
+                if hits and hits[0].get("vote_average"):
+                    return f"{round(float(hits[0]['vote_average']) * 10)}%"
+                return None
+            if tid:
+                det = await _tmdb_get(f"/{ep}/{tid}") or {}
+                if det.get("vote_average"):
+                    return f"{round(float(det['vote_average']) * 10)}%"
+            return None
+        # Zero-key fallback via public TMDB page if tmdb_id is known
+        if tid:
+            try:
+                async with sess.get(
+                    f"https://www.themoviedb.org/{ep}/{tid}",
+                    headers=_V_BROWSER_HDRS,
+                    timeout=aiohttp.ClientTimeout(total=4),
+                ) as resp:
+                    if resp.status == 200:
+                        m = _V_TMDB_PCT_RE.search((await resp.text(errors="ignore"))[:60000])
+                        if m and 1 <= int(m.group(1)) <= 100:
+                            return f"{int(m.group(1))}%"
+            except Exception:
+                pass
+        return None
+
+    async def _get_mal():
+        try:
+            async with sess.get(
+                f"https://api.jikan.moe/v4/anime/{int(mal_id)}",
+                timeout=aiohttp.ClientTimeout(total=4),
+            ) as resp:
+                if resp.status == 200:
+                    sc = ((await resp.json()).get("data") or {}).get("score")
+                    if sc and float(sc) > 0:
+                        return f"{float(sc):.1f}"
+        except Exception:
+            pass
+        return None
+
+    # If title is missing (e.g., HTTP Index item not in SQLite), pull Cinemeta first so RT gets the title
+    if imdb_id and imdb_id.startswith("tt") and not title:
+        cm_seed = await _get_cinemeta()
+        title = cm_seed.pop("_title", "") or title
+        year = cm_seed.pop("_year", None) or year
+        for k, v in cm_seed.items():
+            scores.setdefault(k, v)
+
+    if imdb_id and imdb_id.startswith("tt"):
+        if "imdb" not in scores:
+            tasks["cinemeta"] = _get_cinemeta()
+        if "imdb" not in scores or "metacritic" not in scores:
+            tasks["imdb_mc"] = _get_imdb_and_mc()
+        if is_movie and "letterboxd" not in scores:
+            tasks["letterboxd"] = _get_letterboxd()
+    if title and "rt" not in scores:
+        tasks["rt"] = _get_rotten_tomatoes(title, year)
+    if "tmdb" not in scores:
+        tasks["tmdb"] = _get_tmdb()
+    if mal_id and "mal" not in scores:
+        tasks["mal"] = _get_mal()
+
+    if tasks:
+        keys = list(tasks.keys())
+        vals = await asyncio.gather(*(tasks[k] for k in keys), return_exceptions=True)
+        for k, v in zip(keys, vals):
+            if isinstance(v, Exception) or not v:
+                continue
+            if isinstance(v, dict):
+                for ok, ov in v.items():
+                    if not ok.startswith("_"):
+                        scores.setdefault(ok, ov)
+            else:
+                scores.setdefault(k, v)
+
+    if r_path and scores:
+        try:
+            os.makedirs(_V_POSTER_RATING_DIR, exist_ok=True)
+            await asyncio.to_thread(lambda p=r_path, s=scores: json.dump(s, open(p, "w", encoding="utf-8")))
+        except Exception:
+            pass
+    return scores
+
+def _v_extract_poster_tech_badges(items: list) -> tuple:
+    """Returns (top_left_pills, source_pill) from the highest-quality indexed streams for this title."""
+    if not items:
+        return [], ("HTTP", (167, 139, 250))
+
+    best = max(items, key=lambda it: (_video_quality_rank(it), int(it.get("sizeBytes") or 0)))
+    pills = []
+
+    res = str(best.get("resolution") or "").upper()
+    if res == "2160P":
+        pills.append(("4K", (245, 197, 24)))
+    elif res == "1440P":
+        pills.append(("2K", (96, 165, 250)))
+    elif res == "1080P":
+        pills.append(("1080p", (56, 189, 248)))
+
+    hdr_s = str(best.get("hdr") or "").upper()
+    if "DV" in hdr_s:
+        pills.append(("DV", (192, 132, 252)))
+    elif "HDR10+" in hdr_s:
+        pills.append(("HDR10+", (251, 146, 60)))
+    elif "HDR" in hdr_s:
+        pills.append(("HDR", (251, 146, 60)))
+
+    audio_s = str(best.get("audio") or "").upper()
+    rip_s = str(best.get("rip") or "").upper()
+    if "ATMOS" in audio_s:
+        pills.append(("ATMOS", (56, 189, 248)))
+    elif "REMUX" in rip_s:
+        pills.append(("REMUX", (52, 211, 153)))
+
+    has_gd = any(it.get("provider") == "gdrive" for it in items)
+    has_tg = any(it.get("provider") != "gdrive" for it in items)
+    if has_tg and has_gd:
+        src_pill = ("TG+GD", (52, 211, 153))
+    elif has_gd:
+        src_pill = ("GD", (52, 168, 83))
+    else:
+        src_pill = ("TG", (42, 171, 238))
+    return pills[:3], src_pill
+
+
+def _v_render_badged_poster_sync(raw_poster: bytes, scores: dict, tech_pills: list, src_pill: tuple) -> bytes:
+    """Renders a premium 500x750 RPDB/Posters+ style poster with top tech pills & bottom multi-rating dock."""
+    from PIL import ImageOps
+
+    W, H = 500, 750
+    resamp = getattr(Image, "Resampling", Image).LANCZOS
+    base_img = ImageOps.fit(Image.open(io.BytesIO(raw_poster)).convert("RGB"), (W, H), method=resamp)
+    ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(ov)
+
+    # 1. Subtle top shadow for legibility of top pills
+    for y in range(68):
+        a = int(135 * ((1.0 - y / 68.0) ** 1.6))
+        if a > 3:
+            d.line([(0, y), (W, y)], fill=(6, 8, 14, a))
+
+    # 2. Top-left Quality / HDR / Atmos glass pills
+    f_pill = _v_load_bold_font(15)
+    px, py = 12, 12
+    for lbl, col in tech_pills:
+        bb = d.textbbox((0, 0), lbl, font=f_pill)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        pw, ph = tw + 18, 28
+        d.rounded_rectangle((px, py, px + pw, py + ph), radius=8, fill=(10, 12, 18, 210), outline=(*col, 230), width=2)
+        d.text((px + 9 - bb[0], py + (ph - th) // 2 - bb[1]), lbl, font=f_pill, fill=(255, 255, 255, 255))
+        px += pw + 6
+
+    # 3. Top-right Source pill (TG / GD / TG+GD / HTTP)
+    if src_pill:
+        slbl, scol = src_pill
+        bb = d.textbbox((0, 0), slbl, font=f_pill)
+        tw, th = bb[2] - bb[0], bb[3] - bb[1]
+        pw, ph = tw + 26, 28
+        sx = W - 12 - pw
+        d.rounded_rectangle((sx, py, sx + pw, py + ph), radius=8, fill=(10, 12, 18, 210), outline=(*scol, 220), width=2)
+        d.ellipse((sx + 8, py + 10, sx + 16, py + 18), fill=(*scol, 255))
+        d.text((sx + 20 - bb[0], py + (ph - th) // 2 - bb[1]), slbl, font=f_pill, fill=(255, 255, 255, 255))
+
+    # 4. Bottom frosted multi-rating dock (up to 4 scores; MAL leads on Anime, IMDb/LB/RT/TMDB on Movies & TV)
+    order = ["mal", "imdb", "tmdb", "rt", "letterboxd", "metacritic"] if scores.get("mal") else ["imdb", "letterboxd", "rt", "tmdb", "metacritic", "mal"]
+    active = [(k, scores[k]) for k in order if scores.get(k)][:4]
+
+    if active:
+        # Smooth cinematic gradient fade along bottom 160px
+        grad_top = H - 165
+        for y in range(grad_top, H):
+            t = (y - grad_top) / 165.0
+            a = int(242 * (t ** 1.45))
+            d.line([(0, y), (W, y)], fill=(7, 9, 15, a))
+
+        pad_x, gap = 12, 8
+        n = len(active)
+        card_w = min(132, (W - 2 * pad_x - (n - 1) * gap) // n)
+        total_w = n * card_w + (n - 1) * gap
+        start_x = (W - total_w) // 2
+        card_h = 64
+        cy0 = H - card_h - 12
+
+        f_tag = _v_load_bold_font(12)
+        f_val = _v_load_bold_font(22)
+
+        for idx, (rk, rval) in enumerate(active):
+            cx0 = start_x + idx * (card_w + gap)
+            cx1 = cx0 + card_w
+            cy1 = cy0 + card_h
+            mid_x = (cx0 + cx1) // 2
+
+            # Accent border color per platform
+            if rk == "imdb":
+                acc = (245, 197, 24)
+            elif rk == "letterboxd":
+                acc = (0, 224, 84)
+            elif rk == "rt":
+                try:
+                    rt_n = int(re.sub(r"\D", "", str(rval)) or 0)
+                except Exception:
+                    rt_n = 75
+                acc = (250, 50, 10) if rt_n >= 60 else (101, 163, 13)
+            elif rk == "tmdb":
+                acc = (1, 180, 228)
+            elif rk == "metacritic":
+                try:
+                    mc_n = int(re.sub(r"\D", "", str(rval)) or 0)
+                except Exception:
+                    mc_n = 65
+                acc = (102, 204, 51) if mc_n >= 61 else ((255, 204, 51) if mc_n >= 40 else (255, 59, 48))
+            else:
+                acc = (46, 81, 162)
+
+            # Dark frosted rating tile
+            d.rounded_rectangle((cx0, cy0, cx1, cy1), radius=12, fill=(16, 20, 30, 232), outline=(*acc, 185), width=2)
+
+            # Top brand header inside tile
+            if rk == "letterboxd":
+                # Iconic 3-dot Letterboxd emblem (orange, green, blue)
+                dr_r = 7
+                dot_y = cy0 + 17
+                d.ellipse((mid_x - 20 - dr_r, dot_y - dr_r, mid_x - 20 + dr_r, dot_y + dr_r), fill=(255, 128, 0, 255))
+                d.ellipse((mid_x - dr_r, dot_y - dr_r, mid_x + dr_r, dot_y + dr_r), fill=(0, 224, 84, 255))
+                d.ellipse((mid_x + 20 - dr_r, dot_y - dr_r, mid_x + 20 + dr_r, dot_y + dr_r), fill=(64, 188, 244, 255))
+            elif rk == "rt":
+                # Red fresh tomato / green splat icon + RT pill
+                d.ellipse((mid_x - 22, cy0 + 10, mid_x - 8, cy0 + 24), fill=(*acc, 255))
+                d.rectangle((mid_x - 16, cy0 + 7, mid_x - 14, cy0 + 11), fill=(74, 222, 128, 255))
+                bb_t = d.textbbox((0, 0), "RT", font=f_tag)
+                d.text((mid_x - 3 - bb_t[0], cy0 + 10 - bb_t[1]), "RT", font=f_tag, fill=(255, 255, 255, 240))
+            else:
+                tag_txt = {"imdb": "IMDb", "tmdb": "TMDB", "metacritic": "META", "mal": "MAL"}.get(rk, rk.upper())
+                fg_c = (10, 10, 12, 255) if rk in ("imdb", "tmdb", "metacritic") else (255, 255, 255, 255)
+                bb_t = d.textbbox((0, 0), tag_txt, font=f_tag)
+                tw_t, th_t = bb_t[2] - bb_t[0], bb_t[3] - bb_t[1]
+                bw_t = tw_t + 14
+                d.rounded_rectangle((mid_x - bw_t // 2, cy0 + 8, mid_x + bw_t // 2, cy0 + 26), radius=5, fill=(*acc, 255))
+                d.text((mid_x - tw_t // 2 - bb_t[0], cy0 + 17 - th_t // 2 - bb_t[1]), tag_txt, font=f_tag, fill=fg_c)
+
+            # Bottom crisp white score value
+            val_s = str(rval)
+            bb_v = d.textbbox((0, 0), val_s, font=f_val)
+            tw_v, th_v = bb_v[2] - bb_v[0], bb_v[3] - bb_v[1]
+            d.text((mid_x - tw_v // 2 - bb_v[0], cy0 + 44 - th_v // 2 - bb_v[1]), val_s, font=f_val, fill=(255, 255, 255, 255))
+
+    out = Image.alpha_composite(base_img.convert("RGBA"), ov).convert("RGB")
+    buf = io.BytesIO()
+    out.save(buf, format="JPEG", quality=88, optimize=True)
+    return buf.getvalue()
+
+
+async def _v_poster_handler(request):
+    if not _video_check_secret(request):
+        return web.Response(status=401, text="Unauthorized", headers=_v_cors_headers())
+    raw_cid = unquote(str(request.match_info.get("cid") or "")).strip()
+    if not raw_cid:
+        return web.Response(status=404, text="Not found", headers=_v_cors_headers())
+
+    lookup_id = _v_normalize_lookup_id(raw_cid)
+    req_type = str(request.query.get("t") or "").strip().lower()
+    src_fallback = str(request.query.get("src") or "").strip()
+
+    items = await asyncio.to_thread(_video_store().find_videos_by_canonical, lookup_id)
+    first = next((i for i in items if i.get("poster")), items[0] if items else {})
+    poster_url = first.get("poster") or (src_fallback if src_fallback.startswith(("http://", "https://")) else "")
+    imdb_id = str(first.get("imdb_id") or (lookup_id if lookup_id.startswith("tt") else "")).lower()
+    tmdb_id = first.get("tmdb_id")
+    is_movie = (req_type == "movie") if req_type in ("movie", "series") else (
+        (first.get("media_type") == "movie") or bool(first.get("is_anime_movie")) if first else True
+    )
+
+    if not poster_url and imdb_id.startswith("tt"):
+        det = await _cinemeta_detail(imdb_id, is_movie=is_movie)
+        if det and det.get("poster"):
+            poster_url = det["poster"]
+    if not poster_url:
+        return web.Response(status=404, text="Poster not found", headers=_v_cors_headers())
+
+    tech_pills, src_pill = _v_extract_poster_tech_badges(items)
+    sig_str = f"{lookup_id}|{'m' if is_movie else 's'}|{tech_pills}|{src_pill}"
+    c_path = os.path.join(_V_POSTER_CACHE_DIR, f"{_v_poster_safe_key(sig_str)}.jpg")
+
+    if request.query.get("regen") != "1" and os.path.isfile(c_path) and (time.time() - os.path.getmtime(c_path)) < _V_POSTER_TTL_SEC:
+        data = await asyncio.to_thread(lambda p=c_path: open(p, "rb").read())
+        return web.Response(
+            body=data,
+            content_type="image/jpeg",
+            headers=_v_cors_headers({"Cache-Control": "public, max-age=604800"}),
+        )
+
+    async with _V_POSTER_SEM:
+        if request.query.get("regen") != "1" and os.path.isfile(c_path) and (time.time() - os.path.getmtime(c_path)) < _V_POSTER_TTL_SEC:
+            data = await asyncio.to_thread(lambda p=c_path: open(p, "rb").read())
+            return web.Response(body=data, content_type="image/jpeg", headers=_v_cors_headers({"Cache-Control": "public, max-age=604800"}))
+
+        sess = await _video_http()
+        raw_poster = None
+        try:
+            async with sess.get(poster_url, timeout=aiohttp.ClientTimeout(total=6)) as resp:
+                if resp.status == 200:
+                    raw_poster = await resp.read()
+        except Exception:
+            raw_poster = None
+
+        if not raw_poster:
+            return web.Response(status=302, headers=_v_cors_headers({"Location": poster_url}))
+
+        p_title = str(first.get("title") or first.get("clean_title") or "").strip()
+        p_year = first.get("year")
+        scores = await _v_fetch_multi_ratings(
+            imdb_id, tmdb_id, is_movie=is_movie, local_items=items, title=p_title, year=p_year
+        )
+        try:
+            out_bytes = await asyncio.to_thread(_v_render_badged_poster_sync, raw_poster, scores, tech_pills, src_pill)
+        except Exception:
+            return web.Response(status=302, headers=_v_cors_headers({"Location": poster_url}))
+
+        try:
+            os.makedirs(_V_POSTER_CACHE_DIR, exist_ok=True)
+            await asyncio.to_thread(lambda p=c_path, b=out_bytes: open(p, "wb").write(b))
+        except Exception:
+            pass
+        gc.collect()
+
+    return web.Response(
+        body=out_bytes,
+        content_type="image/jpeg",
+        headers=_v_cors_headers({"Cache-Control": "public, max-age=604800"}),
+    )
+
+
 def _v_group_catalog_entries(cat_id: str):
     gd_cfg = (globals().get("GDRIVE_STATE") or {}).get("config") or {}
     gd_en = bool(gd_cfg.get("enabled", True))
@@ -5970,9 +6524,20 @@ async def _v_catalog_handler(request):
             })
         return web.json_response({"metas": hub_metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
 
+    base = _video_base_url(request)
+    raw_posters = request.query.get("raw_posters") == "1"
+
     if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas_async" in globals():
         req_t = "movie" if cat_id == "httpidx_movies" else "series"
         metas = await http_index_catalog_metas_async(req_t, search_q=search_q, skip=skip, limit=40)
+        if not raw_posters:
+            wrapped = []
+            for m in metas:
+                mc = dict(m)
+                if mc.get("poster") and mc.get("id"):
+                    mc["poster"] = f"{base}/poster/{quote(str(mc['id']), safe='')}.jpg?t={req_t}&src={quote(str(mc['poster']), safe='')}"
+                wrapped.append(mc)
+            metas = wrapped
         resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
         resp.enable_compression()
         return resp
@@ -5989,7 +6554,12 @@ async def _v_catalog_handler(request):
     else:
         entries = sorted(entries, key=lambda x: (0 if x.get("poster") else 1, -x["_added"]))
     page = entries[skip:skip + 60]
-    metas = [{k: v for k, v in e.items() if not k.startswith("_") and v is not None} for e in page]
+    metas = []
+    for e in page:
+        m = {k: v for k, v in e.items() if not k.startswith("_") and v is not None}
+        if not raw_posters and m.get("poster") and m.get("id"):
+            m["poster"] = f"{base}/poster/{quote(str(m['id']), safe='')}.jpg?t={m.get('type', 'movie')}"
+        metas.append(m)
     resp = web.json_response({"metas": metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=120"}))
     resp.enable_compression()
     return resp
@@ -6042,13 +6612,15 @@ async def _v_meta_handler(request):
     if not items:
         return web.json_response({"meta": {}}, headers=_v_cors_headers())
 
+    base = _video_base_url(request)
     first = next((i for i in items if i.get("poster")), items[0])
     imdb_l = str(first.get("imdb_id") or "").lower()
+    badged_poster = f"{base}/poster/{quote(str(lookup_id), safe='')}.jpg?t={req_type}" if first.get("poster") else None
     meta_obj = {
         "id": raw_id,
         "type": req_type,
         "name": first.get("title") or first.get("clean_title") or "Untitled",
-        "poster": first.get("poster"),
+        "poster": badged_poster,
         "logo": f"https://images.metahub.space/logo/medium/{imdb_l}/img" if imdb_l.startswith("tt") else None,
         "background": first.get("background") or first.get("poster"),
         "description": first.get("description") or f"Streamed from Telegram ({first.get('sourceFolder', 'Cinema')})",
@@ -7827,6 +8399,7 @@ def register_video_addon_routes(app_web):
     app_web.router.add_get("/stremio/{secret}/subtitles/{type}/{id:.+}.json", _v_subtitles_handler)
     app_web.router.add_get("/stremio/{secret}/sub/{sub_id}/{fname:.*}", _v_sub_file_handler)
     app_web.router.add_get("/stremio/{secret}/art/{fid}", _v_nuvio_art_handler)
+    app_web.router.add_get("/stremio/{secret}/poster/{cid:.+}.jpg", _v_poster_handler)
     app_web.router.add_get("/stremio/{secret}/nuvio-collection.json", _v_nuvio_collection_handler)
 
     # Direct Video Streaming & M3U
