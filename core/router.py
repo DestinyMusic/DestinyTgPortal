@@ -1,8 +1,57 @@
 # ==============================================================================
 # --- 2. MESSAGE FETCHER & VALIDATOR ---
 # ==============================================================================
-import os 
+import ctypes
+import os
+import time
 from pyrogram.errors import FloodWait
+
+_ROUTER_WARMED_PEERS = {}   # (id(client), str(chat_id)) -> monotonic expiry
+_ROUTER_WARM_TTL = 600.0
+try:
+    _ROUTER_LIBC = ctypes.CDLL("libc.so.6")
+except Exception:
+    _ROUTER_LIBC = None
+
+
+def _router_low_prio():
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+
+
+def _router_trim_heap():
+    try:
+        gc.collect()
+        if _ROUTER_LIBC is not None:
+            _ROUTER_LIBC.malloc_trim(0)
+    except Exception:
+        pass
+
+
+async def _warm_peer_once(client, chat_id):
+    if not client or chat_id is None:
+        return
+    key = (id(client), str(chat_id))
+    now = time.monotonic()
+    if _ROUTER_WARMED_PEERS.get(key, 0.0) > now:
+        return
+    from bot.utils import resolve_and_cache_peer
+    try:
+        await resolve_and_cache_peer(client, chat_id)
+        try:
+            await client.resolve_peer(chat_id)
+        except Exception:
+            await client.get_chat(chat_id)
+        if len(_ROUTER_WARMED_PEERS) > 2048:
+            for k in [k for k, exp in list(_ROUTER_WARMED_PEERS.items()) if now >= exp]:
+                _ROUTER_WARMED_PEERS.pop(k, None)
+            if len(_ROUTER_WARMED_PEERS) > 2048:
+                _ROUTER_WARMED_PEERS.clear()
+        _ROUTER_WARMED_PEERS[key] = now + _ROUTER_WARM_TTL
+    except Exception:
+        pass
 
 def _set_task_result_reason(user_id, task_uuid, reason):
     task_info = ACTIVE_PROCESSES.get(user_id, {}).get(task_uuid)
@@ -195,10 +244,14 @@ def get_dynamic_upload_client(client, acc, user_id, task_uuid, msg_index):
         return client
 
     loads = globals().get("_HYPER_WORK_LOADS") or {}
+    wz_map = globals().get("_TG_WZ_ACTIVE") or {}
 
     def _pick_least_loaded(pool):
         rr = msg_index % len(pool)
-        best_i = min(range(len(pool)), key=lambda i: (loads.get(id(pool[i]), 0), (i - rr) % len(pool)))
+        best_i = min(
+            range(len(pool)),
+            key=lambda i: (loads.get(id(pool[i]), 0) + wz_map.get(id(pool[i]), 0), loads.get(id(pool[i]), 0), (i - rr) % len(pool)),
+        )
         return pool[best_i]
 
     # 1. Count active batch tasks (Ignore Watchers)
@@ -259,19 +312,11 @@ async def _execute_unrestricted_copy(client, acc, chat_id, msgid, dest_chat_id, 
         ACTIVE_PROCESSES[user_id][task_uuid]["fetcher"] = _get_client_label(acc if acc else client)
         ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(upload_client)
 
-    from bot.utils import resolve_and_cache_peer
-    
-    # 🟢 PRE-FLIGHT CACHE WARMUP: Prevents Pyrogram from throwing PeerIdInvalid 
-    # which causes the task to mistakenly think forwards are restricted and fallback to downloading!
-    for cache_client in ([upload_client, acc] if acc else [upload_client]):
-        try:
-            await resolve_and_cache_peer(cache_client, chat_id)
-            await cache_client.get_chat(chat_id)
-        except Exception: pass
-        try:
-            await resolve_and_cache_peer(cache_client, dest_chat_id)
-            await cache_client.get_chat(dest_chat_id)
-        except Exception: pass
+    warm_clients = [upload_client, acc] if (acc and acc is not upload_client) else [upload_client]
+    await asyncio.gather(
+        *(_warm_peer_once(c, cid) for c in warm_clients for cid in (chat_id, dest_chat_id)),
+        return_exceptions=True,
+    )
 
     if msg_type == "Text":
         try:
@@ -332,7 +377,7 @@ async def _execute_unrestricted_copy(client, acc, chat_id, msgid, dest_chat_id, 
                 if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
                     ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(acc)
                     
-                owner_copy = await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.copy_message, chat_id=dest_chat_id, from_chat_id=chat_id, message_id=msgid, message_thread_id=dest_thread_id)
+                owner_copy = await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.copy_message, **copy_kwargs)
                 return bool(owner_copy)
             return False
     except FloodWait as e:
@@ -360,18 +405,11 @@ async def _execute_public_live_unrestricted_copy(client, acc, chat_id, msgid, de
         ACTIVE_PROCESSES[user_id][task_uuid]["fetcher"] = _get_client_label(acc if acc else client)
         ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(upload_client)
 
-    from bot.utils import resolve_and_cache_peer
-    
-    # 🟢 PRE-FLIGHT CACHE WARMUP: Ensures destination is cached for Worker Bots / User Session
-    for cache_client in ([upload_client, acc] if acc else [upload_client]):
-        try:
-            await resolve_and_cache_peer(cache_client, chat_id)
-            await cache_client.get_chat(chat_id)
-        except Exception: pass
-        try:
-            await resolve_and_cache_peer(cache_client, dest_chat_id)
-            await cache_client.get_chat(dest_chat_id)
-        except Exception: pass
+    warm_clients = [upload_client, acc] if (acc and acc is not upload_client) else [upload_client]
+    await asyncio.gather(
+        *(_warm_peer_once(c, cid) for c in warm_clients for cid in (chat_id, dest_chat_id)),
+        return_exceptions=True,
+    )
 
     if msg_type == "Text":
         try:
@@ -488,8 +526,13 @@ async def build_rich_caption(file_path, msg_type, msg, override_name=None, overr
             bitrate_str = "Unknown Quality"
             try:
                 cmd = ["mediainfo", "--Inform=Audio;%Format%|%BitDepth%|%BitRate/String%|%SamplingRate/String%", str(file_path)]
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                stdout, _ = await proc.communicate()
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                try:
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    stdout = b""
                 out = stdout.decode('utf-8', errors='ignore').strip().split('\n')[0] 
                 if out:
                     parts = out.split('|')
@@ -535,8 +578,13 @@ async def build_rich_caption(file_path, msg_type, msg, override_name=None, overr
             sub_lng = "None"
             try:
                 cmd = ["mediainfo", "--Inform=General;%Audio_Language_List%|%Text_Language_List%", str(file_path)]
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-                stdout, _ = await proc.communicate()
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                try:
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    stdout = b""
                 out = stdout.decode().strip().split('|')
                 if len(out) == 2:
                     a_list, s_list = out[0].strip(), out[1].strip()
@@ -576,26 +624,33 @@ async def _prepare_task_thumbnail(client, task_folder_path, user_id, task_uuid):
         else:
             import base64
             encoded = thumb_b64.split(",", 1)[-1]
-            source_path.write_bytes(base64.b64decode(encoded, validate=True))
+            await asyncio.to_thread(source_path.write_bytes, base64.b64decode(encoded, validate=True))
             downloaded = str(source_path)
         if not downloaded:
             return None
-        from PIL import Image
-        with Image.open(downloaded) as image:
-            image = image.convert("RGB")
-            for dimensions in ((320, 320), (256, 256), (160, 160)):
-                image.thumbnail(dimensions)
-                for quality in (80, 65, 50):
-                    image.save(thumb_path, format="JPEG", quality=quality, optimize=True)
-                    if thumb_path.stat().st_size <= 200_000:
+
+        def _render_thumb_sync(src_p, dst_p):
+            from PIL import Image
+            with Image.open(src_p) as image:
+                image = image.convert("RGB")
+                for dimensions in ((320, 320), (256, 256), (160, 160)):
+                    image.thumbnail(dimensions)
+                    for quality in (80, 65, 50):
+                        image.save(dst_p, format="JPEG", quality=quality, optimize=True)
+                        if dst_p.stat().st_size <= 200_000:
+                            break
+                    if dst_p.stat().st_size <= 200_000:
                         break
-                if thumb_path.stat().st_size <= 200_000:
-                    break
-        if thumb_path.stat().st_size > 200_000:
-            thumb_path.unlink(missing_ok=True)
-            return None
-        os.remove(downloaded)
-        return str(thumb_path)
+            ok = dst_p.exists() and dst_p.stat().st_size <= 200_000
+            if not ok:
+                dst_p.unlink(missing_ok=True)
+            try:
+                os.remove(src_p)
+            except OSError:
+                pass
+            return str(dst_p) if ok else None
+
+        return await asyncio.to_thread(_render_thumb_sync, downloaded, thumb_path)
     except Exception as exc:
         logger.warning(f"Custom task thumbnail could not be prepared: {exc}")
         return None
@@ -622,8 +677,13 @@ async def process_internal_metadata(file_path, cleanup_tags):
     try:
         # 1. Probe the file for existing tags
         cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(file_path)]
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-        stdout, _ = await proc.communicate()
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return
         if not stdout: return
         
         info = json.loads(stdout)
@@ -632,7 +692,7 @@ async def process_internal_metadata(file_path, cleanup_tags):
         needs_change = False
         
         # --- PREPARE COMMANDS FOR BOTH ENGINES ---
-        ffmpeg_args = ["ffmpeg", "-y", "-i", str(file_path), "-map", "0", "-c", "copy", "-map_metadata", "0"]
+        ffmpeg_args = ["ffmpeg", "-y", "-threads", "1", "-i", str(file_path), "-map", "0", "-c", "copy", "-map_metadata", "0"]
         mkvprop_args = ["mkvpropedit", str(file_path)]
 
         mkv_global_edits = []
@@ -712,7 +772,10 @@ async def process_internal_metadata(file_path, cleanup_tags):
 
         if is_mkv:
             try:
-                proc_mkv = await asyncio.create_subprocess_exec(*mkvprop_args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                proc_mkv = await asyncio.create_subprocess_exec(
+                    *mkvprop_args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                    preexec_fn=_router_low_prio,
+                )
                 await proc_mkv.communicate()
                 if proc_mkv.returncode == 0:
                     mkvprop_success = True
@@ -723,7 +786,10 @@ async def process_internal_metadata(file_path, cleanup_tags):
             temp_out = str(file_path) + ".tmp" + Path(file_path).suffix
             ffmpeg_args.append(str(temp_out))
             
-            proc_ff = await asyncio.create_subprocess_exec(*ffmpeg_args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            proc_ff = await asyncio.create_subprocess_exec(
+                *ffmpeg_args, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                preexec_fn=_router_low_prio,
+            )
             await proc_ff.communicate()
             
             if proc_ff.returncode == 0 and os.path.exists(temp_out):
@@ -824,13 +890,14 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
         return bool((batch_temp.IS_BATCH.get(user_id) and not is_w_task) or (task_uuid and CANCEL_FLAGS.get(task_uuid)))
 
     last_error_reason = None
+    file_size = 0
     try: 
         for attempt in range(3):
             if _is_cancelled():
                 _set_task_result_reason(user_id, task_uuid, "task cancelled before file processing")
                 return False
             try:
-                msg_fresh = await fetcher.get_messages(chatid, msgid)
+                msg_fresh = msg if (attempt == 0 and msg and not getattr(msg, "empty", False)) else await fetcher.get_messages(chatid, msgid)
                 if not msg_fresh or msg_fresh.empty:
                     _set_task_result_reason(user_id, task_uuid, "source message missing or deleted")
                     return False
@@ -918,10 +985,11 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                             if ph_path and os.path.exists(ph_path): kwargs["thumb"] = ph_path
                             p_args = ["up", task_uuid]
                             
-                            if "Document" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=progress, progress_args=p_args, **kwargs)
-                            elif "Video" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_video, video=file_path, duration=v_dur, width=v_w, height=v_h, progress=progress, progress_args=p_args, **kwargs)
-                            elif "Audio" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_audio, audio=file_path, duration=a_dur, performer=a_perf, title=a_tit, progress=progress, progress_args=p_args, **kwargs)
-                            else: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=progress, progress_args=p_args, **kwargs)
+                            async with hyper_upload_lease(acc):
+                                if "Document" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=progress, progress_args=p_args, **kwargs)
+                                elif "Video" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_video, video=file_path, duration=v_dur, width=v_w, height=v_h, progress=progress, progress_args=p_args, **kwargs)
+                                elif "Audio" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_audio, audio=file_path, duration=a_dur, performer=a_perf, title=a_tit, progress=progress, progress_args=p_args, **kwargs)
+                                else: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=progress, progress_args=p_args, **kwargs)
                             
                             if sent_msg:
                                 try:
@@ -978,6 +1046,12 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
 
                         # 🟢 USE DYNAMIC CHUNK SIZE (Based on Premium)
                         parts = await split_file_python(file_path, chunk_size=split_limit)
+                        # Remove full source file immediately after split to reclaim gigabytes before upload
+                        try:
+                            if file_path and os.path.exists(file_path):
+                                await asyncio.to_thread(os.remove, file_path)
+                        except Exception:
+                            pass
                         
                         if task_uuid and f"{task_uuid}:up" in PROGRESS: del PROGRESS[f"{task_uuid}:up"]
 
@@ -989,14 +1063,19 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                                 upload_client = acc if (is_dest_dm_split and acc) else get_dynamic_upload_client(client, acc, user_id, task_uuid, index + p_idx)
                                 is_bot_part = (upload_client is not acc)
                                 
-                                # 🟢 DYNAMIC CAPTION
+                                # 🟢 DYNAMIC CAPTION (no repeated mediainfo on every split part)
                                 if msg_fresh.caption:
                                     final_cap = caption
                                 else:
                                     part_size = os.path.getsize(part)
                                     part_name = Path(part).name
-                                    part_cap = await build_rich_caption(file_path, msg_type, msg_fresh, override_name=part_name, override_size=part_size)
-                                    final_cap = part_cap if part_cap else caption
+                                    if caption and "\n\n" in caption:
+                                        meta_tail = caption.split("\n\n", 1)[1]
+                                        final_cap = f"<b>{html.escape(part_name)}</b>\n\n🗂 <code>{_pretty_bytes(part_size)}</code>" + (
+                                            meta_tail.split("</code>", 1)[1] if "</code>" in meta_tail else ""
+                                        )
+                                    else:
+                                        final_cap = f"<b>{html.escape(part_name)}</b>\n\n🗂 <code>{_pretty_bytes(part_size)}</code>"
 
                                 while True:
                                     await USER_FLOOD_LOCKS[user_id].wait_if_locked() 
@@ -1244,6 +1323,8 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
     finally:
         try:
             if 'task_folder_path' in locals() and task_folder_path.exists():
-                shutil.rmtree(task_folder_path)
-        except Exception: pass
-        gc.collect()
+                await asyncio.to_thread(shutil.rmtree, task_folder_path, True)
+        except Exception:
+            pass
+        if file_size >= 50 * 1024 * 1024:
+            _router_trim_heap()
