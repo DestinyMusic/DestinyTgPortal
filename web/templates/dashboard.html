@@ -6408,51 +6408,84 @@
                 document.getElementById('adm-cnt-editor').innerText = `🛠️ ${ed.length} Editor`;
                 document.getElementById('adm-cnt-watchers').innerText = `📡 ${ws.length} Watchers`;
 
+                const _admFmtEta = (sec) => {
+                    const s = Math.max(0, Math.floor(Number(sec) || 0));
+                    if (!s) return '';
+                    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), r = s % 60;
+                    return (h > 0 ? `${h}h ` : '') + (m > 0 ? `${m}m ` : '') + `${r}s`;
+                };
+
                 const rows = [];
                 act.forEach(t => {
-                    const ph = t.phase || 'Running';
-                    const spd = t.speed > 0 ? ` • ${formatBytesSos(t.speed)}/s` : '';
-                    const curF = t.current_file ? ` • 📄 ${_escHtml(t.current_file)}` : '';
+                    const ph = String(t.phase || 'Running');
+                    const phLow = ph.toLowerCase();
+                    const pct = Math.max(0, Math.min(100, Number(t.percent || 0)));
+                    const isUp = phLow.includes('upload');
+                    const accentCol = isUp ? '#10b981' : (phLow.includes('flood') ? '#fb7185' : (phLow.includes('copy') ? '#a78bfa' : '#38bdf8'));
+                    const barBg = isUp ? 'linear-gradient(90deg, #10b981, #34d399)' : 'linear-gradient(90deg, var(--accent), #38bdf8)';
+                    const hasBytes = Number(t.file_total || 0) > 0;
+                    const leftProg = hasBytes
+                        ? `${formatBytesSos(t.file_current)} / ${formatBytesSos(t.file_total)} (${pct.toFixed(1)}%)`
+                        : `${pct.toFixed(0)}%${t.phase_detail ? ' • ' + _escHtml(t.phase_detail) : ''}`;
+                    const rightProg = [
+                        t.speed > 0 ? `${formatBytesSos(t.speed)}/s` : '',
+                        t.eta > 0 ? `ETA ${_admFmtEta(t.eta)}` : '',
+                        t.batch_total > 0 ? `Item ${t.batch_current}/${t.batch_total}` : ''
+                    ].filter(Boolean).join(' • ');
+
                     rows.push(`
-                        <div class="task-row" style="margin-bottom: 0;">
-                            <div style="min-width: 0; flex: 1;">
-                                <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">
-                                    ${t.is_watcher ? '📡' : '📥'} ${_escHtml(t.name)}
-                                    <span class="srv-chip info">${_escHtml(ph)} ${(t.percent || 0).toFixed(0)}%${spd}</span>
+                        <div class="task-row" style="margin-bottom: 0; flex-direction: column; align-items: stretch; gap: 8px; padding: 14px; border-left-color: ${accentCol}; width: 100%; max-width: 100%; overflow: hidden;">
+                            <div style="display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; min-width: 0;">
+                                <div style="min-width: 0; flex: 1;">
+                                    <div style="font-size: 13px; font-weight: 800; color: var(--text); word-break: break-word; line-height: 1.3;">
+                                        ${t.is_watcher ? '📡' : '📥'} ${_escHtml(t.name)}
+                                    </div>
+                                    <div style="font-size: 11px; color: var(--subtext); margin-top: 3px; word-break: break-word;">
+                                        👤 ${_escHtml(t.user_name)} (<code>${t.user_id}</code>) ➔ <span style="color: var(--text);">${_escHtml(t.dest)}</span>
+                                    </div>
                                 </div>
-                                <div style="font-size: 11px; color: var(--subtext); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                                    👤 ${_escHtml(t.user_name)} (<code>${t.user_id}</code>) ➔ ${_escHtml(t.dest)}${curF}
-                                </div>
+                                <button type="button" class="task-kill" style="flex-shrink: 0; padding: 6px 11px; font-size: 11px;" onclick="adminCancelAnyTask(${t.user_id}, '${_escHtml(t.task_id)}', 'dl')">Cancel</button>
                             </div>
-                            <button type="button" class="task-kill" onclick="adminCancelAnyTask(${t.user_id}, '${_escHtml(t.task_id)}', 'dl')">Cancel DL</button>
+                            <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                                <span class="srv-chip" style="color: ${accentCol}; border-color: ${accentCol}55; background: ${accentCol}18;">${_escHtml(ph)}</span>
+                                ${t.uploader ? `<span class="srv-chip" data-no-i18n="1" style="max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">📤 ${_escHtml(t.uploader)}</span>` : ''}
+                            </div>
+                            ${t.current_file ? `<div data-no-i18n="1" style="font-size: 11px; color: #38bdf8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%;">📄 ${_escHtml(t.current_file)}</div>` : ''}
+                            <div style="background: rgba(255,255,255,0.1); border-radius: 6px; width: 100%; height: 10px; overflow: hidden;">
+                                <div style="background: ${barBg}; height: 100%; width: ${pct}%; transition: width 0.35s ease;"></div>
+                            </div>
+                            <div data-no-i18n="1" style="display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 10.5px; color: var(--subtext); font-family: 'JetBrains Mono', monospace;">
+                                <span>${leftProg}</span>
+                                <span>${rightProg}</span>
+                            </div>
                         </div>
                     `);
                 });
                 qd.forEach(q => rows.push(`
-                    <div class="task-row" style="margin-bottom: 0; border-left-color: #f59e0b;">
+                    <div class="task-row" style="margin-bottom: 0; border-left-color: #f59e0b; padding: 12px 14px; width: 100%; max-width: 100%; overflow: hidden;">
                         <div style="min-width: 0; flex: 1;">
-                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">⏳ [Q#${q.position}] ${_escHtml(q.name)}</div>
-                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(q.user_name)} (<code>${q.user_id}</code>) ➔ ${_escHtml(q.dest)}</div>
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text); word-break: break-word;">⏳ [Q#${q.position}] ${_escHtml(q.name)}</div>
+                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px; word-break: break-word;">👤 ${_escHtml(q.user_name)} (<code>${q.user_id}</code>) ➔ ${_escHtml(q.dest)}</div>
                         </div>
-                        <button type="button" class="task-kill" onclick="adminCancelAnyTask(${q.user_id}, '${_escHtml(q.task_id)}', 'dl')">Remove</button>
+                        <button type="button" class="task-kill" style="flex-shrink: 0; padding: 6px 11px; font-size: 11px;" onclick="adminCancelAnyTask(${q.user_id}, '${_escHtml(q.task_id)}', 'dl')">Remove</button>
                     </div>
                 `));
                 ed.forEach(e => rows.push(`
-                    <div class="task-row" style="margin-bottom: 0; border-left-color: #8b5cf6;">
+                    <div class="task-row" style="margin-bottom: 0; border-left-color: #8b5cf6; padding: 12px 14px; width: 100%; max-width: 100%; overflow: hidden;">
                         <div style="min-width: 0; flex: 1;">
-                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">🛠️ ${_escHtml(e.file_name)} <span class="srv-chip purple">${_escHtml(e.phase)}</span></div>
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text); word-break: break-word;">🛠️ ${_escHtml(e.file_name)} <span class="srv-chip purple">${_escHtml(e.phase)}</span></div>
                             <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(e.user_name)} (<code>${e.user_id}</code>)</div>
                         </div>
-                        <button type="button" class="task-kill" onclick="adminCancelAnyTask(${e.user_id}, '${_escHtml(e.task_id)}', 'editor')">Cancel</button>
+                        <button type="button" class="task-kill" style="flex-shrink: 0; padding: 6px 11px; font-size: 11px;" onclick="adminCancelAnyTask(${e.user_id}, '${_escHtml(e.task_id)}', 'editor')">Cancel</button>
                     </div>
                 `));
                 ws.forEach(w => rows.push(`
-                    <div class="task-row" style="margin-bottom: 0; border-left-color: #10b981;">
+                    <div class="task-row" style="margin-bottom: 0; border-left-color: #10b981; padding: 12px 14px; width: 100%; max-width: 100%; overflow: hidden;">
                         <div style="min-width: 0; flex: 1;">
-                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">📡 ${_escHtml(w.source)} ➔ ${_escHtml(w.dest)}</div>
+                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text); word-break: break-word;">📡 ${_escHtml(w.source)} ➔ ${_escHtml(w.dest)}</div>
                             <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(w.user_name)} (<code>${w.user_id}</code>) • ✅ ${w.success || 0} • ❌ ${w.failed || 0}</div>
                         </div>
-                        <button type="button" class="task-kill" onclick="adminCancelAnyWatcher(${w.user_id}, '${_escHtml(w.watcher_id)}')">Stop Watcher</button>
+                        <button type="button" class="task-kill" style="flex-shrink: 0; padding: 6px 11px; font-size: 11px;" onclick="adminCancelAnyWatcher(${w.user_id}, '${_escHtml(w.watcher_id)}')">Stop</button>
                     </div>
                 `));
 
