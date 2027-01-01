@@ -3,6 +3,7 @@
 # ==============================================================================
 import asyncio
 import base64
+from contextlib import aclosing
 import gc
 import hashlib
 import html as _hi_html
@@ -182,13 +183,24 @@ async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = 
                 if ks.lower() == "authorization":
                     has_auth = True
 
+    async def _read_capped_text(r, max_bytes: int = 16 * 1024 * 1024) -> str:
+        buf = bytearray()
+        async for ch in r.content.iter_chunked(65536):
+            need = max_bytes - len(buf)
+            if need <= 0:
+                break
+            buf.extend(ch[:need])
+            if len(buf) >= max_bytes:
+                break
+        return buf.decode("utf-8", errors="ignore")
+
     async with sess.get(
         url,
         headers=headers,
         allow_redirects=True,
         timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10),
     ) as resp:
-        body = await resp.text(errors="ignore")
+        body = await _read_capped_text(resp)
         if resp.status == 200:
             return body, str(resp.url)
         cf_mitigated = str(resp.headers.get("cf-mitigated") or "").lower()
@@ -216,7 +228,7 @@ async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = 
                     allow_redirects=True,
                     timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10),
                 ) as cresp:
-                    cbody = await cresp.text(errors="ignore")
+                    cbody = await _read_capped_text(cresp)
                     if cresp.status == 200 and ("data-entry" in cbody or "<a " in cbody):
                         return cbody, url
                     cf_mit = str(cresp.headers.get("cf-mitigated") or "").lower()
@@ -435,7 +447,12 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
         # Serve stale immediately and refresh in background so Stremio never times out
         lock_chk = _HI_ROOT_LOCKS.get(key)
         if lock_chk is None or not lock_chk.locked():
-            asyncio.create_task(_hi_get_root_index(source, rel_path, force=True))
+            async def _bg_refresh():
+                try:
+                    await _hi_get_root_index(source, rel_path, force=True)
+                except Exception:
+                    pass
+            asyncio.create_task(_bg_refresh())
         return cached
 
     lock = _HI_ROOT_LOCKS.setdefault(key, asyncio.Lock())
@@ -542,10 +559,8 @@ async def _hi_get_root_index(source: dict, rel_path: str, force: bool = False) -
             "subdirs": sub_dirs_index[:80],
         }
         _HI_ROOT_CACHE[key] = entry
-        gc.collect()
         logger.info(f"🌐 [HttpIndex] Cached {source.get('name', sid)} {rel_path}: {len(parsed_rows)} entries")
         return entry
-
 
 async def _hi_get_subdir_rows(dir_url: str, force: bool = False, source: dict = None) -> list:
     cached = _HI_SUBDIR_CACHE.get(dir_url)
@@ -779,14 +794,22 @@ async def _hi_read_parts_range(parts_map: list, off: int, length: int, source: d
             continue
         sub_s = max(off, ps) - ps
         sub_e = min(need_end, pe) - ps - 1
+        want_part = sub_e - sub_s + 1
         try:
             async with sess.get(
                 p["url"],
                 headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}, source=source),
                 timeout=aiohttp.ClientTimeout(total=12, connect=6),
             ) as resp:
-                if resp.status in (200, 206):
-                    out.extend(await resp.read())
+                if resp.status == 206 or (resp.status == 200 and sub_s == 0):
+                    got = 0
+                    async for ch in resp.content.iter_chunked(65536):
+                        take = min(len(ch), want_part - got)
+                        if take > 0:
+                            out.extend(ch[:take])
+                            got += take
+                        if got >= want_part:
+                            break
                 else:
                     break
         except Exception:
@@ -1384,9 +1407,13 @@ async def _hi_collect_source_files(
                         continue
                     filtered_subs.append((s_name, s_url))
                 cap = 20 if global_mode else 8
-                for s_name, s_url in filtered_subs[:cap]:
-                    s_path = urlparse(s_url).path or "/"
-                    await _scan_path(s_path, allow_expand=False)
+                sub_sem = asyncio.Semaphore(4)
+
+                async def _scan_sub(s_u: str):
+                    async with sub_sem:
+                        await _scan_path(urlparse(s_u).path or "/", allow_expand=False)
+
+                await asyncio.gather(*(_scan_sub(s_url) for _, s_url in filtered_subs[:cap]), return_exceptions=True)
 
         # 1. Check loose root-level video files (e.g. files placed directly in /movies/)
         for f_nt, f_yr, fname, furl, fsz in idx.get("files") or []:
@@ -1878,7 +1905,7 @@ async def refresh_http_indexes(source_id: str = None) -> dict:
         return {"status": "success", "message": msg, "total_entries": total_entries}
     finally:
         HTTP_INDEX_STATE["refreshing"] = False
-
+        gc.collect()
 
 async def ensure_http_index_tenant_loaded(uid: int):
     uid = int(uid)
@@ -2045,8 +2072,9 @@ async def _api_http_index_add_source(request):
     await db.set_http_index_config(cfg)
     HTTP_INDEX_STATE["config"] = cfg
     _HI_CACHE_VER[0] += 1
-    return web.json_response({"status": "success", "message": f"Added HTTP Index '{src['name']}'.", "source": src})
-
+    safe_src = {k: v for k, v in src.items() if k != "auth_secret"}
+    safe_src["auth_set"] = bool(auth_secret)
+    return web.json_response({"status": "success", "message": f"Added HTTP Index '{src['name']}'.", "source": safe_src})
 
 async def _api_http_index_update_source(request):
     uid = request["authenticated_user_id"]
@@ -2109,6 +2137,7 @@ async def _api_http_index_delete_source(request):
         return web.json_response({"status": "error", "message": "Source not found."}, status=404)
     for k in [k for k in list(_HI_ROOT_CACHE.keys()) if k[0] == sid]:
         _HI_ROOT_CACHE.pop(k, None)
+        _HI_ROOT_LOCKS.pop(k, None)
     _HI_GDI_SOURCES.pop(sid, None)
     _HI_META_CACHE.clear()
     await db.set_http_index_config(cfg)
@@ -2194,6 +2223,10 @@ async def _hi_unwrap_stream_handler(request):
     spec = _HI_PROXY_REGISTRY.get(tok)
     if not spec:
         return web.Response(status=404, text="Unwrapped stream expired; reopen movie in Stremio", headers=_v_cors_headers())
+    return await _hi_serve_unwrap_spec(request, spec)
+
+
+async def _hi_serve_unwrap_spec(request, spec: dict):
 
     src = _hi_get_source_by_id(spec.get("source_id"))
     sz = int(spec.get("size") or 0)
@@ -2293,8 +2326,11 @@ async def _hi_unwrap_stream_handler(request):
                 if v_end > need_s and cur_v < need_e:
                     sub_o = max(need_s, cur_v) - cur_v
                     sub_l = min(need_e, v_end) - max(need_s, cur_v)
-                    async for ch in _stream_parts(s_off + sub_o, sub_l):
-                        await resp.write(ch)
+                    async with aclosing(_stream_parts(s_off + sub_o, sub_l)) as strm:
+                        async for ch in strm:
+                            if request.transport is None or request.transport.is_closing():
+                                return resp
+                            await resp.write(ch)
                 cur_v = v_end
                 if cur_v >= need_e:
                     break
@@ -2305,32 +2341,33 @@ async def _hi_unwrap_stream_handler(request):
                 o_dec = zlib.decompressobj(-zlib.MAX_WBITS)
                 i_dec = zlib.decompressobj(-zlib.MAX_WBITS) if z_m == 8 else None
                 h_skip = z_skip
-                async for c_ch in _stream_parts(zo_off, zo_cs):
-                    if rem <= 0:
-                        break
-                    s1 = await asyncio.to_thread(o_dec.decompress, c_ch, 512 * 1024)
-                    while s1 and rem > 0:
-                        if h_skip > 0:
-                            if len(s1) <= h_skip:
-                                h_skip -= len(s1); s1 = b""
-                            else:
-                                s1 = s1[h_skip:]; h_skip = 0
-                        if s1:
-                            outs = [s1] if i_dec is None else []
-                            if i_dec is not None:
-                                s2 = await asyncio.to_thread(i_dec.decompress, s1, 512 * 1024)
-                                while s2 and rem > 0:
-                                    outs.append(s2)
-                                    s2 = await asyncio.to_thread(i_dec.decompress, i_dec.unconsumed_tail, 512 * 1024) if i_dec.unconsumed_tail else b""
-                            for ob in outs:
-                                if to_skip > 0:
-                                    if len(ob) <= to_skip:
-                                        to_skip -= len(ob); continue
-                                    ob = ob[to_skip:]; to_skip = 0
-                                if ob and rem > 0:
-                                    w = ob[:rem]; await resp.write(w); rem -= len(w)
-                        s1 = await asyncio.to_thread(o_dec.decompress, o_dec.unconsumed_tail, 512 * 1024) if (o_dec.unconsumed_tail and rem > 0) else b""
-                if rem > 0:
+                async with aclosing(_stream_parts(zo_off, zo_cs)) as strm:
+                    async for c_ch in strm:
+                        if rem <= 0 or request.transport is None or request.transport.is_closing():
+                            break
+                        s1 = await asyncio.to_thread(o_dec.decompress, c_ch, 512 * 1024)
+                        while s1 and rem > 0:
+                            if h_skip > 0:
+                                if len(s1) <= h_skip:
+                                    h_skip -= len(s1); s1 = b""
+                                else:
+                                    s1 = s1[h_skip:]; h_skip = 0
+                            if s1:
+                                outs = [s1] if i_dec is None else []
+                                if i_dec is not None:
+                                    s2 = await asyncio.to_thread(i_dec.decompress, s1, 512 * 1024)
+                                    while s2 and rem > 0:
+                                        outs.append(s2)
+                                        s2 = await asyncio.to_thread(i_dec.decompress, i_dec.unconsumed_tail, 512 * 1024) if i_dec.unconsumed_tail else b""
+                                for ob in outs:
+                                    if to_skip > 0:
+                                        if len(ob) <= to_skip:
+                                            to_skip -= len(ob); continue
+                                        ob = ob[to_skip:]; to_skip = 0
+                                    if ob and rem > 0:
+                                        w = ob[:rem]; await resp.write(w); rem -= len(w)
+                            s1 = await asyncio.to_thread(o_dec.decompress, o_dec.unconsumed_tail, 512 * 1024) if (o_dec.unconsumed_tail and rem > 0) else b""
+                if rem > 0 and request.transport is not None and not request.transport.is_closing():
                     tail1 = await asyncio.to_thread(o_dec.flush)
                     if tail1 and h_skip > 0:
                         tail1 = tail1[h_skip:]
@@ -2345,30 +2382,32 @@ async def _hi_unwrap_stream_handler(request):
                         await resp.write(ob[:rem])
             else:
                 dec = zlib.decompressobj(-zlib.MAX_WBITS)
-                async for c_ch in _stream_parts(z_off, z_cs):
-                    if rem <= 0:
-                        break
-                    ob = await asyncio.to_thread(dec.decompress, c_ch, 512 * 1024)
-                    while ob and rem > 0:
-                        if to_skip > 0:
-                            if len(ob) <= to_skip:
-                                to_skip -= len(ob); ob = b""
-                            else:
-                                ob = ob[to_skip:]; to_skip = 0
-                        if ob:
-                            w = ob[:rem]; await resp.write(w); rem -= len(w)
-                        ob = await asyncio.to_thread(dec.decompress, dec.unconsumed_tail, 512 * 1024) if (dec.unconsumed_tail and rem > 0) else b""
-                if rem > 0:
+                async with aclosing(_stream_parts(z_off, z_cs)) as strm:
+                    async for c_ch in strm:
+                        if rem <= 0 or request.transport is None or request.transport.is_closing():
+                            break
+                        ob = await asyncio.to_thread(dec.decompress, c_ch, 512 * 1024)
+                        while ob and rem > 0:
+                            if to_skip > 0:
+                                if len(ob) <= to_skip:
+                                    to_skip -= len(ob); ob = b""
+                                else:
+                                    ob = ob[to_skip:]; to_skip = 0
+                            if ob:
+                                w = ob[:rem]; await resp.write(w); rem -= len(w)
+                            ob = await asyncio.to_thread(dec.decompress, dec.unconsumed_tail, 512 * 1024) if (dec.unconsumed_tail and rem > 0) else b""
+                if rem > 0 and request.transport is not None and not request.transport.is_closing():
                     tail = await asyncio.to_thread(dec.flush)
                     if to_skip > 0:
                         tail = tail[to_skip:]
                     if tail:
                         await resp.write(tail[:rem])
         else:
-            async for ch in _stream_parts(z_off + start, bytes_needed):
-                if request.transport is None or request.transport.is_closing():
-                    break
-                await resp.write(ch)
+            async with aclosing(_stream_parts(z_off + start, bytes_needed)) as strm:
+                async for ch in strm:
+                    if request.transport is None or request.transport.is_closing():
+                        break
+                    await resp.write(ch)
         if request.transport is not None and not request.transport.is_closing():
             await resp.write_eof()
     except (ConnectionError, asyncio.CancelledError, aiohttp.ClientError):
@@ -2811,18 +2850,16 @@ async def http_index_dav_handle_file(segs_lower: list, request):
     if not auth_hdrs:
         return web.Response(status=302, headers=_v_cors_headers({"Location": rec["url"], "Cache-Control": "no-store"}))
 
-    # Auth required + CF Worker OFF: stream through VPS with auth header
-    tok = hashlib.md5(f"hi_dav:{rec['url']}".encode()).hexdigest()[:16]
-    _HI_PROXY_REGISTRY.set(tok, {
+    # Auth required + CF Worker OFF: stream through VPS with auth header (already WebDAV-authenticated)
+    spec = {
         "source_id": rec.get("source_id"),
         "parts": [{"url": rec["url"], "start": 0, "end": sz, "size": sz}],
         "size": sz,
         "mime": mime,
         "offset": 0,
         "method": 0,
-    })
-    request.match_info["token"] = tok
-    return await _hi_unwrap_stream_handler(request)
+    }
+    return await _hi_serve_unwrap_spec(request, spec)
 
 async def http_index_get_meta(req_type: str, raw_id: str) -> dict:
     cache_key = f"{req_type}::{raw_id}"
