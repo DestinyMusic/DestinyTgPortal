@@ -81,7 +81,7 @@ os.environ.setdefault("WZGRAM_TCP_TIMEOUT", "30")
 os.environ.setdefault("WZGRAM_TCP_CONNECT_TIMEOUT", "20")
 os.environ.setdefault("WZGRAM_MEDIA_TIMEOUT", "45")
 os.environ.setdefault("WZGRAM_MEDIA_SESSION_IDLE_TIMEOUT", "600")
-os.environ.setdefault("WZGRAM_MAX_INFLIGHT_MEDIA", "4")
+os.environ.setdefault("WZGRAM_MAX_INFLIGHT_MEDIA", "8")
 os.environ.setdefault("WZGRAM_CRYPTO_WORKERS", "2")
 
 # Bot download pool (Stremio / Music / multi-bot HyperDL)
@@ -103,8 +103,10 @@ os.environ.setdefault("WZGRAM_DL_RATE_PREMIUM", "32")
 os.environ.setdefault("WZGRAM_DL_BURST_PREMIUM", "16")
 
 # Bot upload pool & pacing (Task Bot batch uploads)
-os.environ.setdefault("WZGRAM_UPLOAD_POOL_BOT", "6")
-os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "64")
+os.environ.setdefault("WZGRAM_UPLOAD_POOL_BOT", "14")
+os.environ.setdefault("WZGRAM_UPLOAD_RATE_BOT", "128")
+os.environ.setdefault("WZGRAM_UPLOAD_POOL_USER", "12")
+os.environ.setdefault("WZGRAM_UPLOAD_RATE_USER", "64")
 # ----------------------------------------------------------
 
 # --- 2. BULLETPROOF KURIGRAM CRASH FIX ---
