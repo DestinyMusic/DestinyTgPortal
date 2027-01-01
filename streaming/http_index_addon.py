@@ -55,6 +55,7 @@ _HI_GDI_JSON_SOURCES = TenantSetProxy(set, group="stremio")
 _HI_STREAM_CACHE = TenantLRUProxy(lambda: _VideoLRU(80 if _V_LOW_RAM else 200), group="stremio")
 _HI_CAT_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(250 if _V_LOW_RAM else 800), group="stremio")
 _HI_DAV_FILE_CACHE = TenantLRUProxy(lambda: _VideoLRU(400 if _V_LOW_RAM else 1200), group="stremio")
+_HI_SRC_COOLDOWN = TenantDictProxy(dict, group="stremio")  # source_id -> unlock_ts
 _HI_CACHE_VER = [0]
 
 _HI_SUBDIR_TTL_SEC = 1800
@@ -340,7 +341,7 @@ async def _hi_gdi_search(source: dict, base_url: str, drive_idx: str, query: str
     url = f"{base_url.rstrip('/')}/{drive_idx}:search"
     try:
         raw = await _hi_gdi_post(
-            source, url, {"q": q, "page_token": "", "page_index": "0"}, timeout_sec=12
+            source, url, {"q": q, "page_token": "", "page_index": "0"}, timeout_sec=4
         )
         dec = _hi_decode_gdi(raw)
         if not isinstance(dec, dict):
@@ -361,7 +362,7 @@ async def _hi_gdi_id2path(source: dict, base_url: str, drive_idx: str, file_id: 
         return hit
     url = f"{base_url.rstrip('/')}/{drive_idx}:id2path"
     try:
-        raw = (await _hi_gdi_post(source, url, {"id": fid}, timeout_sec=10)).strip()
+        raw = (await _hi_gdi_post(source, url, {"id": fid}, timeout_sec=4)).strip()
         if raw.startswith(("Y29kZWlzcHJvdGVjdGVk", "{")):
             dec = _hi_decode_gdi(raw)
             if isinstance(dec, dict):
@@ -1690,9 +1691,37 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
                     },
                 }
 
-        # 2. Worker Pool OFF -> Direct URL with embedded Basic Auth + proxyHeaders (0% VPS bandwidth)
+        # 2. Worker Pool OFF -> Route Bearer auth via headerless server proxy (works on iOS Nuvio / mpv); Basic uses embedded creds
+        auth_mode_l = str((src or {}).get("auth_mode") or "").strip().lower()
+        if auth_mode_l == "bearer" and base_url:
+            tok = hashlib.md5(f"auth:{entry['url']}".encode()).hexdigest()[:16]
+            _HI_PROXY_REGISTRY.set(tok, {
+                "source_id": entry.get("source_id"),
+                "parts": [{"url": entry["url"], "start": 0, "end": sz_bytes, "size": sz_bytes}],
+                "size": sz_bytes,
+                "mime": mime_t,
+                "offset": 0,
+                "method": 0,
+            })
+            safe_fn = quote(fname, safe="-_.~(),'!+;=@")
+            card_desc = f"🔐 {src_name} Auth Proxy • Universal\n{loc_line}{desc}"
+            return {
+                "_rank": _video_quality_rank(parsed),
+                "_size": sz_bytes,
+                "name": f"🌐 {s_name}",
+                "title": card_desc,
+                "description": card_desc,
+                "url": f"{base_url.rstrip('/')}/http-unwrap/{tok}/{safe_fn}",
+                "behaviorHints": {
+                    "bingeGroup": f"httpidx-auth-{base_id}-{res}",
+                    "filename": fname,
+                    "videoSize": sz_bytes,
+                    "notWebReady": not is_web_ready,
+                },
+            }
+
         direct_url = entry["url"]
-        if str((src or {}).get("auth_mode") or "").strip().lower() == "basic":
+        if auth_mode_l == "basic":
             sec = str((src or {}).get("auth_secret") or "").strip()
             if ":" in sec:
                 u_part, p_part = sec.split(":", 1)
@@ -1717,8 +1746,7 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
                 "bingeGroup": f"httpidx-auth-{base_id}-{res}",
                 "filename": fname,
                 "videoSize": sz_bytes,
-                "notWebReady": True,
-                "proxyHeaders": {"request": _hi_http_headers(entry["url"], source=src)},
+                "notWebReady": not is_web_ready,
             },
         }
 
@@ -1759,10 +1787,8 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
         "videoSize": sz_bytes,
         "notWebReady": True if not is_cf else (not is_web_ready),
     }
-    if not is_cf:
-        req_hdrs = {"User-Agent": "DestinyTG-HttpIndex/1.0", "Referer": origin_referer}
-        req_hdrs.update(auth_hdrs)
-        behavior_hints["proxyHeaders"] = {"request": req_hdrs}
+    if not is_cf and auth_hdrs:
+        behavior_hints["proxyHeaders"] = {"request": {"Referer": origin_referer, **auth_hdrs}}
 
     return {
         "_rank": rank,
@@ -1807,33 +1833,58 @@ async def http_index_lookup_streams(
         if not norm_titles:
             return []
 
+        now_ts = time.time()
+        active_sources = [
+            s for s in sources
+            if float(_HI_SRC_COOLDOWN.get(str(s["id"])) or 0.0) <= now_ts
+        ]
+        if not active_sources:
+            # All sources in cooldown — probe all anyway so recovery isn't blocked
+            active_sources = list(sources)
+
         async def _safe_src(s):
             try:
-                return await asyncio.wait_for(
-                    _hi_collect_source_files(
-                        s, req_type, norm_titles, year=year,
-                        season_filter=season_filter, ep_filter=ep_filter,
-                        stem_titles=stem_titles,
-                    ),
-                    timeout=13.5,
+                return await _hi_collect_source_files(
+                    s, req_type, norm_titles, year=year,
+                    season_filter=season_filter, ep_filter=ep_filter,
+                    stem_titles=stem_titles,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 logger.warning(f"🌐 [HttpIndex] Source '{s.get('name')}' failed for {base_id}: {type(exc).__name__}: {exc}")
                 return []
 
-        raw_lists = await asyncio.gather(*(_safe_src(s) for s in sources), return_exceptions=True)
+        # Harvest every fast source within 4.0s (safely under video_addon's 5.0s outer cap) and cool down stragglers
+        budget_s = max(2.0, min(4.0, float(os.environ.get("HTTP_INDEX_STREAM_TIMEOUT", "5.0") or 5.0) - 0.8))
+        task_to_src = {asyncio.create_task(_safe_src(s)): s for s in active_sources}
+        done, pending = await asyncio.wait(task_to_src.keys(), timeout=budget_s)
+        for pt in pending:
+            s_slow = task_to_src[pt]
+            _HI_SRC_COOLDOWN[str(s_slow["id"])] = time.time() + 180.0
+            pt.cancel()
+            logger.info(f"⏳ [HttpIndex] Slow source '{s_slow.get('name')}' >{budget_s:.1f}s on {base_id} — skipped & cooled down 3m")
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
 
         entries = []
         seen_keys = set()
-        for res in raw_lists:
+        for dt in done:
+            try:
+                res = dt.result()
+            except Exception:
+                res = []
             if isinstance(res, list):
                 for item in res:
                     dk = (item["url"], item.get("unwrap_token") or "")
                     if dk not in seen_keys:
                         seen_keys.add(dk)
                         entries.append(item)
-        _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "ttl": 300 if entries else 60, "entries": entries})
-        logger.info(f"🌐 [HttpIndex] {req_type} {base_id} ('{title}') -> {len(entries)} stream(s) in {time.monotonic() - t0:.2f}s")
+        _HI_STREAM_CACHE.set(ck, {"ts": time.time(), "ttl": 300 if entries else 90, "entries": entries})
+        logger.info(
+            f"🌐 [HttpIndex] {req_type} {base_id} ('{title}') -> {len(entries)} stream(s) "
+            f"({len(done)}/{len(active_sources)} sources in {time.monotonic() - t0:.2f}s)"
+        )
 
     if not entries:
         return []
