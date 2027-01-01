@@ -2637,7 +2637,11 @@ async def http_index_catalog_metas_async(req_type: str, search_q: str = "", skip
 
         res_t = str(meta.get("resolved_media_type") or "").lower()
         if res_t:
-            res_is_mov = (res_t == "movie") or bool(meta.get("resolved_is_anime_movie"))
+            res_is_mov = (
+                (res_t == "movie")
+                or bool(meta.get("resolved_is_anime_movie"))
+                or bool(meta.get("resolved_is_asian_movie"))
+            )
             if (req_type == "movie") != res_is_mov:
                 _HI_CAT_META_CACHE.set(ck, False)
                 return None
