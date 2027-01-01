@@ -4,6 +4,7 @@ import {
   ResolvedMediaBundle,
   streamTelegramStateless,
 } from "./mtproto_stateless";
+import { getCryptoStatus } from "./aes_ige";
 
 export interface Env {
   STREAM_SECRET: string;
@@ -171,7 +172,7 @@ function getPortalOrigin(env: Env): string {
 }
 
 function clampWindowBytes(requested: any, env: Env): number {
-  const maxMb = Math.max(1, Math.min(16, Number(env.MAX_WINDOW_MB || DEFAULT_WINDOW_MB)));
+  const maxMb = Math.max(1, Math.min(64, Number(env.MAX_WINDOW_MB || DEFAULT_WINDOW_MB)));
   const maxBytes = maxMb * 1024 * 1024;
   const req = Number(requested || maxBytes);
   if (!Number.isFinite(req) || req <= 0) return maxBytes;
@@ -780,13 +781,17 @@ async function handleVmap(request: Request, payload: any, env: Env): Promise<Res
     return new Response("vmap parts smaller than requested range.", { status: 400, headers: corsHeaders() });
   }
 
-  const windowBytes = clampWindowBytes(payload.w, env);
+  // /vmap uses native HTTPS fetch (0 AES CPU): never choke by MTProto MAX_WINDOW_MB
+  const hasGdrivePart = segments.some((s: any) => s.url.includes("googleapis.com/drive/v3/files/"));
+  const vmapWin = hasGdrivePart ? 16 * 1024 * 1024 : 0;
   const rangeHdr = request.headers.get("Range") || "";
-  const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, windowBytes) : null;
+  const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, vmapWin) : null;
   const start = parsed ? parsed.start : 0;
-  const end = parsed ? parsed.end : totalSize - 1;
+  const end = parsed
+    ? parsed.end
+    : (vmapWin > 0 ? Math.min(totalSize - 1, vmapWin - 1) : totalSize - 1);
   const expectedLen = end - start + 1;
-  const status: 200 | 206 = parsed ? 206 : 200;
+  const status: 200 | 206 = parsed || end < totalSize - 1 ? 206 : 200;
 
   const outHeaders = corsHeaders({
     "Content-Type": payload.m || "application/octet-stream",
@@ -811,20 +816,47 @@ async function handleVmap(request: Request, payload: any, env: Env): Promise<Res
           if (seg.end <= physStart || seg.start >= physEndExcl) continue;
           const pStart = Math.max(physStart, seg.start) - seg.start;
           const pEndIncl = Math.min(physEndExcl, seg.end) - seg.start - 1;
-          const hdrs = new Headers(seg.headers);
-          hdrs.set("Range", `bytes=${pStart}-${pEndIncl}`);
-          const up = await fetch(seg.url, { headers: hdrs, redirect: "follow", signal: abortCtrl.signal });
-          if (!up.ok && up.status !== 206) throw new Error(`Upstream HTTP ${up.status}`);
-          if (!up.body) continue;
-          const reader = up.body.getReader();
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done || abortCtrl.signal.aborted) break;
-              if (value && value.byteLength > 0) controller.enqueue(value);
+          const isGdSeg = seg.url.includes("googleapis.com/drive/v3/files/");
+          let curPos = pStart;
+          let step = pEndIncl - pStart + 1;
+
+          while (curPos <= pEndIncl && !abortCtrl.signal.aborted) {
+            const reqEnd = Math.min(pEndIncl, curPos + step - 1);
+            const hdrs = new Headers(seg.headers);
+            hdrs.set("Range", `bytes=${curPos}-${reqEnd}`);
+            const up = await fetch(seg.url, { headers: hdrs, redirect: "follow", signal: abortCtrl.signal });
+            if (up.status === 403 && isGdSeg && step > 1024 * 1024) {
+              const errTxt = await up.text().catch(() => "");
+              if (errTxt.includes("downloadQuotaExceeded")) {
+                step = step > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : 1024 * 1024;
+                continue;
+              }
+              throw new Error("Upstream HTTP 403");
             }
-          } finally {
-            reader.releaseLock();
+            if (!up.ok && up.status !== 206) throw new Error(`Upstream HTTP ${up.status}`);
+            if (!up.body) break;
+            const reader = up.body.getReader();
+            let want = reqEnd - curPos + 1;
+            let got = 0;
+            try {
+              while (want > 0) {
+                const { done, value } = await reader.read();
+                if (done || abortCtrl.signal.aborted) break;
+                if (value && value.byteLength > 0) {
+                  const slice = value.byteLength > want ? value.subarray(0, want) : value;
+                  controller.enqueue(slice);
+                  got += slice.byteLength;
+                  want -= slice.byteLength;
+                }
+              }
+              if (want <= 0) {
+                try { await reader.cancel(); } catch {}
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            if (got <= 0) break;
+            curPos += got;
           }
         }
         if (!abortCtrl.signal.aborted) controller.close();
@@ -949,6 +981,7 @@ export default {
         _isolateReqCount = 0;
       }
       const portal = getPortalOrigin(env);
+      const cryptoSt = getCryptoStatus();
       return new Response(
         JSON.stringify({
           ok: true,
@@ -958,7 +991,9 @@ export default {
           durable_objects: false,
           supports_zip_split: true,
           parallel_bots: 1,
-          max_window_mb: Math.max(1, Math.min(16, Number(env.MAX_WINDOW_MB || DEFAULT_WINDOW_MB))),
+          wasm_ready: cryptoSt.wasmReady,
+          wasm_simd: cryptoSt.simd,
+          max_window_mb: Math.max(1, Math.min(64, Number(env.MAX_WINDOW_MB || DEFAULT_WINDOW_MB))),
           utc_day: today,
           requests: _isolateReqCount,
           has_secret: Boolean(env.STREAM_SECRET),
