@@ -127,6 +127,14 @@ if not hasattr(pyrogram.types.RichText, "lstrip"):
                 return self.text.lstrip(chars)
         return "Unknown"
     pyrogram.types.RichText.lstrip = _richtext_lstrip
+
+# Fix wzgram 3.1.8 (Layer 237) KeyError: 543450958 when Telegram sends updates.channelDifference#2064674e
+try:
+    import pyrogram.raw.all as _raw_all
+    from pyrogram.raw.types.updates import ChannelDifference as _RawChannelDiff
+    _raw_all.objects.setdefault(0x2064674E, _RawChannelDiff)
+except Exception:
+    pass
 # -----------------------------------------
 
 import re
