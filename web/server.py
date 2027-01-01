@@ -37,7 +37,8 @@ API_SUCCESS_LOG_PATHS = {
     "/api/mediainfo", "/api/spectrogram", "/api/media_probe",
     "/api/playlist", "/api/subtitles", "/api/tg/send_code",
     "/api/tg/verify", "/api/tg/verify_2fa", "/api/tg/logout",
-    "/api/settings/tokens", "/api/stream/kill", "/api/editor_cancel",
+    "/api/settings/tokens", "/api/settings/bots/promote", "/api/settings/bots/auto_promote",
+    "/api/stream/kill", "/api/editor_cancel",
     "/api/admin/users/add", "/api/admin/users/remove",
     "/api/admin/update", "/api/admin/update/config", "/api/admin/restart",
     "/api/cookies/upload", "/api/cookies/delete", "/api/topics", "/api/chats",
@@ -911,10 +912,14 @@ async def _api_add_task(request):
             except:
                 dest_title = str(dest_chat_id)
 
-        # 🟢 NEW: Check Worker Bots access and warn via PM if missing!
+        # 🟢 NEW: Optional Auto-Promote + Check Worker Bots access
         worker_bots = USER_TASK_BOTS.get(user_id, [])
         is_dm = str(dest_chat_id).lstrip("-").isdigit() and not str(dest_chat_id).startswith("-100") and int(dest_chat_id) > 0
         if worker_bots and not is_dm:
+            try:
+                await asyncio.wait_for(_auto_promote_user_bots(user_id, dest_chat_id, pools=("task",)), timeout=20.0)
+            except Exception:
+                pass
             has_worker_access = False
             for wb in worker_bots:
                 try:
@@ -948,14 +953,6 @@ async def _api_add_task(request):
         needs_reupload = bool(is_restricted or thumb_b64 or cleanup_keywords)
         client_in, client_out = await resolve_task_clients(user_id, link, dest_chat_id, needs_reupload=needs_reupload)
 
-        def _get_lbl(c):
-            if not c: return "Unknown"
-            nm = getattr(c, "name", "Unknown")
-            if "User_" in nm: return "👤 User Session"
-            if "task_bot_" in nm: return f"🤖 {nm}"
-            if nm == "RestrictedBot": return "🤖 Main Bot"
-            return f"🤖 {nm}"
-
         if user_id not in ACTIVE_PROCESSES: ACTIVE_PROCESSES[user_id] = {}
         ACTIVE_PROCESSES[user_id][task_uuid] = {
             "user": f"WebUI({user_id})",
@@ -969,8 +966,8 @@ async def _api_add_task(request):
             "include_keywords": include_keywords,
             "exclude_keywords": exclude_keywords,
             "thumb_b64": thumb_b64,
-            "fetcher": _get_lbl(client_in),   # 🟢 Displays In client immediately
-            "uploader": _get_lbl(client_out), # 🟢 Displays Out client immediately
+            "fetcher": _get_client_label(client_in),
+            "uploader": _get_client_label(client_out),
         }
 
         task_coro = asyncio.create_task(
@@ -1130,10 +1127,14 @@ async def _api_add_watcher(request):
                     dest_title += await get_topic_title(user_client, dest_chat_id, dest_thread_id)
             except: pass
 
-        # 🟢 NEW: Check Worker Bots access and warn via PM if missing!
+        # 🟢 NEW: Optional Auto-Promote + Check Worker Bots access
         worker_bots = USER_TASK_BOTS.get(user_id, [])
         is_dm = str(dest_chat_id).lstrip("-").isdigit() and not str(dest_chat_id).startswith("-100") and int(dest_chat_id) > 0
         if worker_bots and not is_dm:
+            try:
+                await asyncio.wait_for(_auto_promote_user_bots(user_id, dest_chat_id, pools=("task",)), timeout=20.0)
+            except Exception:
+                pass
             has_worker_access = False
             for wb in worker_bots:
                 try:
@@ -3389,6 +3390,382 @@ async def _init_worker_bots_locked(user_id=None):
                 _warm_all_worker_dcs(warm_entries, max_parallel=2 if low_ram else 3)
             )
 
+async def _collect_user_bots(uid: int, pools=None, include_main: bool = True) -> list:
+    """Returns list of (pool_name, index, client, meta_dict) with real bot names and @usernames."""
+    allowed = set(pools) if pools else {"main", "task", "stream", "music"}
+    raw_entries = []
+    if include_main and "main" in allowed and "app" in globals() and app is not None:
+        raw_entries.append(("main", 1, app))
+    if "task" in allowed:
+        for i, b in enumerate(USER_TASK_BOTS.get(uid, []), start=1):
+            raw_entries.append(("task", i, b))
+    if "stream" in allowed:
+        for i, b in enumerate(USER_STREAM_BOTS.get(uid, []), start=1):
+            raw_entries.append(("stream", i, b))
+    if "music" in allowed:
+        for i, b in enumerate(USER_MUSIC_BOTS.get(uid, []), start=1):
+            raw_entries.append(("music", i, b))
+
+    dc_map = globals().get("_TG_CLIENT_DC_MAP") or {}
+    out = []
+    seen = set()
+    for pool_name, idx, c in raw_entries:
+        if c is None or id(c) in seen:
+            continue
+        seen.add(id(c))
+        me = getattr(c, "me", None)
+        if me is None and getattr(c, "is_connected", False):
+            try:
+                me = await asyncio.wait_for(c.get_me(), timeout=5.0)
+            except Exception:
+                me = None
+        bot_id = int(getattr(me, "id", 0) or 0) if me else 0
+        fn = " ".join(x for x in (getattr(me, "first_name", None), getattr(me, "last_name", None)) if x).strip() if me else ""
+        uname = str(getattr(me, "username", "") or "").strip() if me else ""
+        display_name = fn or getattr(c, "name", f"{pool_name}_{idx}")
+        meta = {
+            "key": f"{pool_name}:{bot_id or idx}",
+            "pool": pool_name,
+            "index": idx,
+            "bot_id": bot_id,
+            "name": display_name,
+            "username": uname,
+            "label": f"{display_name} (@{uname})" if uname else display_name,
+            "connected": bool(getattr(c, "is_connected", False)),
+            "dc_id": int(dc_map.get(id(c), 0) or 0),
+        }
+        out.append((pool_name, idx, c, meta))
+    return out
+
+
+def _invalidate_bot_chat_caches(bot, chat_id):
+    try:
+        cid_int = int(chat_id)
+    except Exception:
+        cid_int = None
+    for cname in ("_HYPER_CHAT_ACCESS_CACHE", "_HYPER_READ_DENY_CACHE"):
+        cdict = globals().get(cname)
+        if isinstance(cdict, dict) and cid_int is not None:
+            cdict.pop((id(bot), cid_int), None)
+    for cname in ("TG_ACCESS_CACHE", "_MUSIC_BOT_CHAT_ACCESS"):
+        cdict = globals().get(cname)
+        if isinstance(cdict, dict):
+            cdict.clear()
+
+
+async def _resolve_target_chat_for_bots(uclient, raw_target):
+    raw_s = str(raw_target or "").strip()
+    if not raw_s:
+        raise ValueError("Enter a Chat ID, @username, or Telegram link.")
+    if "t.me/" in raw_s or "telegram.me/" in raw_s or raw_s.startswith("tg://"):
+        parsed = _parse_source_link(raw_s)
+        target_ref = parsed.get("chat_id") if parsed else None
+    else:
+        target_ref, _ = _parse_chat_target(raw_s)
+    if target_ref is None:
+        raise ValueError("Could not parse that chat target.")
+    chat_id, _ = await resolve_and_cache_peer(uclient, target_ref)
+    chat = await asyncio.wait_for(uclient.get_chat(chat_id), timeout=12.0)
+    ctype = getattr(chat, "type", None)
+    if ctype in (enums.ChatType.PRIVATE, enums.ChatType.BOT) or int(chat.id) > 0:
+        raise ValueError("Bots cannot be promoted in Private DMs. Choose a Channel or Group.")
+    return chat
+
+
+def _build_safe_bot_privileges(chat, me_member):
+    import inspect
+    from pyrogram.types import ChatPrivileges
+
+    sig_params = set(inspect.signature(ChatPrivileges.__init__).parameters.keys()) - {"self"}
+    is_owner = getattr(me_member, "status", None) == enums.ChatMemberStatus.OWNER
+    me_priv = getattr(me_member, "privileges", None)
+    is_channel = getattr(chat, "type", None) == enums.ChatType.CHANNEL
+    is_forum = bool(getattr(chat, "is_forum", False))
+
+    def _allow(attr: str, want: bool) -> bool:
+        if not want or attr not in sig_params:
+            return False
+        return True if is_owner else bool(getattr(me_priv, attr, False))
+
+    if is_channel:
+        desired = {
+            "can_manage_chat": True,
+            "can_post_messages": True,
+            "can_edit_messages": True,
+            "can_delete_messages": True,
+            "can_invite_users": False,
+            "can_restrict_members": False,
+            "can_pin_messages": False,
+            "can_promote_members": False,
+            "is_anonymous": False,
+        }
+    else:
+        desired = {
+            "can_manage_chat": True,
+            "can_delete_messages": True,
+            "can_invite_users": True,
+            "can_pin_messages": True,
+            "can_manage_topics": is_forum,
+            "can_post_messages": False,
+            "can_edit_messages": False,
+            "can_restrict_members": False,
+            "can_promote_members": False,
+            "is_anonymous": False,
+        }
+
+    kw = {k: _allow(k, v) for k, v in desired.items() if k in sig_params}
+    if not any(kw.values()):
+        for fb in ("can_post_messages", "can_delete_messages", "can_manage_chat", "can_invite_users"):
+            if fb in sig_params and (is_owner or getattr(me_priv, fb, False)):
+                kw[fb] = True
+                break
+    return ChatPrivileges(**kw)
+
+
+async def _check_bot_status_in_chat(bot_client, uclient, chat_id: int, meta: dict) -> dict:
+    status_code = "not_in_chat"
+    detail = ""
+    try:
+        if not getattr(bot_client, "is_connected", False):
+            await asyncio.wait_for(bot_client.connect(), timeout=10.0)
+        mb = await asyncio.wait_for(bot_client.get_chat_member(chat_id, "me"), timeout=10.0)
+        st = getattr(mb, "status", None)
+        if st in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER):
+            status_code = "admin"
+        elif st == enums.ChatMemberStatus.MEMBER:
+            status_code = "member"
+        elif st == enums.ChatMemberStatus.BANNED:
+            status_code = "banned"
+        elif st == enums.ChatMemberStatus.RESTRICTED:
+            status_code = "member"
+        else:
+            status_code = "not_in_chat"
+    except Exception as exc:
+        err_u = str(exc).upper()
+        if "USER_NOT_PARTICIPANT" in err_u or "CHANNEL_PRIVATE" in err_u or "PEER_ID_INVALID" in err_u:
+            status_code = "not_in_chat"
+        elif uclient and getattr(uclient, "is_connected", False) and (meta.get("username") or meta.get("bot_id")):
+            try:
+                bot_ref = meta["username"] or meta["bot_id"]
+                bot_uid, _ = await resolve_and_cache_peer(uclient, bot_ref)
+                mb2 = await asyncio.wait_for(uclient.get_chat_member(chat_id, bot_uid), timeout=10.0)
+                st2 = getattr(mb2, "status", None)
+                if st2 in (enums.ChatMemberStatus.ADMINISTRATOR, enums.ChatMemberStatus.OWNER):
+                    status_code = "admin"
+                elif st2 in (enums.ChatMemberStatus.MEMBER, enums.ChatMemberStatus.RESTRICTED):
+                    status_code = "member"
+                elif st2 == enums.ChatMemberStatus.BANNED:
+                    status_code = "banned"
+            except Exception:
+                status_code = "not_in_chat"
+                detail = str(exc)[:120]
+        else:
+            detail = str(exc)[:120]
+    return {**meta, "chat_status": status_code, "detail": detail}
+
+
+async def _promote_single_bot_in_chat(uclient, chat, me_member, bot_client, meta: dict) -> dict:
+    chat_id = int(chat.id)
+    cur = await _check_bot_status_in_chat(bot_client, uclient, chat_id, meta)
+    if cur["chat_status"] == "admin":
+        _invalidate_bot_chat_caches(bot_client, chat_id)
+        return {"key": meta["key"], "label": meta["label"], "ok": True, "status": "already_admin", "message": "Already Admin"}
+
+    bot_ref = meta.get("username") or meta.get("bot_id")
+    if not bot_ref:
+        return {"key": meta["key"], "label": meta["label"], "ok": False, "status": "error", "message": "Bot offline or missing ID"}
+
+    try:
+        bot_uid, _ = await resolve_and_cache_peer(uclient, bot_ref)
+        ctype = getattr(chat, "type", None)
+
+        if ctype == enums.ChatType.GROUP:
+            try:
+                await asyncio.wait_for(uclient.add_chat_members(chat_id, bot_uid), timeout=15.0)
+            except Exception as add_err:
+                if "ALREADY_PARTICIPANT" not in str(add_err).upper():
+                    raise
+            _invalidate_bot_chat_caches(bot_client, chat_id)
+            return {"key": meta["key"], "label": meta["label"], "ok": True, "status": "added_member", "message": "Added to basic group (upgrade to Supergroup for admin rights)"}
+
+        if ctype == enums.ChatType.SUPERGROUP and cur["chat_status"] == "not_in_chat":
+            try:
+                await asyncio.wait_for(uclient.add_chat_members(chat_id, bot_uid), timeout=15.0)
+                await asyncio.sleep(0.4)
+            except Exception as add_err:
+                if "ALREADY_PARTICIPANT" not in str(add_err).upper():
+                    logger.debug(f"[BotPromote] add_chat_members note for {meta['label']}: {add_err}")
+
+        privs = _build_safe_bot_privileges(chat, me_member)
+        await asyncio.wait_for(uclient.promote_chat_member(chat_id, bot_uid, privileges=privs), timeout=15.0)
+        _invalidate_bot_chat_caches(bot_client, chat_id)
+        return {"key": meta["key"], "label": meta["label"], "ok": True, "status": "promoted", "message": "Promoted to Admin"}
+    except FloodWait as fw:
+        return {"key": meta["key"], "label": meta["label"], "ok": False, "status": "floodwait", "message": f"FloodWait {fw.value}s"}
+    except Exception as exc:
+        return {"key": meta["key"], "label": meta["label"], "ok": False, "status": "error", "message": str(exc)[:160]}
+
+
+async def _auto_promote_user_bots(uid: int, chat_id, pools=("task",)) -> int:
+    """If user enabled auto_promote_bots, promotes missing pool bots in chat_id via User Session."""
+    try:
+        cid_int = int(chat_id)
+    except Exception:
+        return 0
+    if cid_int > 0:
+        return 0
+    doc = await db.col.find_one({"id": uid}, {"auto_promote_bots": 1})
+    if not doc or not doc.get("auto_promote_bots"):
+        return 0
+    uclient = await ensure_user_client(uid)
+    if not uclient or not getattr(uclient, "is_connected", False):
+        return 0
+    try:
+        chat = await asyncio.wait_for(uclient.get_chat(cid_int), timeout=10.0)
+        me_member = await asyncio.wait_for(uclient.get_chat_member(cid_int, "me"), timeout=10.0)
+        is_owner = getattr(me_member, "status", None) == enums.ChatMemberStatus.OWNER
+        can_prom = is_owner or bool(getattr(getattr(me_member, "privileges", None), "can_promote_members", False))
+        if not can_prom:
+            return 0
+    except Exception:
+        return 0
+
+    bots = await _collect_user_bots(uid, pools=pools, include_main=False)
+    promoted_n = 0
+    for _pool, _idx, bclient, meta in bots:
+        res = await _promote_single_bot_in_chat(uclient, chat, me_member, bclient, meta)
+        if res.get("status") == "promoted":
+            promoted_n += 1
+            await asyncio.sleep(1.0)
+    if promoted_n > 0:
+        logger.info(f"⚡ [AutoPromote] User {uid}: promoted {promoted_n} bot(s) in '{getattr(chat, 'title', cid_int)}'")
+    return promoted_n
+
+
+async def _api_bots_roster(request):
+    uid = request["authenticated_user_id"]
+    doc = await db.col.find_one({"id": uid}, {"auto_promote_bots": 1}) or {}
+    bots = await _collect_user_bots(uid, include_main=True)
+    return web.json_response({
+        "status": "success",
+        "auto_promote_bots": bool(doc.get("auto_promote_bots", False)),
+        "bots": [m for _, _, _, m in bots],
+    })
+
+
+async def _api_bots_set_auto_promote(request):
+    uid = request["authenticated_user_id"]
+    data = request.get("json_payload") or await request.json()
+    enabled = bool(data.get("enabled", False))
+    await db.col.update_one({"id": uid}, {"$set": {"auto_promote_bots": enabled}}, upsert=True)
+    return web.json_response({
+        "status": "success",
+        "auto_promote_bots": enabled,
+        "message": f"Auto-Promote bots turned {'ON' if enabled else 'OFF'}.",
+    })
+
+
+async def _api_bots_check_admin(request):
+    uid = request["authenticated_user_id"]
+    data = request.get("json_payload") or await request.json()
+    raw_chat = str(data.get("chat_id") or "").strip()
+    pool_filter = str(data.get("pool") or "all").strip().lower()
+    pools = None if pool_filter == "all" else {pool_filter}
+
+    uclient = await ensure_user_client(uid)
+    if not uclient or not getattr(uclient, "is_connected", False):
+        return web.json_response({"status": "error", "message": "Connect your Telegram User Session first."}, status=400)
+
+    try:
+        chat = await _resolve_target_chat_for_bots(uclient, raw_chat)
+    except Exception as exc:
+        return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+    can_promote = False
+    user_role = "member"
+    try:
+        me_member = await asyncio.wait_for(uclient.get_chat_member(chat.id, "me"), timeout=10.0)
+        st = getattr(me_member, "status", None)
+        if st == enums.ChatMemberStatus.OWNER:
+            user_role = "owner"
+            can_promote = True
+        elif st == enums.ChatMemberStatus.ADMINISTRATOR:
+            user_role = "admin"
+            can_promote = bool(getattr(getattr(me_member, "privileges", None), "can_promote_members", False))
+    except Exception:
+        user_role = "unknown"
+
+    bots = await _collect_user_bots(uid, pools=pools, include_main=(pool_filter in ("all", "main")))
+    results = await asyncio.gather(
+        *(_check_bot_status_in_chat(bc, uclient, int(chat.id), meta) for _, _, bc, meta in bots)
+    )
+    return web.json_response({
+        "status": "success",
+        "chat": {
+            "id": str(chat.id),
+            "title": chat.title or str(chat.id),
+            "type": str(getattr(chat, "type", "")).replace("ChatType.", "").upper(),
+            "is_forum": bool(getattr(chat, "is_forum", False)),
+        },
+        "user_role": user_role,
+        "can_promote": can_promote,
+        "bots": list(results),
+    })
+
+
+async def _api_bots_promote(request):
+    uid = request["authenticated_user_id"]
+    data = request.get("json_payload") or await request.json()
+    raw_chat = str(data.get("chat_id") or "").strip()
+    bot_keys = data.get("bot_keys")
+    pool_filter = str(data.get("pool") or "all").strip().lower()
+    pools = None if pool_filter == "all" else {pool_filter}
+
+    uclient = await ensure_user_client(uid)
+    if not uclient or not getattr(uclient, "is_connected", False):
+        return web.json_response({"status": "error", "message": "Connect your Telegram User Session first."}, status=400)
+
+    try:
+        chat = await _resolve_target_chat_for_bots(uclient, raw_chat)
+    except Exception as exc:
+        return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+    try:
+        me_member = await asyncio.wait_for(uclient.get_chat_member(chat.id, "me"), timeout=10.0)
+        is_owner = getattr(me_member, "status", None) == enums.ChatMemberStatus.OWNER
+        can_promote = is_owner or bool(getattr(getattr(me_member, "privileges", None), "can_promote_members", False))
+        if not can_promote:
+            return web.json_response({
+                "status": "error",
+                "message": f"Your Telegram account does not have 'Add Admins' permission in '{chat.title or chat.id}'.",
+            }, status=403)
+    except Exception as exc:
+        return web.json_response({"status": "error", "message": f"Could not verify your permissions: {exc}"}, status=400)
+
+    bots = await _collect_user_bots(uid, pools=pools, include_main=(pool_filter in ("all", "main")))
+    key_set = set(bot_keys) if isinstance(bot_keys, list) and bot_keys else None
+    targets = [(p, i, bc, meta) for p, i, bc, meta in bots if (key_set is None or meta["key"] in key_set)]
+    if not targets:
+        return web.json_response({"status": "error", "message": "No matching connected bots found."}, status=400)
+
+    outcomes = []
+    for idx_t, (_p, _i, bc, meta) in enumerate(targets):
+        res = await _promote_single_bot_in_chat(uclient, chat, me_member, bc, meta)
+        outcomes.append(res)
+        if res.get("status") == "promoted" and idx_t < len(targets) - 1:
+            await asyncio.sleep(1.0)
+
+    promoted_cnt = sum(1 for r in outcomes if r.get("status") == "promoted")
+    already_cnt = sum(1 for r in outcomes if r.get("status") == "already_admin")
+    failed_cnt = sum(1 for r in outcomes if not r.get("ok"))
+    msg = f"Promoted {promoted_cnt} bot(s)" + (f", {already_cnt} already admin" if already_cnt else "") + (f", {failed_cnt} failed" if failed_cnt else "")
+    return web.json_response({
+        "status": "success" if failed_cnt < len(outcomes) else "error",
+        "message": msg,
+        "results": outcomes,
+    })
+
+
 async def _api_get_worker_tokens(request):
     uid = request["authenticated_user_id"]
     doc = await db.col.find_one({"id": uid})
@@ -3396,12 +3773,15 @@ async def _api_get_worker_tokens(request):
     stream_tokens = doc.get("stream_tokens", []) if doc else []
     if not stream_tokens and doc and doc.get("bot_tokens"):
         stream_tokens = doc.get("bot_tokens")
+    bots = await _collect_user_bots(uid, include_main=True)
         
     return web.json_response({
         "status": "success", 
         "stream_tokens": stream_tokens,
         "music_tokens": doc.get("music_tokens", []) if doc else [],
-        "task_tokens": doc.get("task_tokens", []) if doc else []
+        "task_tokens": doc.get("task_tokens", []) if doc else [],
+        "auto_promote_bots": bool(doc.get("auto_promote_bots", False)) if doc else False,
+        "bots": [m for _, _, _, m in bots],
     })
 
 async def _api_save_worker_tokens(request):
@@ -4323,12 +4703,7 @@ async def _api_edit_media_handler(request):
     }
     
     def _lbl(c):
-        if not c: return "Unknown"
-        nm = getattr(c, "name", "Unknown")
-        if "User_" in nm or "temp_acc_" in nm: return "👤 User Session"
-        if "worker_bot_" in nm or "stream_bot_" in nm or "task_bot_" in nm: return f"🤖 Worker {nm.split('_')[-1]}"
-        if nm == "RestrictedBot": return "🤖 Main Bot"
-        return f"🤖 {nm}"
+        return _get_client_label(c)
 
     async def safe_tg_edit(msg, text):
         try: await msg.edit_text(text)
@@ -5238,6 +5613,10 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
     app_web.router.add_post("/api/auth/password", _api_password_handler)
     app_web.router.add_get("/api/settings/tokens", _api_get_worker_tokens)
     app_web.router.add_post("/api/settings/tokens", _api_save_worker_tokens)
+    app_web.router.add_get("/api/settings/bots/roster", _api_bots_roster)
+    app_web.router.add_post("/api/settings/bots/auto_promote", _api_bots_set_auto_promote)
+    app_web.router.add_post("/api/settings/bots/check_admin", _api_bots_check_admin)
+    app_web.router.add_post("/api/settings/bots/promote", _api_bots_promote)
     app_web.router.add_get("/api/settings/branding", _api_get_branding)
     app_web.router.add_post("/api/settings/branding", _api_save_branding)
     app_web.router.add_post("/api/i18n/translate", _api_i18n_translate)
