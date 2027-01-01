@@ -1193,7 +1193,7 @@ async def _gd_sync_single_account(account: dict):
         added_v_count = 0
         if dirty_videos or dirty_subs:
             logger.info(
-                f"☁️ [GDrive] '{acc_label}': {len(filtered_videos)} video(s) ({total_dirty_v} new/changed), "
+                f"☁️ [GDrive] '{acc_label}': {len(filtered_videos)} Drive file(s)/archive(s) ({total_dirty_v} new/changed), "
                 f"{len(filtered_subs)} subtitle(s) ({len(dirty_subs)} new/changed). Enriching..."
             )
 
@@ -1291,7 +1291,7 @@ async def _gd_sync_single_account(account: dict):
             "last_error": "",
         })
         logger.info(
-            f"☁️ [GDrive] Synced '{acc_label}': {len(seen_ids)} video(s) (+{added_v_count}/-{len(stale_ids)}), "
+            f"☁️ [GDrive] Synced '{acc_label}': {len(seen_ids)} catalog stream(s) (+{added_v_count}/-{len(stale_ids)}) from {len(filtered_videos)} Drive file(s), "
             f"{len(seen_sub_ids)} subtitle(s) (+{len(sub_upsert)}/-{len(stale_sub_ids)})."
         )
     except Exception as exc:
@@ -1436,64 +1436,83 @@ async def gdrive_build_stream_entries(
         use_proxy = bool(gd_cfg.get("proxied_playback", False))
 
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
-    cf_proxy_url = None
-    if use_proxy and wp is not None:
-        try:
-            cf_proxy_url = wp.build_http_stream_url(
-                target_url=drive_url,
-                headers={"Authorization": f"Bearer {access_token}"},
-                filename=fname,
-                mime=item.get("mimeType") or "video/x-matroska",
-                file_size=sz_bytes,
-                feature="stremio",
-                ttl=3300,
-                count_dispatch=False,
-            )
-        except Exception:
-            cf_proxy_url = None
+    worker_ready = bool(wp is not None and getattr(wp, "_cfg", {}).get("enabled", True))
+    worker_only_mode = bool(
+        worker_ready
+        and getattr(wp, "get_stream_mode", lambda: getattr(wp, "_cfg", {}).get("stream_mode", "both"))() == "worker_only"
+    )
 
-    acc_lbl = acc.get("label") or "GDrive"
-    loc_path = str(item.get("gdrive_folder_path") or "").strip()
-    loc_line = f"📂 {loc_path}\n" if loc_path else ""
     out = []
 
-    if cf_proxy_url:
-        p_desc = f"⚡ Google Drive CF Edge ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
+    # 1. Universal CF Edge stream (0% VPS BW, fresh OAuth token on every play/resume, zero proxyHeaders needed)
+    if worker_ready:
+        cf_entry_url = f"{fallback_url}?cf=1" if fallback_url else None
+        if not cf_entry_url:
+            try:
+                cf_entry_url = wp.build_http_stream_url(
+                    target_url=drive_url,
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    filename=fname,
+                    mime=item.get("mimeType") or "video/x-matroska",
+                    file_size=sz_bytes,
+                    feature="stremio",
+                    ttl=3300,
+                    count_dispatch=False,
+                )
+            except Exception:
+                cf_entry_url = None
+        if cf_entry_url:
+            p_desc = f"⚡ Google Drive CF Edge ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
+            out.append({
+                "name": f"⚡ {s_name}",
+                "title": p_desc,
+                "description": p_desc,
+                "url": cf_entry_url,
+                "behaviorHints": {
+                    "bingeGroup": f"gdrive-cf-{base_id}-{res}",
+                    "filename": fname,
+                    "videoSize": sz_bytes,
+                    "notWebReady": not is_web_ready,
+                },
+            })
+
+    # 2. Universal Server Auth stream (works on iOS Nuvio, mpv, AVPlayer, Web, TV, Infuse; auto-refreshes tokens on long movies)
+    if fallback_url and not (out and worker_only_mode):
+        u_desc = f"☁️ Google Drive Universal ({acc_lbl}) • Auto-Auth\n{loc_line}{desc}"
         out.append({
-            "name": f"⚡ {s_name}",
-            "title": p_desc,
-            "description": p_desc,
-            "url": cf_proxy_url,
+            "name": f"☁️ {s_name}",
+            "title": u_desc,
+            "description": u_desc,
+            "url": f"{fallback_url}?no_worker=1",
             "behaviorHints": {
-                "bingeGroup": f"gdrive-cf-{base_id}-{res}",
+                "bingeGroup": f"gdrive-srv-{base_id}-{res}",
                 "filename": fname,
                 "videoSize": sz_bytes,
                 "notWebReady": not is_web_ready,
             },
         })
-        return out
 
-    # Direct Google Drive playback (0% VPS bandwidth, 0% CF bandwidth — works even with CF Worker OFF)
-    d_desc = f"☁️ Google Drive Direct ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
-    out.append({
-        "name": f"☁️ {s_name}",
-        "title": d_desc,
-        "description": d_desc,
-        "url": drive_url,
-        "behaviorHints": {
-            "bingeGroup": f"gdrive-direct-{base_id}-{res}",
-            "filename": fname,
-            "videoSize": sz_bytes,
-            "notWebReady": True,
-            "proxyHeaders": {
-                "request": {
-                    "Authorization": f"Bearer {access_token}",
-                }
+    # 3. Last-resort direct URL with proxyHeaders only if no fallback_url exists
+    if not out:
+        d_desc = f"☁️ Google Drive Direct ({acc_lbl}) • Header Auth\n{loc_line}{desc}"
+        out.append({
+            "name": f"☁️ {s_name}",
+            "title": d_desc,
+            "description": d_desc,
+            "url": drive_url,
+            "behaviorHints": {
+                "bingeGroup": f"gdrive-direct-{base_id}-{res}",
+                "filename": fname,
+                "videoSize": sz_bytes,
+                "notWebReady": True,
+                "proxyHeaders": {
+                    "request": {
+                        "Authorization": f"Bearer {access_token}",
+                    }
+                },
             },
-        },
-    })
+        })
     return out
-
 
 async def gdrive_handle_video_redirect(item: dict, request):
     """
@@ -1677,8 +1696,9 @@ async def gdrive_handle_video_redirect(item: dict, request):
         return resp
 
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
+    no_worker = (request.query.get("no_worker") == "1")
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
-    if wp is not None:
+    if not no_worker and wp is not None:
         try:
             cf_url = wp.build_http_stream_url(
                 target_url=drive_url,
@@ -1698,20 +1718,35 @@ async def gdrive_handle_video_redirect(item: dict, request):
     sess = await _video_http()
     req_range = request.headers.get("Range")
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
+    plain_url = f"https://www.googleapis.com/drive/v3/files/{item['gdrive_file_id']}?alt=media&supportsAllDrives=true"
+    cur_url = drive_url
 
-    for attempt in range(2):
+    for attempt in range(3):
         tok = access_token if attempt == 0 else await _gd_get_access_token(acc, force_refresh=True)
         up_headers = {"Authorization": f"Bearer {tok}"}
         if req_range:
             up_headers["Range"] = req_range
 
         try:
-            async with sess.request(request.method, drive_url, headers=up_headers, timeout=timeout) as up:
-                if up.status == 401 and attempt == 0:
+            async with sess.request(request.method, cur_url, headers=up_headers, timeout=timeout) as up:
+                if up.status == 401 and attempt < 2:
+                    continue
+                if up.status == 403 and attempt < 2:
+                    err_txt = await up.text()
+                    if "downloadQuotaExceeded" not in err_txt and cur_url != plain_url:
+                        cur_url = plain_url
+                        continue
+                    if "rateLimitExceeded" in err_txt or "userRateLimitExceeded" in err_txt:
+                        await asyncio.sleep(1.2 * (attempt + 1))
+                        continue
+                    logger.warning(f"[GDrive] Stream HTTP 403 for {item.get('id')}: {err_txt[:240]}")
+                    return web.Response(status=403, text=err_txt[:500], headers=_v_cors_headers())
+                if up.status in (429, 500, 502, 503) and attempt < 2:
+                    await asyncio.sleep(1.0 * (attempt + 1))
                     continue
                 if up.status >= 400:
                     err_txt = await up.text()
-                    logger.warning(f"[GDrive] WebDAV/M3U stream HTTP {up.status} for {item.get('id')}: {err_txt[:200]}")
+                    logger.warning(f"[GDrive] Stream HTTP {up.status} for {item.get('id')}: {err_txt[:200]}")
                     return web.Response(status=up.status, text=err_txt[:500], headers=_v_cors_headers())
 
                 out_headers = {
