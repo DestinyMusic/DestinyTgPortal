@@ -1476,25 +1476,9 @@ async def gdrive_build_stream_entries(
                 },
             })
 
-    # 2. Universal Server Auth stream (works on iOS Nuvio, mpv, AVPlayer, Web, TV, Infuse; auto-refreshes tokens on long movies)
-    if fallback_url and not (out and worker_only_mode):
-        u_desc = f"☁️ Google Drive Universal ({acc_lbl}) • Auto-Auth\n{loc_line}{desc}"
-        out.append({
-            "name": f"☁️ {s_name}",
-            "title": u_desc,
-            "description": u_desc,
-            "url": f"{fallback_url}?no_worker=1",
-            "behaviorHints": {
-                "bingeGroup": f"gdrive-srv-{base_id}-{res}",
-                "filename": fname,
-                "videoSize": sz_bytes,
-                "notWebReady": not is_web_ready,
-            },
-        })
-
-    # 3. Last-resort direct URL with proxyHeaders only if no fallback_url exists
+    # 2. Zero-VPS-Bandwidth Direct Google Drive fallback when CF Worker Pool is OFF
     if not out:
-        d_desc = f"☁️ Google Drive Direct ({acc_lbl}) • Header Auth\n{loc_line}{desc}"
+        d_desc = f"☁️ Google Drive Direct ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
         out.append({
             "name": f"☁️ {s_name}",
             "title": d_desc,
