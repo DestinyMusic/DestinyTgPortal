@@ -632,9 +632,10 @@ async def resolve_task_clients(user_id, source_link, dest_chat_id, needs_reuploa
     """
     user_client = USER_CLIENTS.get(user_id)
     loads = globals().get("_HYPER_WORK_LOADS") or {}
+    wz_map = globals().get("_TG_WZ_ACTIVE") or {}
     worker_bots = sorted(
         list(USER_TASK_BOTS.get(user_id, [])),
-        key=lambda wb: loads.get(id(wb), 0),
+        key=lambda wb: (loads.get(id(wb), 0) + wz_map.get(id(wb), 0), loads.get(id(wb), 0)),
     )
     parsed = _parse_source_link(source_link)
     
@@ -680,32 +681,110 @@ async def resolve_task_clients(user_id, source_link, dest_chat_id, needs_reuploa
         
     return forwarder, forwarder
         
+def set_task_phase(user_id, task_uuid, phase: str, detail: str = "", current_file=None, part_index=None, part_total=None):
+    """Updates live task stage metadata for the dashboard across all task types."""
+    if not task_uuid or user_id is None:
+        return
+    info = ACTIVE_PROCESSES.get(user_id, {}).get(task_uuid)
+    if info is None:
+        return
+    info["phase"] = str(phase or "Processing")
+    info["phase_detail"] = str(detail or "")
+    info["phase_updated_at"] = time.time()
+    if current_file is not None:
+        info["current_file"] = str(current_file)
+    if part_total == 0:
+        info.pop("part_index", None)
+        info.pop("part_total", None)
+    elif part_index is not None and part_total is not None:
+        info["part_index"] = int(part_index)
+        info["part_total"] = int(part_total)
+
+
+def init_task_transfer(task_uuid, typ: str, total: int = 0):
+    """Seeds byte progress immediately on transfer start and clears opposite direction."""
+    if not task_uuid:
+        return
+    other = "down" if typ == "up" else "up"
+    PROGRESS.pop(f"{task_uuid}:{other}", None)
+    now = time.time()
+    tot = max(0, int(total or 0))
+    PROGRESS[f"{task_uuid}:{typ}"] = {
+        "current": 0,
+        "total": tot,
+        "percent": 0.0,
+        "started_at": now,
+        "last_time": now,
+        "last_current": 0,
+        "speed": 0.0,
+        "eta": None,
+        "updated_at": now,
+    }
+
+
 def progress(current, total, typ, task_uuid=None):
     if task_uuid and CANCEL_FLAGS.get(task_uuid):
-        raise Exception("CANCELLED_BY_USER")
+        try:
+            from pyrogram import StopTransmission as _StopTx
+            raise _StopTx("CANCELLED_BY_USER")
+        except ImportError:
+            raise Exception("CANCELLED_BY_USER")
 
     key = f"{task_uuid}:{typ}" if task_uuid else "unknown"
     now = time.time()
-    if key not in PROGRESS:
-        PROGRESS[key] = {
-            "current": 0, "total": int(total), "percent": 0.0,
-            "last_time": now, "last_current": 0, "speed": 0.0, "eta": None
+    cur = max(0, int(current or 0))
+    tot = max(0, int(total or 0))
+    if tot > 0 and cur > tot:
+        cur = tot
+
+    rec = PROGRESS.get(key)
+    if rec is None or (tot > 0 and rec.get("total", 0) > 0 and rec["total"] != tot):
+        rec = {
+            "current": 0,
+            "total": tot,
+            "percent": 0.0,
+            "started_at": now,
+            "last_time": now,
+            "last_current": 0,
+            "speed": 0.0,
+            "eta": None,
+            "updated_at": now,
         }
-    rec = PROGRESS[key]
-    rec["current"] = int(current)
-    rec["total"] = int(total)
-    if total > 0:
-        rec["percent"] = (current / total) * 100.0
+        PROGRESS[key] = rec
+    elif tot > 0 and cur < rec["current"]:
+        # Ignore stale out-of-order callbacks from worker thread executors
+        return
+
+    rec["current"] = cur
+    if tot > 0:
+        rec["total"] = tot
+        rec["percent"] = min(100.0, (cur / tot) * 100.0)
+    rec["updated_at"] = now
+
     dt = now - rec["last_time"]
-    if dt >= 1 or current == total:
-        delta_bytes = current - rec["last_current"]
-        if dt <= 0: dt = 0.1
-        speed = delta_bytes / dt
+    if (tot > 0 and cur >= tot):
+        elapsed = max(now - rec.get("started_at", now), 0.1)
+        if rec["speed"] <= 0:
+            rec["speed"] = cur / elapsed
+        rec["last_time"] = now
+        rec["last_current"] = cur
+        rec["eta"] = 0
+    elif dt >= 0.4:
+        delta_bytes = max(0, cur - rec["last_current"])
+        inst_speed = delta_bytes / max(dt, 0.05)
+        prev_speed = rec.get("speed") or 0.0
+        speed = (0.35 * inst_speed + 0.65 * prev_speed) if prev_speed > 0 else inst_speed
         rec["speed"] = speed
         rec["last_time"] = now
-        rec["last_current"] = current
-        if speed > 0 and total > current:
-            rec["eta"] = (total - current) / speed
+        rec["last_current"] = cur
+        if speed > 0 and tot > cur:
+            rec["eta"] = (tot - cur) / speed
+    elif cur > 0 and (rec.get("speed") or 0.0) <= 0:
+        elapsed = max(now - rec.get("started_at", now), 0.1)
+        speed = cur / elapsed
+        rec["speed"] = speed
+        if speed > 0 and tot > cur:
+            rec["eta"] = (tot - cur) / speed
             
 def get_message_type(msg: Message):
     if msg.document: return "Document"
