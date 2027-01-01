@@ -4629,9 +4629,12 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             p1_inner_name = lh0["name"] if lh0 else ""
             cur_tail_mid = int(parts_map[-1]["msg_id"])
 
+            _v_st = _video_store()
             cand_tails = [
                 (m_id, rec) for m_id, rec in all_found.items()
-                if m_id not in (p1_mid, cur_tail_mid) and rec["part"] >= 2
+                if m_id not in (p1_mid, cur_tail_mid)
+                and rec["part"] >= 2
+                and not _v_st.has_video_msg_ref(int(chat_id), int(m_id))
             ]
             cand_tails.sort(key=lambda kv: (0 if kv[1]["size"] < int(p1_sz * 0.98) else 1, abs(kv[0] - p1_mid)))
 
@@ -4667,7 +4670,10 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
                     else:
                         cands_p = [
                             (m_id, r["size"]) for m_id, r in all_found.items()
-                            if r["part"] == pn and r["size"] == p1_sz and m_id not in (p1_mid, t_mid)
+                            if r["part"] == pn
+                            and r["size"] == p1_sz
+                            and m_id not in (p1_mid, t_mid)
+                            and not _v_st.has_video_msg_ref(int(chat_id), int(m_id))
                         ]
                         if not cands_p:
                             ok_mid = False
