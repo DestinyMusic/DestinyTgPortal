@@ -571,29 +571,194 @@ async function handleImg(request: Request, payload: any): Promise<Response> {
 }
 
 async function handleHttp(request: Request, payload: any, env: Env): Promise<Response> {
+  const targetUrl = String(payload.u || "");
+  const isGdrive = targetUrl.includes("googleapis.com/drive/v3/files/");
+  const totalKnown = Number(payload.s) > 0 ? Number(payload.s) : 0;
   const incomingRange = request.headers.get("Range") || "";
-  const headers = new Headers(payload.h || {});
-  headers.set("Accept-Encoding", "identity");
-  if (incomingRange) headers.set("Range", incomingRange);
 
-  const up = await fetch(String(payload.u), {
-    method: request.method === "HEAD" ? "HEAD" : "GET",
-    headers,
-    redirect: "follow",
-    signal: request.signal,
-  });
+  // Instant HEAD response when file size is known (0 upstream quota hits)
+  if (request.method === "HEAD" && totalKnown > 0 && !incomingRange) {
+    const hOut = corsHeaders({
+      "Accept-Ranges": "bytes",
+      "Content-Type": payload.m || "application/octet-stream",
+      "Content-Length": String(totalKnown),
+      "Cache-Control": "no-store",
+    });
+    const cd = contentDispositionHeader(payload.n || "");
+    if (cd) hOut["Content-Disposition"] = cd;
+    return new Response(null, { status: 200, headers: hOut });
+  }
+
+  const baseHeaders = new Headers(payload.h || {});
+  baseHeaders.set("Accept-Encoding", "identity");
+
+  const fetchSlice = async (url: string, rangeVal: string) => {
+    const h = new Headers(baseHeaders);
+    if (rangeVal) h.set("Range", rangeVal);
+    return await fetch(url, {
+      method: request.method === "HEAD" ? "HEAD" : "GET",
+      headers: h,
+      redirect: "follow",
+      signal: request.signal,
+    });
+  };
+
+  // Standard zero-overhead pass-through for non-GDrive HTTP sources
+  if (!isGdrive) {
+    const up = await fetchSlice(targetUrl, incomingRange);
+    const out = corsHeaders({
+      "Accept-Ranges": "bytes",
+      "Content-Type": payload.m || up.headers.get("Content-Type") || "application/octet-stream",
+      "Cache-Control": "no-store",
+    });
+    for (const k of ["Content-Length", "Content-Range"]) {
+      const v = up.headers.get(k);
+      if (v) out[k] = v;
+    }
+    const cd = contentDispositionHeader(payload.n || "");
+    if (cd) out["Content-Disposition"] = cd;
+    return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: out });
+  }
+
+  // Parse requested range for Google Drive bounded-window streaming
+  let reqStart = 0;
+  let reqEnd = totalKnown > 0 ? totalKnown - 1 : -1;
+  let hasRange = false;
+  if (incomingRange) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(incomingRange.trim());
+    if (m) {
+      const a = m[1];
+      const b = m[2];
+      if (a === "" && b !== "" && totalKnown > 0) {
+        reqStart = Math.max(0, totalKnown - Number(b));
+        reqEnd = totalKnown - 1;
+        hasRange = true;
+      } else if (a !== "") {
+        reqStart = Number(a);
+        reqEnd = b !== "" ? Number(b) : (totalKnown > 0 ? totalKnown - 1 : -1);
+        hasRange = true;
+      }
+    }
+  }
+
+  const maxWin = Math.min(Math.max(Number(payload.w) || 16 * 1024 * 1024, 1024 * 1024), 16 * 1024 * 1024);
+  const plainUrl = targetUrl.replace(/&acknowledgeAbuse=true/gi, "");
+  let activeUrl = targetUrl;
+
+  const isOpenOrLarge = reqEnd < 0 || (reqEnd - reqStart + 1) > maxWin;
+  let stepSize = isOpenOrLarge ? maxWin : Math.max(1, reqEnd - reqStart + 1);
+  let sliceEnd = reqEnd >= 0 ? Math.min(reqEnd, reqStart + stepSize - 1) : (reqStart + stepSize - 1);
+
+  let up: Response | null = null;
+  let lastErrBody = "";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const resp = await fetchSlice(activeUrl, `bytes=${reqStart}-${sliceEnd}`);
+    if (resp.status === 200 || resp.status === 206) {
+      up = resp;
+      break;
+    }
+    if (resp.status === 403) {
+      lastErrBody = await resp.text().catch(() => "");
+      if (lastErrBody.includes("downloadQuotaExceeded") && stepSize > 1024 * 1024) {
+        stepSize = stepSize > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : 1024 * 1024;
+        sliceEnd = reqEnd >= 0 ? Math.min(reqEnd, reqStart + stepSize - 1) : (reqStart + stepSize - 1);
+        continue;
+      }
+      if (!lastErrBody.includes("downloadQuotaExceeded") && activeUrl !== plainUrl) {
+        activeUrl = plainUrl;
+        continue;
+      }
+      return new Response(lastErrBody || "Google Drive 403 Forbidden", { status: 403, headers: corsHeaders() });
+    }
+    return new Response(resp.body, { status: resp.status, headers: corsHeaders() });
+  }
+
+  if (!up) {
+    return new Response(lastErrBody || "Google Drive stream failed", { status: 403, headers: corsHeaders() });
+  }
+
+  let totalSize = totalKnown;
+  const upCR = up.headers.get("Content-Range") || "";
+  const crMatch = /\/(\d+)$/.exec(upCR);
+  if (crMatch) totalSize = Number(crMatch[1]);
+  const actualEnd = totalSize > 0 ? Math.min(sliceEnd, totalSize - 1) : sliceEnd;
+  const firstLen = Math.max(0, actualEnd - reqStart + 1);
+
+  // If quota forced 1MB chunks on an open-ended request, stitch up to 8MB per response (8 subrequests)
+  const targetWindow = (isOpenOrLarge && stepSize < 4 * 1024 * 1024 && totalSize > 0 && request.method !== "HEAD")
+    ? Math.min(reqEnd >= 0 ? reqEnd : totalSize - 1, reqStart + 8 * 1024 * 1024 - 1)
+    : actualEnd;
+
+  const isFullNoRange = !hasRange && reqStart === 0 && totalSize > 0 && targetWindow === totalSize - 1;
+  const outStatus = isFullNoRange ? 200 : 206;
   const out = corsHeaders({
     "Accept-Ranges": "bytes",
     "Content-Type": payload.m || up.headers.get("Content-Type") || "application/octet-stream",
+    "Content-Length": String(Math.max(0, targetWindow - reqStart + 1)),
     "Cache-Control": "no-store",
   });
-  for (const k of ["Content-Length", "Content-Range"]) {
-    const v = up.headers.get(k);
-    if (v) out[k] = v;
+  if (outStatus === 206) {
+    if (totalSize > 0) {
+      out["Content-Range"] = `bytes ${reqStart}-${targetWindow}/${totalSize}`;
+    } else if (upCR) {
+      out["Content-Range"] = upCR;
+    }
   }
   const cd = contentDispositionHeader(payload.n || "");
   if (cd) out["Content-Disposition"] = cd;
-  return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: out });
+
+  if (request.method === "HEAD") {
+    try { await up.body?.cancel(); } catch {}
+    return new Response(null, { status: outStatus, headers: out });
+  }
+
+  if (targetWindow <= actualEnd || !up.body) {
+    return new Response(up.body, { status: outStatus, headers: out });
+  }
+
+  const firstBody = up.body;
+  const stream = new ReadableStream({
+    async start(controller) {
+      let cur = reqStart;
+      try {
+        const pipeStream = async (body: ReadableStream<Uint8Array>, maxBytes: number) => {
+          const reader = body.getReader();
+          let rem = maxBytes;
+          try {
+            while (rem > 0) {
+              const { done, value } = await reader.read();
+              if (done || !value) break;
+              const slice = value.byteLength > rem ? value.subarray(0, rem) : value;
+              controller.enqueue(slice);
+              cur += slice.byteLength;
+              rem -= slice.byteLength;
+            }
+          } finally {
+            try { await reader.cancel(); } catch {}
+          }
+          return maxBytes - rem;
+        };
+
+        await pipeStream(firstBody, firstLen);
+
+        while (cur <= targetWindow && !request.signal.aborted) {
+          const nextEnd = Math.min(targetWindow, cur + stepSize - 1);
+          const nextResp = await fetchSlice(activeUrl, `bytes=${cur}-${nextEnd}`);
+          if ((nextResp.status !== 200 && nextResp.status !== 206) || !nextResp.body) {
+            try { await nextResp.body?.cancel(); } catch {}
+            break;
+          }
+          const written = await pipeStream(nextResp.body, nextEnd - cur + 1);
+          if (written <= 0) break;
+        }
+        controller.close();
+      } catch (e) {
+        try { controller.error(e); } catch {}
+      }
+    },
+  });
+
+  return new Response(stream, { status: outStatus, headers: out });
 }
 
 async function handleVmap(request: Request, payload: any, env: Env): Promise<Response> {
