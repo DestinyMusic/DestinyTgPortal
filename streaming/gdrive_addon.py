@@ -747,11 +747,13 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
                     parsed["clean_title"],
                     year=parsed["year"],
                     media_type=parsed["media_type"],
-                    is_anime_movie=parsed["is_anime_movie"],
+                    is_anime_movie=parsed.get("is_anime_movie", False),
+                    is_asian_movie=parsed.get("is_asian_movie", False),
                     season=parsed.get("season"),
                     episode=parsed.get("episode"),
                     hints=_v_build_release_hints(parsed),
                     explicit_id=_v_extract_explicit_id(f"{folder_path_str}\n{fname}\n{efname}"),
+                    year_title_alt=parsed.get("year_title_alt"),
                 )
             if mkey is not None:
                 pack_meta_cache[mkey] = meta
@@ -784,14 +786,17 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             "source_key": source_key,
             "sourceFolder": f"GDrive • {acc_label}",
             "media_type": parsed["media_type"],
-            "is_anime_movie": True if parsed["is_anime_movie"] else None,
+            "is_anime_movie": True if parsed.get("is_anime_movie") else None,
+            "is_asian_movie": True if parsed.get("is_asian_movie") else None,
             "clean_title": parsed["clean_title"],
             "title": meta.get("title") or parsed["clean_title"],
             "year": meta.get("year") or parsed["year"],
             "original_language": meta.get("original_language"),
+            "country": meta.get("country"),
             "season": parsed["season"],
             "episode": parsed["episode"],
             "episode_end": parsed["episode_end"],
+            "abs_episode": parsed.get("abs_episode"),
             "segment_part": None if is_split else parsed["segment_part"],
             "canonical_id": meta.get("canonical_id"),
             "imdb_id": meta.get("imdb_id"),
@@ -799,6 +804,7 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             "kitsu_id": meta.get("kitsu_id"),
             "anilist_id": meta.get("anilist_id"),
             "mal_id": meta.get("mal_id"),
+            "mdl_slug": meta.get("mdl_slug"),
             "poster": meta.get("poster") or f.get("thumbnailLink"),
             "background": meta.get("background"),
             "description": meta.get("description"),
@@ -807,6 +813,7 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             "meta_source": meta.get("meta_source"),
             "resolved_media_type": meta.get("resolved_media_type"),
             "resolved_is_anime_movie": meta.get("resolved_is_anime_movie"),
+            "resolved_is_asian_movie": meta.get("resolved_is_asian_movie"),
             "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
             "resolution": parsed["resolution"],
             "hdr": parsed["hdr"],
@@ -827,6 +834,21 @@ async def _gd_build_catalog_items(account: dict, f: dict, path_parts: list) -> l
             "added_at": created_ts,
         }
         _v_refine_media_type(item, eff_cat)
+        if item.get("media_type") == "anime" and not item.get("is_anime_movie"):
+            abs_ep = item.get("abs_episode")
+            if abs_ep and item.get("imdb_id"):
+                m_s, m_e = await _v_map_abs_episode_via_cinemeta(item["imdb_id"], abs_ep)
+                if m_s is not None and m_e is not None:
+                    item["season"], item["episode"] = m_s, m_e
+            elif meta.get("fribb_season") is not None and int(meta["fribb_season"]) > 1 and int(item.get("season") or 1) == 1 and not abs_ep:
+                item["season"] = int(meta["fribb_season"])
+                if int(meta.get("fribb_ep_offset") or 0) > 0 and item.get("episode"):
+                    item["episode"] = int(item["episode"]) + int(meta["fribb_ep_offset"])
+        if item.get("media_type") in ("series", "anime", "asian_drama") and not item.get("is_anime_movie") and not item.get("is_asian_movie"):
+            if item.get("season") is None:
+                item["season"] = 1
+            if item.get("episode") is None:
+                item["episode"] = 1
         out_items.append({k: v for k, v in item.items() if v is not None})
     return out_items
 
@@ -846,7 +868,13 @@ async def _gd_build_subtitle_item(account: dict, f: dict, path_parts: list) -> d
             parsed["clean_title"],
             year=parsed["year"],
             media_type=parsed["media_type"],
-            is_anime_movie=parsed["is_anime_movie"],
+            is_anime_movie=parsed.get("is_anime_movie", False),
+            is_asian_movie=parsed.get("is_asian_movie", False),
+            season=parsed.get("season"),
+            episode=parsed.get("episode"),
+            hints=_v_build_release_hints(parsed),
+            explicit_id=_v_extract_explicit_id(f"{' / '.join(path_parts)}\n{fname}"),
+            year_title_alt=parsed.get("year_title_alt"),
         )
     if not meta.get("canonical_id"):
         return None
