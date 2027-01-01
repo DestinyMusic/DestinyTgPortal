@@ -363,16 +363,22 @@ class Database:
                 return self._access_cache
             return (list(ADMINS), list(SUDOS), [], [])
 
-        revoked = [int(x) for x in doc.get("revoked_users", []) if int(x) not in ADMINS]
-        approved = [int(x) for x in doc.get("approved_users", []) if int(x) not in revoked]
-        dyn_admins = [int(x) for x in doc.get("dynamic_admins", []) if int(x) not in revoked]
-        dyn_sudos = [int(x) for x in doc.get("dynamic_sudos", []) if int(x) not in revoked]
+        owner_id = self.primary_owner_id()
+        revoked = [int(x) for x in doc.get("revoked_users", []) if int(x) != owner_id]
+        revoked_set = set(revoked)
+        approved = [int(x) for x in doc.get("approved_users", []) if int(x) not in revoked_set]
+        dyn_admins = [int(x) for x in doc.get("dynamic_admins", []) if int(x) not in revoked_set]
+        dyn_sudos = [int(x) for x in doc.get("dynamic_sudos", []) if int(x) not in revoked_set]
 
-        # Hardcoded ADMINS from config.env are immutable Owners
-        effective_admins = list(set(list(ADMINS) + dyn_admins))
-        effective_sudos = list(
-            set([int(x) for x in SUDOS if int(x) not in revoked] + dyn_sudos) - set(effective_admins)
-        )
+        # Only ADMINS[0] is the immutable Primary Owner.
+        # ADMINS[1:] act as Secondary Admins and can be demoted or removed by the Owner.
+        demoted_or_revoked = revoked_set | set(approved) | set(dyn_sudos)
+        env_secondary_admins = [int(x) for x in ADMINS[1:] if int(x) not in demoted_or_revoked]
+
+        effective_admins = list(dict.fromkeys(([owner_id] if owner_id else []) + env_secondary_admins + dyn_admins))
+        eff_admin_set = set(effective_admins)
+        env_sudos = [int(x) for x in SUDOS if int(x) not in (revoked_set | set(approved) | eff_admin_set)]
+        effective_sudos = list(dict.fromkeys([x for x in (env_sudos + dyn_sudos) if x not in eff_admin_set]))
 
         self._access_cache = (effective_admins, effective_sudos, approved, revoked)
         self._access_cache_time = now
@@ -382,12 +388,14 @@ class Database:
         return int(ADMINS[0]) if ADMINS else 0
 
     def is_owner(self, user_id) -> bool:
-        return int(user_id) in ADMINS
+        """Only the first ID in ADMINS (ADMINS[0]) is the immutable Primary Owner."""
+        owner_id = self.primary_owner_id()
+        return bool(owner_id) and int(user_id) == owner_id
 
     async def is_user_admin(self, user_id) -> bool:
-        """STRICT Admin check: Owner + dynamic_admins ONLY (excludes Sudo)."""
+        """STRICT Admin check: Primary Owner + active Secondary Admins ONLY (excludes Sudo)."""
         user_id = int(user_id)
-        if user_id in ADMINS:
+        if self.is_owner(user_id):
             return True
         effective_admins, _, _, _ = await self.get_access_control()
         return user_id in effective_admins
@@ -395,12 +403,14 @@ class Database:
     async def is_user_sudo(self, user_id) -> bool:
         """Returns True for Sudo or Admin (used for non-destructive ops/status only)."""
         user_id = int(user_id)
+        if self.is_owner(user_id):
+            return True
         effective_admins, effective_sudos, _, _ = await self.get_access_control()
         return user_id in effective_admins or user_id in effective_sudos
 
     async def get_user_role(self, user_id) -> str:
         user_id = int(user_id)
-        if user_id in ADMINS:
+        if self.is_owner(user_id):
             return "Owner"
         effective_admins, effective_sudos, approved, _ = await self.get_access_control()
         if user_id in effective_admins:
@@ -413,18 +423,18 @@ class Database:
 
     async def is_user_approved(self, user_id) -> bool:
         user_id = int(user_id)
-        effective_admins, effective_sudos, approved, _ = await self.get_access_control()
-        if user_id in effective_admins:
+        if self.is_owner(user_id):
             return True
-        if user_id in effective_sudos or user_id in approved:
+        effective_admins, effective_sudos, approved, _ = await self.get_access_control()
+        if user_id in effective_admins or user_id in effective_sudos or user_id in approved:
             perms = await self.get_user_permissions(user_id)
             return not bool(perms.get("suspended", False))
         return False
 
     async def add_approved_user(self, user_id, role="User"):
         user_id = int(user_id)
-        if user_id in ADMINS and role != "Admin":
-            raise PermissionError("Cannot demote a hardcoded Owner from config.env ADMINS.")
+        if self.is_owner(user_id) and role != "Admin":
+            raise PermissionError("Cannot demote the Primary Owner.")
         await self.db.config.update_one(
             {"_id": "access_control"},
             {"$pull": {
@@ -449,8 +459,8 @@ class Database:
 
     async def remove_user_access(self, user_id):
         user_id = int(user_id)
-        if user_id in ADMINS:
-            raise PermissionError("Cannot revoke a hardcoded Owner from config.env ADMINS.")
+        if self.is_owner(user_id):
+            raise PermissionError("Cannot revoke the Primary Owner.")
         await self.db.config.update_one(
             {"_id": "access_control"},
             {
@@ -476,12 +486,12 @@ class Database:
     # ==========================================
     async def get_user_permissions(self, user_id) -> dict:
         user_id = int(user_id)
-        if await self.is_user_admin(user_id):
+        if self.is_owner(user_id):
             return {
                 **self.DEFAULT_USER_PERMISSIONS,
                 "suspended": False,
                 "allow_shared_workers": True,
-                "allow_core_db_fallback": (user_id == self.primary_owner_id()),
+                "allow_core_db_fallback": True,
                 "max_concurrent_dl": 999,
                 "max_watchers": 999,
                 "max_db_shards": 999,
@@ -491,7 +501,18 @@ class Database:
             return dict(hit["perms"])
 
         doc = await self.db.user_permissions.find_one({"_id": user_id}) or {}
-        perms = dict(self.DEFAULT_USER_PERMISSIONS)
+        if await self.is_user_admin(user_id):
+            perms = {
+                **self.DEFAULT_USER_PERMISSIONS,
+                "suspended": False,
+                "allow_shared_workers": True,
+                "allow_core_db_fallback": False,
+                "max_concurrent_dl": 999,
+                "max_watchers": 999,
+                "max_db_shards": 999,
+            }
+        else:
+            perms = dict(self.DEFAULT_USER_PERMISSIONS)
         for k in perms:
             if k in doc:
                 perms[k] = doc[k]
@@ -500,8 +521,8 @@ class Database:
 
     async def set_user_permissions(self, user_id, updates: dict) -> dict:
         user_id = int(user_id)
-        if user_id in ADMINS:
-            raise PermissionError("Cannot restrict a hardcoded Owner.")
+        if self.is_owner(user_id):
+            raise PermissionError("Cannot restrict the Primary Owner.")
         allowed = {k: v for k, v in (updates or {}).items() if k in self.DEFAULT_USER_PERMISSIONS}
         if allowed:
             await self.db.user_permissions.update_one(
@@ -519,7 +540,7 @@ class Database:
 
     async def has_permission(self, user_id, perm_key: str) -> bool:
         user_id = int(user_id)
-        if await self.is_user_admin(user_id):
+        if self.is_owner(user_id):
             return True
         if not await self.is_user_approved(user_id):
             return False
