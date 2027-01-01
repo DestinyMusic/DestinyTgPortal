@@ -4399,6 +4399,52 @@
                         </div>
                         <button type="button" class="primary-btn" style="margin-top: 14px;" onclick="saveWorkerTokens()">💾 Save Worker Tokens</button>
                     </div>
+
+                    <div class="card" style="margin-top: 16px; border-color: color-mix(in srgb, var(--accent) 40%, var(--card-border));">
+                        <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                            <div>
+                                <h3 style="margin: 0; font-size: 15.5px; color: var(--text);">🪪 Live Bot Roster &amp; Admin Promoter</h3>
+                                <div style="font-size: 11.5px; color: var(--subtext); margin-top: 2px;">Real bot names &amp; @usernames, instant admin checks, and one-click promotion via your User Session.</div>
+                            </div>
+                            <button type="button" class="srv-refresh-btn" onclick="refreshBotRoster()">🔄 Refresh Roster</button>
+                        </div>
+
+                        <div class="srv-toggle-list" style="margin-bottom: 14px;">
+                            <label class="srv-toggle-row master">
+                                <div class="srv-toggle-meta">
+                                    <div class="srv-toggle-title">⚡ Auto-Promote Missing Bots via User Session</div>
+                                    <div class="srv-toggle-desc">Automatically adds &amp; promotes your Task bots into destination channels/groups when launching Batch Tasks or Watchers (requires your account to have "Add Admins" permission)</div>
+                                </div>
+                                <span class="srv-switch"><input type="checkbox" id="bot-auto-promote-toggle" onchange="toggleAutoPromoteBots(this.checked)"><span class="srv-slider"></span></span>
+                            </label>
+                        </div>
+
+                        <div id="bot-roster-list" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px;">
+                            <div style="font-size: 12px; color: var(--subtext);">Loading connected bots...</div>
+                        </div>
+
+                        <div style="border-top: 1px solid var(--card-border); padding-top: 14px;">
+                            <h4 style="margin: 0 0 8px; font-size: 13.5px; color: var(--text);">🛡️ Check &amp; Promote Bots in Any Channel / Group</h4>
+                            <div class="srv-add-bar" style="margin-bottom: 10px;">
+                                <select id="bot-admin-pool-filter">
+                                    <option value="all">All Pools</option>
+                                    <option value="task">🚀 Task Bots</option>
+                                    <option value="stream">🎬 Stream Bots</option>
+                                    <option value="music">🎵 Music Bots</option>
+                                    <option value="main">🤖 Main Bot</option>
+                                </select>
+                                <input type="text" id="bot-admin-chat-id" data-no-i18n="1" placeholder="-1001234567890, @channel, or t.me link">
+                                <button type="button" id="bot-admin-check-btn" class="primary-btn srv-inline-btn" onclick="checkBotsAdminInChat()">🔍 Check Admin</button>
+                            </div>
+                            <div class="srv-inline-row" style="margin-bottom: 12px;">
+                                <select id="bot-admin-chat-picker" style="flex: 1;" onchange="if(this.value) document.getElementById('bot-admin-chat-id').value = this.value;">
+                                    <option value="">-- Or pick from your Telegram Channels / Groups --</option>
+                                </select>
+                                <button type="button" class="srv-refresh-btn" onclick="populateBotAdminChatPicker()">📂 Load Chats</button>
+                            </div>
+                            <div id="bot-admin-check-results" style="display: none; flex-direction: column; gap: 8px;"></div>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- TAB 4: MULTI-MONGODB STORAGE POOLS & SAVED MESSAGES AUTO-BACKUP -->
@@ -6948,10 +6994,208 @@
             }
         }
 
+        let _lastBotAdminCheck = null;
+
+        function _poolBadgeHtml(pool) {
+            const map = {
+                main:   { cls: 'info',   txt: '🤖 MAIN' },
+                task:   { cls: 'ok',     txt: '🚀 TASK' },
+                stream: { cls: 'purple', txt: '🎬 STREAM' },
+                music:  { cls: 'warn',   txt: '🎵 MUSIC' },
+            };
+            const m = map[pool] || { cls: '', txt: String(pool || 'BOT').toUpperCase() };
+            return `<span class="srv-chip ${m.cls}">${m.txt}</span>`;
+        }
+
+        function renderBotRoster(bots) {
+            const box = document.getElementById('bot-roster-list');
+            if (!box) return;
+            if (!Array.isArray(bots) || !bots.length) {
+                box.innerHTML = '<div class="srv-empty-notice" style="padding: 14px;">No active bots loaded yet. Save tokens above to connect your pool.</div>';
+                return;
+            }
+            box.innerHTML = bots.map(b => {
+                const handle = b.username ? `@${b.username}` : 'No username';
+                const dcChip = b.dc_id ? `<span class="srv-chip">DC ${b.dc_id}</span>` : '';
+                const copyBtn = b.username
+                    ? `<button type="button" class="srv-refresh-btn" style="padding: 5px 9px; font-size: 11px;" onclick="navigator.clipboard.writeText('@${_escHtml(b.username)}'); showToast('Copied @${_escHtml(b.username)}', 'success');">📋 Copy</button>`
+                    : '';
+                return `
+                    <div class="srv-src-card" style="padding: 10px 12px;">
+                        <div class="srv-src-head" style="align-items: center;">
+                            <div style="min-width: 0; flex: 1;">
+                                <div class="srv-src-title" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px;">
+                                    <span class="live-dot ${b.connected ? 'on' : 'off'}" style="margin-right: 2px;"></span>
+                                    <span data-no-i18n="1">${_escHtml(b.name)}</span>
+                                    ${_poolBadgeHtml(b.pool)}
+                                    ${dcChip}
+                                </div>
+                                <div class="srv-src-id" data-no-i18n="1">${_escHtml(handle)} • ID: ${b.bot_id || '-'}</div>
+                            </div>
+                            ${copyBtn}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        async function refreshBotRoster() {
+            if (!currentUser) return;
+            try {
+                const res = await fetch(`/api/settings/bots/roster?user_id=${currentUser}`, { cache: 'no-store' });
+                const d = await res.json();
+                if (d.status === 'success') {
+                    const apToggle = document.getElementById('bot-auto-promote-toggle');
+                    if (apToggle) apToggle.checked = Boolean(d.auto_promote_bots);
+                    renderBotRoster(d.bots || []);
+                }
+            } catch (_) {}
+        }
+
+        async function toggleAutoPromoteBots(enabled) {
+            try {
+                const res = await fetch('/api/settings/bots/auto_promote', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, enabled: Boolean(enabled) }),
+                });
+                const d = await res.json();
+                showToast(d.message || 'Updated.', d.status === 'success' ? 'success' : 'error');
+            } catch (_) {
+                showToast('Failed to update auto-promote setting.', 'error');
+            }
+        }
+
+        async function populateBotAdminChatPicker() {
+            const sel = document.getElementById('bot-admin-chat-picker');
+            if (!sel) return;
+            if (!allLoadedChats || !allLoadedChats.length) {
+                showToast('Loading your Telegram channels & groups...', 'info');
+                await loadWebChats(false);
+            }
+            const chats = (allLoadedChats || []).filter(c => {
+                const n = String(c.name || '').toLowerCase();
+                return n.includes('channel') || n.includes('group') || String(c.id || '').startsWith('-');
+            });
+            sel.innerHTML = '<option value="">-- Pick a Channel or Group --</option>' + chats.map(c =>
+                `<option value="${_escHtml(c.id)}">${_escHtml(c.name)} (${_escHtml(c.id)})</option>`
+            ).join('');
+            if (typeof sel._syncGlassDisplay === 'function') sel._syncGlassDisplay();
+            showToast(`Loaded ${chats.length} channel(s)/group(s).`, 'success');
+        }
+
+        function _renderBotAdminCheckResults(d) {
+            const box = document.getElementById('bot-admin-check-results');
+            if (!box) return;
+            _lastBotAdminCheck = d;
+            const bots = d.bots || [];
+            const missing = bots.filter(b => b.chat_status !== 'admin');
+            const missingHandles = missing.map(b => b.username ? `@${b.username}` : '').filter(Boolean);
+            const chatIdSafe = _escHtml(d.chat?.id || '');
+
+            const roleChip = d.can_promote
+                ? `<span class="srv-chip ok">✅ Your Role: ${_escHtml(d.user_role.toUpperCase())} (Can Promote)</span>`
+                : `<span class="srv-chip warn">⚠️ Your Role: ${_escHtml(d.user_role.toUpperCase())} (Cannot Auto-Promote)</span>`;
+
+            const bulkPromoteBtn = (d.can_promote && missing.length > 0)
+                ? `<button type="button" class="primary-btn" style="flex: 1; min-width: 170px; padding: 10px; background: linear-gradient(135deg, #10b981, #059669);" onclick="promoteBotsInChat('${chatIdSafe}', null)">⚡ Promote All Missing (${missing.length})</button>`
+                : '';
+            const copyHandlesBtn = missingHandles.length > 0
+                ? `<button type="button" class="srv-refresh-btn" onclick="navigator.clipboard.writeText('${_escHtml(missingHandles.join(' '))}'); showToast('Copied missing @usernames!', 'success');">📋 Copy Missing @Handles</button>`
+                : '';
+
+            const headerHtml = `
+                <div style="background: var(--surface-subtle); border: 1px solid var(--card-border); border-radius: 12px; padding: 12px;">
+                    <div style="font-size: 13px; font-weight: 800; color: var(--text);" data-no-i18n="1">📌 ${_escHtml(d.chat?.title || d.chat?.id)}</div>
+                    <div class="srv-chips" style="margin-top: 6px;">
+                        <span class="srv-chip info" data-no-i18n="1">${_escHtml(d.chat?.type || 'CHAT')} • ${chatIdSafe}</span>
+                        ${roleChip}
+                    </div>
+                    ${(bulkPromoteBtn || copyHandlesBtn) ? `<div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px;">${bulkPromoteBtn}${copyHandlesBtn}</div>` : ''}
+                </div>
+            `;
+
+            const rowsHtml = bots.map(b => {
+                const st = b.chat_status || 'not_in_chat';
+                const stChip = st === 'admin'
+                    ? '<span class="srv-chip ok">✅ Admin</span>'
+                    : (st === 'member' ? '<span class="srv-chip warn">⚠️ Member (Not Admin)</span>'
+                    : (st === 'banned' ? '<span class="srv-chip err">⛔ Banned</span>' : '<span class="srv-chip err">❌ Not Added</span>'));
+                const handle = b.username ? `@${b.username}` : `ID ${b.bot_id}`;
+                const promBtn = (st !== 'admin' && d.can_promote)
+                    ? `<button type="button" class="primary-btn srv-inline-btn" style="padding: 6px 12px !important; font-size: 11px !important; background: linear-gradient(135deg, #10b981, #059669);" onclick="promoteBotsInChat('${chatIdSafe}', ['${_escHtml(b.key)}'])">⬆️ Promote</button>`
+                    : '';
+                return `
+                    <div class="srv-src-card" style="padding: 10px 12px;">
+                        <div class="srv-src-head" style="align-items: center;">
+                            <div style="min-width: 0; flex: 1;">
+                                <div class="srv-src-title" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px;">
+                                    <span data-no-i18n="1">${_escHtml(b.name)}</span>
+                                    ${_poolBadgeHtml(b.pool)}
+                                    ${stChip}
+                                </div>
+                                <div class="srv-src-id" data-no-i18n="1">${_escHtml(handle)}</div>
+                            </div>
+                            ${promBtn}
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            box.style.display = 'flex';
+            box.innerHTML = headerHtml + (rowsHtml || '<div class="srv-empty-notice" style="padding: 12px;">No bots in this pool.</div>');
+        }
+
+        async function checkBotsAdminInChat() {
+            const chatId = (document.getElementById('bot-admin-chat-id')?.value || '').trim();
+            const pool = document.getElementById('bot-admin-pool-filter')?.value || 'all';
+            if (!chatId) return showToast('Enter or pick a Channel/Group first.', 'error');
+            const btn = document.getElementById('bot-admin-check-btn');
+            const box = document.getElementById('bot-admin-check-results');
+            if (btn) { btn.disabled = true; btn.innerText = '⏳...'; }
+            if (box) { box.style.display = 'flex'; box.innerHTML = '<div style="font-size: 12px; color: var(--accent);">⏳ Checking bot permissions in chat...</div>'; }
+            try {
+                const res = await fetch('/api/settings/bots/check_admin', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, chat_id: chatId, pool }),
+                });
+                const d = await res.json();
+                if (d.status !== 'success') {
+                    if (box) box.innerHTML = `<div style="font-size: 12px; color: #fb7185;">❌ ${_escHtml(d.message || 'Check failed')}</div>`;
+                    return;
+                }
+                _renderBotAdminCheckResults(d);
+            } catch (_) {
+                if (box) box.innerHTML = '<div style="font-size: 12px; color: #fb7185;">❌ Network error checking admin status.</div>';
+            } finally {
+                if (btn) { btn.disabled = false; btn.innerText = '🔍 Check Admin'; }
+            }
+        }
+
+        async function promoteBotsInChat(chatId, botKeys = null) {
+            const pool = document.getElementById('bot-admin-pool-filter')?.value || 'all';
+            showToast(botKeys ? 'Promoting bot via User Session...' : 'Promoting missing bots via User Session...', 'info');
+            try {
+                const res = await fetch('/api/settings/bots/promote', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, chat_id: chatId, pool, bot_keys: botKeys }),
+                });
+                const d = await res.json();
+                const failed = (d.results || []).filter(r => !r.ok);
+                const errHint = failed.length ? ` (${failed[0].label}: ${failed[0].message})` : '';
+                showToast((d.message || 'Done') + errHint, d.status === 'success' ? 'success' : 'error');
+                await checkBotsAdminInChat();
+            } catch (_) {
+                showToast('Promotion request failed.', 'error');
+            }
+        }
+
         async function loadWorkerTokens() {
             if (!currentUser) return;
             try {
-                const res = await fetch(`/api/settings/tokens?user_id=${currentUser}`);
+                const res = await fetch(`/api/settings/tokens?user_id=${currentUser}`, { cache: 'no-store' });
                 const data = await res.json();
                 if (data.status === 'success') {
                     const sEl = document.getElementById('stream-tokens-input');
@@ -6960,6 +7204,9 @@
                     if (sEl) sEl.value = (data.stream_tokens || []).join('\n');
                     if (mEl) mEl.value = (data.music_tokens || []).join('\n');
                     if (tEl) tEl.value = (data.task_tokens || []).join('\n');
+                    const apToggle = document.getElementById('bot-auto-promote-toggle');
+                    if (apToggle) apToggle.checked = Boolean(data.auto_promote_bots);
+                    if (Array.isArray(data.bots)) renderBotRoster(data.bots);
                 }
             } catch (_) {}
         }
@@ -6993,6 +7240,7 @@
                 });
                 const data = await res.json();
                 showToast(data.message || "Tokens updated.", data.status === 'success' ? 'success' : 'error');
+                if (data.status === 'success') setTimeout(refreshBotRoster, 4500);
             } catch (e) {
                 showToast("Failed to save tokens.", "error");
             } finally {
