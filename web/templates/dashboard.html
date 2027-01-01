@@ -6305,8 +6305,10 @@
                     const p = u.permissions || {};
                     const st = u.storage || {};
                     const uid = String(u.id);
+                    const canManage = !u.is_owner && (data.caller_is_owner || rCls !== 'admin');
+                    const canKill = data.caller_is_owner || (!u.is_owner && (rCls !== 'admin' || uid === String(currentUser)));
                     const suspPill = u.suspended ? '<span class="role-pill susp">SUSPENDED</span>' : '';
-                    const permsPanel = u.is_owner ? '' : `
+                    const permsPanel = !canManage ? '' : `
                         <div class="wp-edit-panel" id="adm-perm-${uid}">
                             <div class="perm-grid">
                                 ${permDefs.map(([k, lbl]) => `
@@ -6345,9 +6347,9 @@
                                     <div class="srv-src-id">ID: ${uid} • TG: ${u.tg_session_active ? '🟢 Connected' : '⚪ Offline'}</div>
                                 </div>
                                 <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-                                    ${u.is_owner ? '' : `<button type="button" class="srv-refresh-btn" onclick="document.getElementById('adm-perm-${uid}')?.classList.toggle('open')">🔒 Restrict</button>`}
-                                    <button type="button" class="srv-refresh-btn" title="Kill running DL, Watchers & Bots" onclick="adminKillUser('${uid}')">⚡ Kill</button>
-                                    ${u.is_owner ? '' : `<button type="button" class="srv-icon-btn del" title="Remove Access" onclick="adminRemoveUser('${uid}')">🗑️</button>`}
+                                    ${canManage ? `<button type="button" class="srv-refresh-btn" onclick="document.getElementById('adm-perm-${uid}')?.classList.toggle('open')">🔒 Restrict</button>` : ''}
+                                    ${canKill ? `<button type="button" class="srv-refresh-btn" title="Kill running DL, Watchers & Bots" onclick="adminKillUser('${uid}')">⚡ Kill</button>` : ''}
+                                    ${canManage ? `<button type="button" class="srv-icon-btn del" title="Remove Access" onclick="adminRemoveUser('${uid}')">🗑️</button>` : ''}
                                 </div>
                             </div>
                             <div class="srv-chips">
