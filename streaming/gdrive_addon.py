@@ -1598,23 +1598,48 @@ async def gdrive_handle_video_redirect(item: dict, request):
             sess_g = await _video_http()
             t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
             p_end = p_off + p_len
+            part_chunk_sz = 8 * 1024 * 1024
             for p in parts_map:
                 ps, pe = int(p["start"]), int(p["end"])
                 if pe <= p_off or ps >= p_end:
                     continue
-                sub_s = max(p_off, ps) - ps
-                sub_e = min(p_end, pe) - ps - 1
+                cur_s = max(p_off, ps) - ps
+                lim_e = min(p_end, pe) - ps - 1
                 u = GDRIVE_STREAM_URL.format(file_id=p["file_id"])
-                for att in range(2):
-                    tok = await _gd_get_access_token(acc, force_refresh=(att > 0))
-                    async with sess_g.get(u, headers={"Authorization": f"Bearer {tok}", "Range": f"bytes={sub_s}-{sub_e}"}, timeout=t_out) as up:
-                        if up.status == 401 and att == 0:
-                            continue
-                        if up.status >= 400:
-                            raise RuntimeError(f"GDrive HTTP {up.status}")
-                        async for ch in up.content.iter_chunked(256 * 1024):
-                            yield ch
-                        break
+                while cur_s <= lim_e:
+                    cur_e = min(lim_e, cur_s + part_chunk_sz - 1)
+                    done_c = False
+                    for att in range(4):
+                        tok = await _gd_get_access_token(acc, force_refresh=(att > 0))
+                        async with sess_g.get(u, headers={"Authorization": f"Bearer {tok}", "Range": f"bytes={cur_s}-{cur_e}"}, timeout=t_out) as up:
+                            if up.status == 401 and att < 3:
+                                continue
+                            if up.status == 403 and part_chunk_sz > 1024 * 1024:
+                                err_b = await up.text()
+                                if "downloadQuotaExceeded" in err_b:
+                                    part_chunk_sz = 1024 * 1024
+                                    cur_e = min(lim_e, cur_s + part_chunk_sz - 1)
+                                    continue
+                            if up.status >= 400:
+                                raise RuntimeError(f"GDrive HTTP {up.status}")
+                            want = cur_e - cur_s + 1
+                            got_any = False
+                            async for ch in up.content.iter_chunked(256 * 1024):
+                                if not ch:
+                                    continue
+                                if len(ch) > want:
+                                    ch = ch[:want]
+                                yield ch
+                                cur_s += len(ch)
+                                want -= len(ch)
+                                got_any = True
+                                if want <= 0:
+                                    break
+                            if got_any:
+                                done_c = True
+                                break
+                    if not done_c:
+                        raise RuntimeError("GDrive bounded part stream stalled")
 
         resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
         try:
@@ -1715,69 +1740,161 @@ async def gdrive_handle_video_redirect(item: dict, request):
         except Exception as exc:
             logger.warning(f"[GDrive] CF Worker URL build failed, falling back to VPS stream: {exc}")
 
+    if sz <= 0:
+        try:
+            fmeta = await _gd_api_get(
+                acc,
+                f"{GDRIVE_FILES_URL}/{item['gdrive_file_id']}",
+                {"fields": "size", "supportsAllDrives": "true"},
+            )
+            sz = int(fmeta.get("size") or 0)
+        except Exception:
+            sz = 0
+    if sz <= 0:
+        return web.Response(status=502, text="GDrive file size unavailable", headers=_v_cors_headers())
+
+    range_hdr = request.headers.get("Range", "")
+    start, end, is_range = 0, sz - 1, False
+    if range_hdr:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_hdr)
+        if m:
+            first, last = m.group(1), m.group(2)
+            if first == "" and last != "":
+                start, end, is_range = max(0, sz - int(last)), sz - 1, True
+            elif first != "":
+                start = int(first)
+                end = int(last) if last != "" else sz - 1
+                is_range = True
+
+    if is_range and (start >= sz or start > end):
+        return web.Response(status=416, headers=_v_cors_headers({"Content-Range": f"bytes */{sz}"}))
+
+    start = max(0, min(start, sz - 1))
+    end = max(start, min(end, sz - 1))
+    bytes_needed = end - start + 1
+
+    if request.method == "HEAD":
+        h_out = {
+            "Content-Type": mime,
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(bytes_needed),
+            "Cache-Control": "no-store",
+        }
+        if is_range:
+            h_out["Content-Range"] = f"bytes {start}-{end}/{sz}"
+        return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(h_out))
+
     sess = await _video_http()
-    req_range = request.headers.get("Range")
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
     plain_url = f"https://www.googleapis.com/drive/v3/files/{item['gdrive_file_id']}?alt=media&supportsAllDrives=true"
     cur_url = drive_url
+    chunk_sz = 16 * 1024 * 1024  # Bounded chunks bypass GDrive open-range 403 downloadQuotaExceeded
+    cur = start
+    resp = None
 
-    for attempt in range(3):
-        tok = access_token if attempt == 0 else await _gd_get_access_token(acc, force_refresh=True)
-        up_headers = {"Authorization": f"Bearer {tok}"}
-        if req_range:
-            up_headers["Range"] = req_range
+    try:
+        while cur <= end:
+            if request.transport is None or request.transport.is_closing():
+                return resp if resp is not None else web.Response(status=499)
 
-        try:
-            async with sess.request(request.method, cur_url, headers=up_headers, timeout=timeout) as up:
-                if up.status == 401 and attempt < 2:
-                    continue
-                if up.status == 403 and attempt < 2:
-                    err_txt = await up.text()
-                    if "downloadQuotaExceeded" not in err_txt and cur_url != plain_url:
-                        cur_url = plain_url
-                        continue
-                    if "rateLimitExceeded" in err_txt or "userRateLimitExceeded" in err_txt:
-                        await asyncio.sleep(1.2 * (attempt + 1))
-                        continue
-                    logger.warning(f"[GDrive] Stream HTTP 403 for {item.get('id')}: {err_txt[:240]}")
-                    return web.Response(status=403, text=err_txt[:500], headers=_v_cors_headers())
-                if up.status in (429, 500, 502, 503) and attempt < 2:
-                    await asyncio.sleep(1.0 * (attempt + 1))
-                    continue
-                if up.status >= 400:
-                    err_txt = await up.text()
-                    logger.warning(f"[GDrive] Stream HTTP {up.status} for {item.get('id')}: {err_txt[:200]}")
-                    return web.Response(status=up.status, text=err_txt[:500], headers=_v_cors_headers())
+            chunk_end = min(end, cur + chunk_sz - 1)
+            chunk_done = False
 
-                out_headers = {
-                    "Content-Type": up.headers.get("Content-Type") or mime,
-                    "Accept-Ranges": "bytes",
-                    "Cache-Control": "no-store",
+            for attempt in range(4):
+                tok = access_token if (cur == start and attempt == 0) else await _gd_get_access_token(acc, force_refresh=(attempt > 0))
+                up_headers = {
+                    "Authorization": f"Bearer {tok}",
+                    "Range": f"bytes={cur}-{chunk_end}",
                 }
-                for hk in ("Content-Length", "Content-Range"):
-                    if up.headers.get(hk):
-                        out_headers[hk] = up.headers[hk]
-
-                resp = web.StreamResponse(status=up.status, headers=_v_cors_headers(out_headers))
-                await resp.prepare(request)
-                if request.method != "HEAD":
-                    try:
-                        async for chunk in up.content.iter_chunked(256 * 1024):
-                            await resp.write(chunk)
-                    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, aiohttp.ClientError):
-                        pass
                 try:
-                    await resp.write_eof()
-                except Exception:
-                    pass
-                return resp
-        except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
-            return web.Response(status=499)
-        except Exception as exc:
-            if attempt == 0:
-                continue
-            logger.warning(f"[GDrive] WebDAV/M3U proxy error for {item.get('id')}: {exc}")
-            return web.Response(status=502, text=f"GDrive stream error: {exc}", headers=_v_cors_headers())
+                    async with sess.get(cur_url, headers=up_headers, timeout=timeout) as up:
+                        if up.status == 401 and attempt < 3:
+                            continue
+                        if up.status == 403:
+                            err_txt = await up.text()
+                            if "downloadQuotaExceeded" in err_txt and chunk_sz > 1024 * 1024:
+                                chunk_sz = 4 * 1024 * 1024 if chunk_sz > 4 * 1024 * 1024 else 1024 * 1024
+                                chunk_end = min(end, cur + chunk_sz - 1)
+                                continue
+                            if "downloadQuotaExceeded" not in err_txt and cur_url != plain_url and attempt < 3:
+                                cur_url = plain_url
+                                continue
+                            if ("rateLimitExceeded" in err_txt or "userRateLimitExceeded" in err_txt) and attempt < 3:
+                                await asyncio.sleep(1.2 * (attempt + 1))
+                                continue
+                            logger.warning(f"[GDrive] Stream HTTP 403 for {item.get('id')} (chunk={chunk_sz}): {err_txt[:240]}")
+                            if resp is None:
+                                return web.Response(status=403, text=err_txt[:500], headers=_v_cors_headers())
+                            return resp
+                        if up.status in (429, 500, 502, 503) and attempt < 3:
+                            await asyncio.sleep(1.0 * (attempt + 1))
+                            continue
+                        if up.status >= 400 or (up.status == 200 and cur > 0):
+                            err_txt = await up.text()
+                            logger.warning(f"[GDrive] Stream HTTP {up.status} for {item.get('id')}: {err_txt[:200]}")
+                            if resp is None:
+                                return web.Response(status=up.status if up.status >= 400 else 502, text=err_txt[:500], headers=_v_cors_headers())
+                            return resp
+
+                        if resp is None:
+                            out_headers = {
+                                "Content-Type": up.headers.get("Content-Type") or mime,
+                                "Accept-Ranges": "bytes",
+                                "Content-Length": str(bytes_needed),
+                                "Cache-Control": "no-store",
+                            }
+                            if is_range:
+                                out_headers["Content-Range"] = f"bytes {start}-{end}/{sz}"
+                            resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_headers))
+                            await resp.prepare(request)
+
+                        want_left = chunk_end - cur + 1
+                        got_any = False
+                        async for data_chunk in up.content.iter_chunked(256 * 1024):
+                            if request.transport is None or request.transport.is_closing():
+                                return resp
+                            if not data_chunk:
+                                continue
+                            if len(data_chunk) > want_left:
+                                data_chunk = data_chunk[:want_left]
+                            await resp.write(data_chunk)
+                            cur += len(data_chunk)
+                            want_left -= len(data_chunk)
+                            got_any = True
+                            if want_left <= 0:
+                                break
+
+                        if not got_any:
+                            if attempt < 3:
+                                await asyncio.sleep(0.5)
+                                continue
+                            break
+                        chunk_done = True
+                        break
+                except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+                    return resp if resp is not None else web.Response(status=499)
+                except Exception as exc:
+                    if attempt < 3:
+                        await asyncio.sleep(0.8 * (attempt + 1))
+                        continue
+                    logger.warning(f"[GDrive] Bounded stream error for {item.get('id')}: {exc}")
+                    if resp is None:
+                        return web.Response(status=502, text=f"GDrive stream error: {exc}", headers=_v_cors_headers())
+                    return resp
+
+            if not chunk_done:
+                if resp is None:
+                    return web.Response(status=502, text="GDrive stream failed", headers=_v_cors_headers())
+                break
+
+        if resp is not None:
+            try:
+                await resp.write_eof()
+            except Exception:
+                pass
+            return resp
+    except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
+        return resp if resp is not None else web.Response(status=499)
 
     return web.Response(status=502, text="GDrive stream failed", headers=_v_cors_headers())
 
