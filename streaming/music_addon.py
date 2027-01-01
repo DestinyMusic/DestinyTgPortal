@@ -2901,6 +2901,18 @@ def _music_direct_worker_url(track, count_dispatch: bool = False, ttl: int = 172
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
     if wp is None:
         return None
+    # Avoid 206 mid-track cutoffs on lossless FLAC/ALAC/Atmos when stateless Free Worker clamps each response
+    sz_b = int(track.get("sizeBytes") or 0)
+    try:
+        cand = wp.pick_worker(feature="music", est_bytes=sz_b, count_dispatch=False, require_mtproto=True)
+        if cand:
+            rt = wp._get_rt(cand["id"]) if hasattr(wp, "_get_rt") else {}
+            if rt.get("mode") == "mtproto-stateless":
+                w_cap_mb = int(rt.get("max_window_mb") or 8)
+                if sz_b > (w_cap_mb * 1024 * 1024):
+                    return None
+    except Exception:
+        pass
     try:
         tid = str(track["id"])
         is_atmos = bool(track.get("isAtmos")) or track.get("format") == "eac3-joc"
