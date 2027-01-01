@@ -6,8 +6,20 @@ from pyrogram.handlers import MessageHandler
 
 WATCHER_QUEUES = defaultdict(asyncio.Queue)
 WATCHER_WORKERS = {}
+WATCHER_LIVE_STATE = {}      # wid_str -> live transfer/copy state for Dashboard watcher cards
 _WATCHER_PEER_CACHE = {}     # (id(client), str(source_id)) -> (resolved_cid, monotonic_expiry)
 _WATCHER_RETRY_COUNTS = {}   # (wid_str, int(msg_id)) -> retry_count
+
+
+def _set_watcher_state(wid_str: str, phase: str, detail: str = "", current_file: str = "", task_uuid: str = None, msg_id=None):
+    WATCHER_LIVE_STATE[wid_str] = {
+        "phase": str(phase or "Listening"),
+        "detail": str(detail or ""),
+        "current_file": str(current_file or ""),
+        "task_uuid": task_uuid,
+        "msg_id": msg_id,
+        "updated_at": time.time(),
+    }
 
 async def start_watcher_worker(wid_str):
     """Ensure exactly one live worker task exists for this watcher."""
@@ -27,6 +39,7 @@ async def watcher_worker_loop(wid_str):
                     WATCHER_WORKERS.pop(wid_str, None)
                     WATCHER_QUEUES.pop(wid_str, None)
                     WATCHER_DEDUPE_CACHE.pop(wid_str, None)
+                    WATCHER_LIVE_STATE.pop(wid_str, None)
                     break
 
                 owner_id = int(watcher["user_id"])
@@ -143,12 +156,15 @@ async def watcher_worker_loop(wid_str):
                         )
                         continue
 
+                w_fname = media_filename(msg, msg.id)
                 if delay > 0:
+                    _set_watcher_state(wid_str, "Delay", f"Waiting {delay}s before forwarding...", current_file=w_fname, msg_id=msg.id)
                     await asyncio.sleep(delay)
                     if not await db.db.watchers.find_one({"_id": watcher_db_id}, {"_id": 1}):
                         WATCHER_WORKERS.pop(wid_str, None)
                         WATCHER_QUEUES.pop(wid_str, None)
                         WATCHER_DEDUPE_CACHE.pop(wid_str, None)
+                        WATCHER_LIVE_STATE.pop(wid_str, None)
                         break
                     if not await db.has_permission(owner_id, "allow_watch"):
                         continue
@@ -196,6 +212,7 @@ async def watcher_worker_loop(wid_str):
                         WATCHER_MEDIA_GROUPS[group_cache_key] = True
 
                         try:
+                            _set_watcher_state(wid_str, "Copying", "Fast-copying album...", current_file=w_fname, msg_id=msg.id)
                             await USER_FLOOD_LOCKS[owner_id].wait_if_locked()
                             try:
                                 m_group = await fetcher.get_media_group(source_id, msg.id)
@@ -231,6 +248,7 @@ async def watcher_worker_loop(wid_str):
                                 if delay > 0 and group_size > 1:
                                     await asyncio.sleep(delay * (group_size - 1))
                         except FloodWait as e:
+                            _set_watcher_state(wid_str, "FloodWait", f"Rate limit: waiting {e.value + 5}s...", current_file=w_fname, msg_id=msg.id)
                             USER_FLOOD_LOCKS[owner_id].set_lock(e.value + 5)
                             await asyncio.sleep(e.value + 5)
                             try:
@@ -258,6 +276,7 @@ async def watcher_worker_loop(wid_str):
 
                     else:
                         try:
+                            _set_watcher_state(wid_str, "Copying", f"Fast-copying {msg_type}...", current_file=w_fname, msg_id=msg.id)
                             await USER_FLOOD_LOCKS[owner_id].wait_if_locked()
                             try:
                                 copy_res = await safe_send(
@@ -285,6 +304,7 @@ async def watcher_worker_loop(wid_str):
                                 processed_successfully = True
 
                         except FloodWait as e:
+                            _set_watcher_state(wid_str, "FloodWait", f"Rate limit: waiting {e.value + 5}s...", current_file=w_fname, msg_id=msg.id)
                             USER_FLOOD_LOCKS[owner_id].set_lock(e.value + 5)
                             await asyncio.sleep(e.value + 5)
                             try:
@@ -327,8 +347,12 @@ async def watcher_worker_loop(wid_str):
                         "dest_title_name": watcher.get("dest_title", "Destination"),
                         "source_title": watcher.get("source_title", "Source"),
                         "item": f"Live Watcher ID: {msg.id}",
+                        "current_file": w_fname,
+                        "phase": "Preparing",
+                        "phase_detail": "Starting watcher transfer...",
                         "started": time.time(),
                         "is_watcher": True,
+                        "watcher_id": wid_str,
                         "source_id": source_id,
                         "include_keywords": include_keywords,
                         "exclude_keywords": exclude_keywords,
@@ -336,6 +360,7 @@ async def watcher_worker_loop(wid_str):
                         "thumb_file_id": watcher.get("thumb_file_id"),
                         "thumb_b64": watcher.get("thumb_b64"),
                     }
+                    _set_watcher_state(wid_str, "Transferring", "Download/upload in progress...", current_file=w_fname, task_uuid=task_uuid, msg_id=msg.id)
 
                     result_reason = None
                     sub_task = None
@@ -405,10 +430,13 @@ async def watcher_worker_loop(wid_str):
                 logger.error(f"Fatal error in watcher worker {wid_str}: {outer_e}", exc_info=True)
             finally:
                 queue.task_done()
+                if queue.empty():
+                    WATCHER_LIVE_STATE.pop(wid_str, None)
     except asyncio.CancelledError:
         WATCHER_WORKERS.pop(wid_str, None)
         WATCHER_QUEUES.pop(wid_str, None)
         WATCHER_DEDUPE_CACHE.pop(wid_str, None)
+        WATCHER_LIVE_STATE.pop(wid_str, None)
 
 async def process_watcher_message(client, message):
     chat_id = message.chat.id
