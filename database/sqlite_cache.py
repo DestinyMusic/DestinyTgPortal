@@ -1637,8 +1637,9 @@ class TenantSQLiteStore:
                     elif not re.search(rf"(?i)\b(?:part|cd|disc|disk)[\s._-]*0*{seg_p}\b", raw_fname):
                         raw_fname = f"{raw_fname} - Part {seg_p}"
 
-                if mtype == "movie" or is_ani_mov:
-                    p1 = "03 - Anime Movies" if is_ani_mov else "01 - Movies"
+                is_asian_mov = 1 if clean.get("is_asian_movie") else 0
+                if mtype == "movie" or is_ani_mov or is_asian_mov:
+                    p1 = "03 - Anime Movies" if is_ani_mov else ("04 - Asian Movies" if is_asian_mov else "01 - Movies")
                     p2 = q_bucket_fn(clean) if callable(q_bucket_fn) else "04 - SD & Other"
                     p3 = title_dir
                 else:
