@@ -81,15 +81,19 @@ async def watcher_worker_loop(wid_str):
                     _WATCHER_PEER_CACHE.pop(peer_ck, None)
                     logger.warning(f"Watcher {wid_str}: could not fetch {source_id}/{msg_id}: {fetch_err}")
                     err_str = str(fetch_err).lower()
+                    fw_val = int(getattr(fetch_err, "value", 0) or 0)
 
-                    if any(tok in err_str for tok in ("peer_id_invalid", "username not found", "flood", "network", "timeout", "connection")):
+                    if fw_val > 0 or any(tok in err_str for tok in ("peer_id_invalid", "username not found", "flood", "network", "timeout", "connection")):
                         rkey = (wid_str, int(msg_id))
                         retries = _WATCHER_RETRY_COUNTS.get(rkey, 0) + 1
                         if retries <= 3:
                             if len(_WATCHER_RETRY_COUNTS) > 2048:
                                 _WATCHER_RETRY_COUNTS.clear()
                             _WATCHER_RETRY_COUNTS[rkey] = retries
-                            await asyncio.sleep(5 * retries)
+                            wait_s = (fw_val + 5) if fw_val > 0 else (5 * retries)
+                            if fw_val > 0:
+                                USER_FLOOD_LOCKS[owner_id].set_lock(wait_s)
+                            await asyncio.sleep(wait_s)
                             await WATCHER_QUEUES[wid_str].put(msg_id)
                             continue
                         _WATCHER_RETRY_COUNTS.pop(rkey, None)
@@ -142,17 +146,27 @@ async def watcher_worker_loop(wid_str):
                     actual_thread = getattr(msg, "message_thread_id", None)
                     if actual_thread is None:
                         actual_thread = getattr(msg, "reply_to_top_message_id", None)
-                    if actual_thread is None:
-                        actual_thread = getattr(msg, "reply_to_message_id", None)
-
                     if actual_thread is None and getattr(msg, "id", None) == int(source_thread):
                         actual_thread = int(source_thread)
 
-                    if actual_thread != int(source_thread):
+                    is_general_match = (int(source_thread) == 1 and actual_thread is None)
+                    if not is_general_match and actual_thread != int(source_thread):
                         log_file_result("watcher", owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id), "SKIPPED", f"topic filter mismatch: expected {source_thread}, got {actual_thread}")
                         await db.db.watchers.update_one(
                             {"_id": watcher_db_id},
                             {"$max": {"last_msg_id": int(msg.id)}, "$inc": {"stats.skipped": 1}}
+                        )
+                        continue
+
+                # Skip already-copied album members BEFORE sleeping `delay`
+                group_cache_key = None
+                if getattr(msg, "media_group_id", None):
+                    group_cache_key = f"{owner_id}_{source_id}_{msg.media_group_id}_{dest_id}_{dest_thread}"
+                    if WATCHER_MEDIA_GROUPS.get(group_cache_key):
+                        log_file_result("watcher", owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id), "SKIPPED", "duplicate member of an already processed media group")
+                        await db.db.watchers.update_one(
+                            {"_id": watcher_db_id},
+                            {"$max": {"last_msg_id": int(msg.id)}}
                         )
                         continue
 
@@ -189,6 +203,20 @@ async def watcher_worker_loop(wid_str):
                         )
                         upload_client = connected_workers[best_i]
 
+                # Warm public channel peer on worker bot once so copy_message works directly without falling back to User Session
+                src_uname = getattr(getattr(msg, "chat", None), "username", None)
+                if src_uname and upload_client is not fetcher:
+                    up_ck = (id(upload_client), str(source_id))
+                    if now_m >= (_WATCHER_PEER_CACHE.get(up_ck) or (0, 0))[1]:
+                        try:
+                            await upload_client.resolve_peer(source_id)
+                        except Exception:
+                            try:
+                                await upload_client.get_chat(src_uname)
+                            except Exception:
+                                pass
+                        _WATCHER_PEER_CACHE[up_ck] = (source_id, now_m + 600.0)
+
                 await db.db.watchers.update_one(
                     {"_id": watcher_db_id},
                     {"$set": {"fetcher": _get_client_label(fetcher), "uploader": _get_client_label(upload_client)}}
@@ -198,101 +226,41 @@ async def watcher_worker_loop(wid_str):
                 has_cleanup_tags = bool(watcher.get("cleanup_keywords"))
 
                 if not is_restricted and not is_content_protected and not has_custom_thumb and not has_cleanup_tags:
-                    if getattr(msg, "media_group_id", None):
-                        group_cache_key = f"{owner_id}_{source_id}_{msg.media_group_id}_{dest_id}_{dest_thread}"
-                        if WATCHER_MEDIA_GROUPS.get(group_cache_key):
-                            log_file_result("watcher", owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id), "SKIPPED", "duplicate member of an already processed media group")
-                            await db.db.watchers.update_one(
-                                {"_id": watcher_db_id},
-                                {"$max": {"last_msg_id": int(msg.id)}}
-                            )
-                            continue
-                        if len(WATCHER_MEDIA_GROUPS) > 5000:
-                            WATCHER_MEDIA_GROUPS.clear()
-                        WATCHER_MEDIA_GROUPS[group_cache_key] = True
-
+                    is_album = bool(getattr(msg, "media_group_id", None))
+                    group_size = 1
+                    if is_album:
                         try:
-                            _set_watcher_state(wid_str, "Copying", "Fast-copying album...", current_file=w_fname, msg_id=msg.id)
-                            await USER_FLOOD_LOCKS[owner_id].wait_if_locked()
-                            try:
-                                m_group = await fetcher.get_media_group(source_id, msg.id)
-                            except Exception:
-                                m_group = [msg]
+                            m_group = await fetcher.get_media_group(source_id, msg.id)
                             group_size = len(m_group)
+                        except Exception:
+                            group_size = 1
 
-                            try:
-                                copy_res = await safe_send(
-                                    upload_client, owner_id, dest_id, None, True,
-                                    upload_client.copy_media_group,
-                                    chat_id=dest_id,
-                                    from_chat_id=source_id,
-                                    message_id=msg.id,
-                                    message_thread_id=dest_thread
-                                )
-                            except Exception:
-                                if owner_client and owner_client.is_connected:
-                                    await db.db.watchers.update_one({"_id": watcher_db_id}, {"$set": {"uploader": _get_client_label(owner_client)}})
-                                    copy_res = await safe_send(
-                                        owner_client, owner_id, dest_id, None, False,
-                                        owner_client.copy_media_group,
-                                        chat_id=dest_id,
-                                        from_chat_id=source_id,
-                                        message_id=msg.id,
-                                        message_thread_id=dest_thread
-                                    )
-                                else:
-                                    copy_res = False
+                    copy_fn_name = "copy_media_group" if is_album else "copy_message"
+                    phase_txt = "Fast-copying album..." if is_album else f"Fast-copying {msg_type}..."
 
-                            if copy_res:
-                                processed_successfully = True
-                                if delay > 0 and group_size > 1:
-                                    await asyncio.sleep(delay * (group_size - 1))
-                        except FloodWait as e:
-                            _set_watcher_state(wid_str, "FloodWait", f"Rate limit: waiting {e.value + 5}s...", current_file=w_fname, msg_id=msg.id)
-                            USER_FLOOD_LOCKS[owner_id].set_lock(e.value + 5)
-                            await asyncio.sleep(e.value + 5)
-                            try:
-                                if owner_client and owner_client.is_connected:
-                                    await db.db.watchers.update_one({"_id": watcher_db_id}, {"$set": {"uploader": _get_client_label(owner_client)}})
-                                    copy_res = await safe_send(
-                                        owner_client, owner_id, dest_id, None, False,
-                                        owner_client.copy_media_group,
-                                        chat_id=dest_id, from_chat_id=source_id,
-                                        message_id=msg.id, message_thread_id=dest_thread
-                                    )
-                                    processed_successfully = bool(copy_res)
-                            except Exception as retry_err:
-                                logger.warning(
-                                    "FILE_ATTEMPT scope=watcher user_id=%s task_id=%s source_id=%s message_id=%s file=%r stage=fast-copy-retry reason=%r",
-                                    owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id),
-                                    f"{type(retry_err).__name__}: {retry_err}",
-                                )
-                        except Exception as e:
-                            logger.warning(
-                                "FILE_ATTEMPT scope=watcher user_id=%s task_id=%s source_id=%s message_id=%s file=%r stage=fast-copy reason=%r; trying download/upload path",
-                                owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id),
-                                f"{type(e).__name__}: {e}",
-                            )
-
-                    else:
+                    for attempt in range(2):
                         try:
-                            _set_watcher_state(wid_str, "Copying", f"Fast-copying {msg_type}...", current_file=w_fname, msg_id=msg.id)
+                            _set_watcher_state(wid_str, "Copying", phase_txt, current_file=w_fname, msg_id=msg.id)
                             await USER_FLOOD_LOCKS[owner_id].wait_if_locked()
                             try:
                                 copy_res = await safe_send(
                                     upload_client, owner_id, dest_id, None, True,
-                                    upload_client.copy_message,
+                                    getattr(upload_client, copy_fn_name),
                                     chat_id=dest_id,
                                     from_chat_id=source_id,
                                     message_id=msg.id,
                                     message_thread_id=dest_thread
                                 )
-                            except Exception:
+                            except FloodWait:
+                                raise
+                            except Exception as bot_err:
+                                if "CHAT_FORWARDS_RESTRICTED" in str(bot_err) or "RESTRICTED" in str(bot_err):
+                                    raise
                                 if owner_client and owner_client.is_connected:
                                     await db.db.watchers.update_one({"_id": watcher_db_id}, {"$set": {"uploader": _get_client_label(owner_client)}})
                                     copy_res = await safe_send(
                                         owner_client, owner_id, dest_id, None, False,
-                                        owner_client.copy_message,
+                                        getattr(owner_client, copy_fn_name),
                                         chat_id=dest_id,
                                         from_chat_id=source_id,
                                         message_id=msg.id,
@@ -300,28 +268,26 @@ async def watcher_worker_loop(wid_str):
                                     )
                                 else:
                                     copy_res = False
+
                             if copy_res:
                                 processed_successfully = True
-
+                                if is_album and group_cache_key:
+                                    if len(WATCHER_MEDIA_GROUPS) > 5000:
+                                        WATCHER_MEDIA_GROUPS.clear()
+                                    WATCHER_MEDIA_GROUPS[group_cache_key] = True
+                                    if delay > 0 and group_size > 1:
+                                        await asyncio.sleep(delay * (group_size - 1))
+                            break
                         except FloodWait as e:
-                            _set_watcher_state(wid_str, "FloodWait", f"Rate limit: waiting {e.value + 5}s...", current_file=w_fname, msg_id=msg.id)
-                            USER_FLOOD_LOCKS[owner_id].set_lock(e.value + 5)
-                            await asyncio.sleep(e.value + 5)
-                            try:
-                                if owner_client and owner_client.is_connected:
-                                    await db.db.watchers.update_one({"_id": watcher_db_id}, {"$set": {"uploader": _get_client_label(owner_client)}})
-                                    copy_res = await safe_send(
-                                        owner_client, owner_id, dest_id, None, False,
-                                        owner_client.copy_message,
-                                        chat_id=dest_id, from_chat_id=source_id,
-                                        message_id=msg.id, message_thread_id=dest_thread
-                                    )
-                                    processed_successfully = bool(copy_res)
-                            except Exception as retry_err:
+                            wait_s = int(e.value) + 5
+                            _set_watcher_state(wid_str, "FloodWait", f"Rate limit: waiting {wait_s}s...", current_file=w_fname, msg_id=msg.id)
+                            USER_FLOOD_LOCKS[owner_id].set_lock(wait_s)
+                            await asyncio.sleep(wait_s)
+                            if attempt == 1:
                                 logger.warning(
                                     "FILE_ATTEMPT scope=watcher user_id=%s task_id=%s source_id=%s message_id=%s file=%r stage=fast-copy-retry reason=%r",
                                     owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id),
-                                    f"{type(retry_err).__name__}: {retry_err}",
+                                    f"FloodWait persisted ({e.value}s)",
                                 )
                         except Exception as e:
                             logger.warning(
@@ -329,6 +295,7 @@ async def watcher_worker_loop(wid_str):
                                 owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id),
                                 f"{type(e).__name__}: {e}",
                             )
+                            break
 
                 if processed_successfully:
                     log_file_result("watcher", owner_id, wid_str, source_id, msg.id, media_filename(msg, msg.id), "SUCCESS")
@@ -439,8 +406,10 @@ async def watcher_worker_loop(wid_str):
         WATCHER_LIVE_STATE.pop(wid_str, None)
 
 async def process_watcher_message(client, message):
+    if not message or not getattr(message, "chat", None):
+        return
     chat_id = message.chat.id
-    
+
     # 👇 NEW: INSTANT EVENT LOOP RELIEF
     if chat_id not in GLOBAL_WATCHER_SOURCES:
         return
@@ -448,22 +417,20 @@ async def process_watcher_message(client, message):
     topic_id = getattr(message, "message_thread_id", None)
     if topic_id is None:
         topic_id = getattr(message, "reply_to_top_message_id", None)
-    if topic_id is None:
-        topic_id = getattr(message, "reply_to_message_id", None)
 
     cursor = await db.get_watchers_for_source(chat_id, topic_id)
     watchers = await cursor.to_list(length=100)
 
-    # 🟢 FIX: Always merge global chat watchers (source_thread = None)
-    # This prevents the bot from ignoring messages inside topics when the whole group is watched.
+    # Merge global chat watchers (source_thread=None) when inside a topic,
+    # and General-topic watchers (source_thread=1) when topic_id is None.
     if topic_id is not None:
         cursor_global = await db.get_watchers_for_source(chat_id, None)
         watchers.extend(await cursor_global.to_list(length=100))
+    else:
+        cursor_gen = await db.get_watchers_for_source(chat_id, 1)
+        watchers.extend(await cursor_gen.to_list(length=100))
 
     # 🟢 Live Listener ONLY pushes IDs to the queue now!
-    # Use a bounded recent-event cache rather than remembering only the last
-    # event. Bot/user updates can arrive interleaved, so a one-entry cache can
-    # still enqueue the same message twice.
     for w in watchers:
         w_owner = int(w.get("user_id", 0))
         if not await db.has_permission(w_owner, "allow_watch"):
@@ -471,7 +438,7 @@ async def process_watcher_message(client, message):
 
         wid = str(w["_id"])
 
-        dedupe_key = (message.chat.id, topic_id, message.id)
+        dedupe_key = (chat_id, message.id)
 
         cache = WATCHER_DEDUPE_CACHE[wid]
         if dedupe_key in cache:
