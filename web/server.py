@@ -641,6 +641,89 @@ async def _api_password_handler(request):
     except Exception:
         return web.json_response({"status": "error"}, status=400)
 
+def _resolve_task_progress(t_id: str, info: dict) -> dict:
+    """Computes consistent phase, byte progress, speed, ETA, and percent across all task types."""
+    tot = int(info.get("total", 0) or 0)
+    curr = int(info.get("current", 0) or 0)
+    batch_pct = min(100.0, (curr / tot * 100.0)) if tot > 0 else 0.0
+
+    prog_down = PROGRESS.get(f"{t_id}:down")
+    prog_up = PROGRESS.get(f"{t_id}:up")
+
+    raw_phase = str(info.get("phase") or "").strip()
+    phase_detail = str(info.get("phase_detail") or "").strip()
+    part_index = info.get("part_index")
+    part_total = info.get("part_total")
+    part_suffix = f" (Part {part_index}/{part_total})" if (part_index and part_total) else ""
+
+    explicit_non_transfer = {
+        "Starting", "Preparing", "Scanning", "Copying", "Delay", "Waiting",
+        "Cleaning Metadata", "Splitting", "Preparing Upload", "Finalizing",
+        "Queued", "FloodWait",
+    }
+
+    phase = raw_phase or "Processing"
+    speed = 0.0
+    eta = 0
+    file_current = 0
+    file_total = 0
+    percent = batch_pct
+
+    if raw_phase in explicit_non_transfer:
+        active_prog = prog_up if prog_up is not None else prog_down
+        if raw_phase in ("Cleaning Metadata", "Splitting", "Preparing Upload", "Finalizing"):
+            if active_prog:
+                file_total = int(active_prog.get("total", 0) or 0)
+                file_current = file_total if file_total > 0 else int(active_prog.get("current", 0) or 0)
+            percent = 100.0
+        elif raw_phase in ("FloodWait", "Queued") and active_prog and int(active_prog.get("total", 0) or 0) > 0:
+            file_current = int(active_prog.get("current", 0) or 0)
+            file_total = int(active_prog.get("total", 0) or 0)
+            percent = float(active_prog.get("percent", 0.0) or 0.0)
+        else:
+            percent = batch_pct
+    elif prog_up is not None and (raw_phase in ("", "Uploading") or int(prog_up.get("current", 0) or 0) > 0):
+        file_current = int(prog_up.get("current", 0) or 0)
+        file_total = int(prog_up.get("total", 0) or 0)
+        if file_total > 0 and file_current >= file_total:
+            phase = f"Finalizing on Telegram{part_suffix}"
+            file_current = file_total
+            percent = 100.0
+        else:
+            phase = f"Uploading{part_suffix}"
+            speed = float(prog_up.get("speed", 0) or 0)
+            eta = int(prog_up.get("eta") or 0)
+            percent = float(prog_up.get("percent", 0.0) or 0.0)
+    elif prog_down is not None and (raw_phase in ("", "Downloading") or int(prog_down.get("current", 0) or 0) > 0):
+        file_current = int(prog_down.get("current", 0) or 0)
+        file_total = int(prog_down.get("total", 0) or 0)
+        if file_total > 0 and file_current >= file_total:
+            phase = "Finalizing Download"
+            file_current = file_total
+            percent = 100.0
+        else:
+            phase = "Downloading"
+            speed = float(prog_down.get("speed", 0) or 0)
+            eta = int(prog_down.get("eta") or 0)
+            percent = float(prog_down.get("percent", 0.0) or 0.0)
+    else:
+        phase = raw_phase or "Processing"
+        percent = batch_pct
+
+    return {
+        "phase": phase,
+        "phase_detail": phase_detail,
+        "speed": speed,
+        "eta": eta,
+        "file_current": file_current,
+        "file_total": file_total,
+        "percent": round(max(0.0, min(100.0, percent)), 2),
+        "batch_percent": round(max(0.0, min(100.0, batch_pct)), 2),
+        "part_index": part_index,
+        "part_total": part_total,
+    }
+
+
 async def _api_stats_handler(request):
     user_id = request["authenticated_user_id"]
 
@@ -653,53 +736,10 @@ async def _api_stats_handler(request):
     # User-specific tasks
     user_tasks = ACTIVE_PROCESSES.get(user_id, {})
     task_details = []
-    for t_id, info in user_tasks.items():
-        tot = info.get("total", 0)
-        curr = info.get("current", 0)
-        
-        prog_down = PROGRESS.get(f"{t_id}:down")
-        prog_up = PROGRESS.get(f"{t_id}:up")
-        
-        phase = "Processing"
-        speed = 0
-        eta = 0
-        file_current = 0
-        file_total = 0
-        percent = 0.0
-
-        if prog_up and prog_up["current"] > 0:
-            if prog_up["total"] > 0 and prog_up["current"] >= prog_up["total"]:
-                phase = "Finalizing on Telegram..."
-                speed = 0
-                eta = 0
-                file_current = prog_up["total"]
-                file_total = prog_up["total"]
-                percent = 100.0
-            else:
-                phase = "Uploading"
-                speed = prog_up["speed"]
-                eta = prog_up["eta"]
-                file_current = prog_up["current"]
-                file_total = prog_up["total"]
-                percent = prog_up.get("percent", 0.0)
-        elif prog_down and prog_down["current"] > 0:
-            if prog_down["total"] > 0 and prog_down["current"] >= prog_down["total"]:
-                phase = "Finalizing Download..."
-                speed = 0
-                eta = 0
-                file_current = prog_down["total"]
-                file_total = prog_down["total"]
-                percent = 100.0
-            else:
-                phase = "Downloading"
-                speed = prog_down["speed"]
-                eta = prog_down["eta"]
-                file_current = prog_down["current"]
-                file_total = prog_down["total"]
-                percent = prog_down.get("percent", 0.0)
-        else:
-            if tot > 0:
-                percent = (curr / tot * 100)
+    for t_id, info in list(user_tasks.items()):
+        tot = int(info.get("total", 0) or 0)
+        curr = int(info.get("current", 0) or 0)
+        tp = _resolve_task_progress(t_id, info)
 
         src_name = info.get("source_title")
         if not src_name or src_name == "Unknown Source":
@@ -709,14 +749,19 @@ async def _api_stats_handler(request):
             "id": t_id,
             "name": src_name,
             "dest": info.get("dest_title_name", "DM"),
+            "is_watcher": bool(info.get("is_watcher", False)),
             "batch_current": curr,
             "batch_total": tot,
-            "phase": phase,
-            "speed": speed,
-            "eta": eta,
-            "file_current": file_current,
-            "file_total": file_total,
-            "percent": percent,
+            "batch_percent": tp["batch_percent"],
+            "phase": tp["phase"],
+            "phase_detail": tp["phase_detail"],
+            "part_index": tp["part_index"],
+            "part_total": tp["part_total"],
+            "speed": tp["speed"],
+            "eta": tp["eta"],
+            "file_current": tp["file_current"],
+            "file_total": tp["file_total"],
+            "percent": tp["percent"],
             "success": info.get("success", 0),
             "skipped": info.get("skipped", 0),
             "failed": info.get("failed", 0),
@@ -732,13 +777,46 @@ async def _api_stats_handler(request):
             "thumb_b64": info.get("thumb_b64")
         })
 
-    # User-specific watchers
+    # User-specific watchers (enriched with live transfer/copy status)
+    w_live_map = globals().get("WATCHER_LIVE_STATE") or {}
+    w_queues = globals().get("WATCHER_QUEUES") or {}
     watcher_cursor = db.db.watchers.find({"user_id": user_id})
     watcher_details = []
     async for w in watcher_cursor:
+        wid_str = str(w["_id"])
         stats = w.get("stats", {})
+        w_live = w_live_map.get(wid_str)
+        live_info = None
+        if isinstance(w_live, dict):
+            w_tid = w_live.get("task_uuid")
+            if w_tid and w_tid in user_tasks:
+                w_tp = _resolve_task_progress(w_tid, user_tasks[w_tid])
+                live_info = {
+                    "phase": w_tp["phase"],
+                    "detail": w_tp["phase_detail"],
+                    "current_file": user_tasks[w_tid].get("current_file") or w_live.get("current_file", ""),
+                    "percent": w_tp["percent"],
+                    "speed": w_tp["speed"],
+                    "eta": w_tp["eta"],
+                    "file_current": w_tp["file_current"],
+                    "file_total": w_tp["file_total"],
+                }
+            else:
+                live_info = {
+                    "phase": w_live.get("phase", "Active"),
+                    "detail": w_live.get("detail", ""),
+                    "current_file": w_live.get("current_file", ""),
+                    "percent": 0.0,
+                    "speed": 0,
+                    "eta": 0,
+                    "file_current": 0,
+                    "file_total": 0,
+                }
+        q_obj = w_queues.get(wid_str)
+        q_size = q_obj.qsize() if q_obj is not None else 0
+
         watcher_details.append({
-            "id": str(w["_id"]),
+            "id": wid_str,
             "source": w.get("source_title", "Source"),
             "dest": w.get("dest_title", "Destination"),
             "detected": stats.get("detected", 0),
@@ -753,7 +831,9 @@ async def _api_stats_handler(request):
             "exclude_keywords": w.get("exclude_keywords", []),
             "cleanup_keywords": w.get("cleanup_keywords", []),
             "thumb_file_id": w.get("thumb_file_id"),
-            "thumb_b64": w.get("thumb_b64")
+            "thumb_b64": w.get("thumb_b64"),
+            "live": live_info,
+            "queue_size": q_size,
         })
 
     total_watchers = await db.db.watchers.count_documents({"user_id": user_id})
@@ -882,6 +962,8 @@ async def _api_add_task(request):
             "dest_title_name": dest_title,
             "item": link,
             "started": time.time(),
+            "phase": "Starting",
+            "phase_detail": "Initializing batch task...",
             "total": 0,
             "current": 0,
             "include_keywords": include_keywords,
@@ -4149,8 +4231,7 @@ async def _api_editor_progress(request):
             resp["speed"] = prog.get("speed", 0)
             resp["current"] = prog.get("current", 0)
             resp["total"] = prog.get("total", 0)
-            resp["eta"] = prog.get("eta", 0)
-                
+            resp["eta"] = int(prog.get("eta") or 0)
     return web.json_response(resp)
 
 # 🟢 NEW ENDPOINT: Restores tasks when you refresh your browser
@@ -4520,6 +4601,7 @@ async def _api_edit_media_handler(request):
                 await safe_tg_edit(status_msg, f"📥 **Downloading & Stitching {num_parts} Part{'s' if num_parts > 1 else ''}...**\n\n📄 `{new_name}`")
                 
                 # HYPER-DL / MULTI-BOT STITCHING DOWNLOADER
+                init_task_transfer(task_uuid, "down", total_bytes)
                 if num_parts == 1:
                     ed_dump = upload_chat_id if dest not in ("tg", "gofile") else None
                     ed_thread = upload_thread_id if dest not in ("tg", "gofile") else None
@@ -4664,6 +4746,8 @@ async def _api_edit_media_handler(request):
                                 if not chunk: break
                                 part_path = temp_dir / f"{track_path.name}.{part_num:03d}"
                                 with open(part_path, 'wb') as pf: pf.write(chunk)
+                                EDITOR_UI_STATE[task_uuid]["phase"] = f"Uploading {t_type} {t_idx} Part {part_num}/{total_parts}"
+                                init_task_transfer(task_uuid, "up", os.path.getsize(part_path))
                                 part_caption = await generate_rich_caption(part_path, part_path.name)
                                 async with hyper_upload_lease(upload_client):
                                     await safe_send(
@@ -4707,6 +4791,7 @@ async def _api_edit_media_handler(request):
                                 doc_key = "video"
                                 extra_kw = {"supports_streaming": True}
                         
+                        init_task_transfer(task_uuid, "up", file_size)
                         async with hyper_upload_lease(upload_client):
                             await safe_send(
                                 upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn,
@@ -4814,6 +4899,8 @@ async def _api_edit_media_handler(request):
                                 if not chunk: break
                                 part_path = temp_dir / f"{ex_file.name}.{part_num:03d}"
                                 with open(part_path, 'wb') as pf: pf.write(chunk)
+                                EDITOR_UI_STATE[task_uuid]["phase"] = f"Uploading Track {i} Part {part_num}/{total_parts}"
+                                init_task_transfer(task_uuid, "up", os.path.getsize(part_path))
                                 part_caption = await generate_rich_caption(part_path, part_path.name)
                                 async with hyper_upload_lease(upload_client):
                                     await safe_send(
@@ -4845,6 +4932,7 @@ async def _api_edit_media_handler(request):
                             extra_kwargs = {"thumb": str(thumb_path) if (thumb_path and thumb_path.exists()) else None}
                             
                         cap = await generate_rich_caption(ex_file, ex_file.name)
+                        init_task_transfer(task_uuid, "up", file_size)
                         async with hyper_upload_lease(upload_client):
                             await safe_send(upload_client, uid, final_chat_id, task_uuid, is_bot, send_fn, progress=progress, progress_args=["up", task_uuid], chat_id=final_chat_id, message_thread_id=upload_thread_id, caption=cap, **{doc_key: str(ex_file)}, **extra_kwargs)
                         try: os.remove(ex_file)
@@ -4952,6 +5040,7 @@ async def _api_edit_media_handler(request):
                             
                             # Generate rich caption for parts
                             part_caption = await generate_rich_caption(part_path, part_path.name, pre_probed_info=intact_media_info)
+                            init_task_transfer(task_uuid, "up", os.path.getsize(part_path))
                             
                             async with hyper_upload_lease(upload_client):
                                 await safe_send(
@@ -5000,6 +5089,7 @@ async def _api_edit_media_handler(request):
                     
                     # Generate rich caption for single file
                     final_caption = await generate_rich_caption(output_file, new_name, pre_probed_info=intact_media_info)
+                    init_task_transfer(task_uuid, "up", file_size)
                         
                     async with hyper_upload_lease(upload_client):
                         await safe_send(
@@ -5040,7 +5130,9 @@ async def _api_edit_media_handler(request):
             try: await app.send_message(uid, f"❌ **Media Editor Failed:**\n`{str(e)}`")
             except: pass
         finally:
-            shutil.rmtree(str(temp_dir), ignore_errors=True)
+            PROGRESS.pop(f"{task_uuid}:down", None)
+            PROGRESS.pop(f"{task_uuid}:up", None)
+            await asyncio.to_thread(shutil.rmtree, str(temp_dir), True)
             EDITOR_ACTIVE_TASKS.pop(task_uuid, None) # Remove from active list
             
     # 🟢 Register the task so it can be cancelled
@@ -5360,9 +5452,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         for u_id, tasks_map in list(ACTIVE_PROCESSES.items()):
             uname = await _uname(int(u_id))
             for tid, info in list(tasks_map.items()):
-                prog_up = PROGRESS.get(f"{tid}:up")
-                prog_dn = PROGRESS.get(f"{tid}:down")
-                prog = prog_up if (prog_up and prog_up.get("current", 0) > 0) else prog_dn
+                tp = _resolve_task_progress(tid, info)
                 active_tasks.append({
                     "task_id": tid,
                     "user_id": int(u_id),
@@ -5372,8 +5462,13 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                     "is_watcher": bool(info.get("is_watcher", False)),
                     "batch_current": info.get("current", 0),
                     "batch_total": info.get("total", 0),
-                    "percent": prog.get("percent", 0.0) if prog else 0.0,
-                    "speed": prog.get("speed", 0) if prog else 0,
+                    "phase": tp["phase"],
+                    "phase_detail": tp["phase_detail"],
+                    "percent": tp["percent"],
+                    "speed": tp["speed"],
+                    "eta": tp["eta"],
+                    "file_current": tp["file_current"],
+                    "file_total": tp["file_total"],
                     "current_file": info.get("current_file", ""),
                     "fetcher": info.get("fetcher", ""),
                     "uploader": info.get("uploader", ""),
