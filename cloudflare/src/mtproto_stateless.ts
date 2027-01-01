@@ -637,7 +637,7 @@ export async function* streamTelegramStateless(
         sess.sendGetFile(part, alignedStart + idx * effChunkSize, effChunkSize);
       const inflight: Array<{ idx: number; msgId: bigint }> = [];
       let nextToSend = 0;
-      const PIPELINE = Math.min(3, numChunks);
+      const PIPELINE = Math.min(6, numChunks);
 
       const fillPipeline = async (cap = PIPELINE) => {
         while (nextToSend < numChunks && inflight.length < cap && !signal?.aborted) {
