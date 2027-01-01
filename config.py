@@ -76,8 +76,8 @@ FILENAME_TEMPLATE = os.environ.get("FILENAME_TEMPLATE", "{original}{ext}").strip
 # --------------------------------------------------------------------------
 # 👥 ACCESS CONTROL (Comma-Separated User IDs)
 # --------------------------------------------------------------------------
-ADMINS = [int(x) for x in str(os.environ.get("ADMINS", "")).split(",") if x.strip().isdigit()]
-SUDOS = [int(x) for x in str(os.environ.get("SUDOS", "")).split(",") if x.strip().isdigit()]
+ADMINS = list(dict.fromkeys(int(x) for x in str(os.environ.get("ADMINS", "")).split(",") if x.strip().isdigit()))
+SUDOS = list(dict.fromkeys(int(x) for x in str(os.environ.get("SUDOS", "")).split(",") if x.strip().isdigit()))
 
 # --------------------------------------------------------------------------
 # --- APPLICATION STATE & HARDWARE AUTO-TUNER ---
