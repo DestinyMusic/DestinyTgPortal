@@ -2588,6 +2588,73 @@ def _v_raw_msg_is_candidate(rm) -> bool:
         or _v_caption_looks_like_video(fname, cap, size_bytes, mime)
     )
 
+
+def _v_build_tg_msg_link(chat_id: int, msg_id: int, topic_id=None, username: str = "") -> str:
+    uname = str(username or "").strip().lstrip("@")
+    mid = int(msg_id or 0)
+    tid = int(topic_id) if topic_id else 0
+    if uname:
+        return f"https://t.me/{uname}/{tid}/{mid}" if tid > 1 else f"https://t.me/{uname}/{mid}"
+    cid_s = str(int(chat_id or 0))
+    if cid_s.startswith("-100"):
+        bare = cid_s[4:]
+        return f"https://t.me/c/{bare}/{tid}/{mid}" if tid > 1 else f"https://t.me/c/{bare}/{mid}"
+    return f"chat:{cid_s}#{mid}"
+
+
+def _v_describe_raw_skip(rm):
+    """Returns skip diagnostic metadata for skipped files/documents, or None for plain text/stickers/photos."""
+    media = getattr(rm, "media", None)
+    doc = getattr(media, "document", None)
+    if not doc:
+        return None
+    attrs = getattr(doc, "attributes", None) or []
+    fname = ""
+    is_sticker = False
+    is_animated = False
+    is_voice = False
+    is_round = False
+    for a in attrs:
+        if isinstance(a, raw.types.DocumentAttributeFilename):
+            fname = _v_decode_percent(getattr(a, "file_name", "") or "").strip()
+        elif isinstance(a, raw.types.DocumentAttributeSticker):
+            is_sticker = True
+        elif isinstance(a, raw.types.DocumentAttributeAnimated):
+            is_animated = True
+        elif isinstance(a, raw.types.DocumentAttributeAudio) and getattr(a, "voice", False):
+            is_voice = True
+        elif isinstance(a, raw.types.DocumentAttributeVideo) and getattr(a, "round_message", False):
+            is_round = True
+    if is_sticker or is_animated or is_voice or is_round:
+        return None
+
+    mime = (getattr(doc, "mime_type", None) or "").lower()
+    size_bytes = int(getattr(doc, "size", 0) or getattr(doc, "file_size", 0) or 0)
+    ext = _v_safe_ext(fname)
+    cap = (getattr(rm, "message", None) or "").strip()
+
+    if size_bytes <= 0:
+        reason = "Empty file (0 bytes)"
+    elif ext in VIDEO_AUDIO_ONLY_EXTS:
+        reason = f"Audio-only file (.{ext}) — skipped by Stremio video scanner"
+    elif ext in ("rar", "7z", "tar", "gz", "bz2", "xz"):
+        reason = f"Unsupported archive format (.{ext}) — only .zip / .zip.001 is streamable"
+    elif ext in _V_NON_VIDEO_EXTS:
+        if ext in ("jpg", "jpeg", "png", "webp", "gif", "bmp", "svg") and size_bytes < 5 * 1024 * 1024:
+            return None
+        reason = f"Non-video document (.{ext})"
+    elif size_bytes < 20 * 1024 * 1024:
+        reason = f"Not recognized as video (ext=.{ext or 'none'}, mime={mime or 'none'}, size < 20 MB)"
+    else:
+        reason = f"Unrecognized video format (ext=.{ext or 'none'}, mime={mime or 'none'}, no video quality tag in name/caption)"
+
+    return {
+        "file_name": fname or (cap.splitlines()[0][:120] if cap else f"document_{getattr(rm, 'id', 0)}"),
+        "mime_type": mime,
+        "size_bytes": size_bytes,
+        "reason": reason,
+    }
+
 async def _v_get_history_client():
     owner_id = get_current_tenant_uid() or int(VIDEO_STATE.get("owner_user_id") or 0)
     if owner_id:
@@ -2794,15 +2861,20 @@ async def _v_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
             fwd_misses = 0
 
     runs, _, parts_by_num = _segment_runs()
+    nums = sorted(parts_by_num.keys())
     if isinstance(meta_out, dict):
         meta_out["all_found"] = dict(found_by_mid)
         meta_out["runs"] = runs
+        meta_out["found_parts"] = nums
 
     if len(parts_by_num) < 2:
+        if isinstance(meta_out, dict):
+            meta_out["fail_reason"] = f"Incomplete split file — only found part {nums or [seed_pnum]} (missing other part(s))"
         logger.debug(f"[VideoAddon] Split '{stripped_name}' has only {len(parts_by_num)} part(s) so far.")
         return None, 0, stripped_name, is_zip
-    nums = sorted(parts_by_num.keys())
     if nums != list(range(1, len(nums) + 1)):
+        if isinstance(meta_out, dict):
+            meta_out["fail_reason"] = f"Incomplete split sequence — found parts {nums} (missing gap/part 1)"
         logger.warning(f"[VideoAddon] Incomplete split '{stripped_name}' in {chat_id}: found parts {nums}")
         return None, 0, stripped_name, is_zip
 
@@ -3523,8 +3595,10 @@ async def _v_parse_subtitle_message(msg, chat_id: int, topic_id=None, source_key
     }
 
 
-async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto", client=None):
+async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto", client=None, skip_info: dict = None):
     if not _v_is_video_message(msg):
+        if isinstance(skip_info, dict):
+            skip_info["reason"] = "Message did not pass video file check"
         return None
     vid = getattr(msg, "video", None)
     doc = getattr(msg, "document", None)
@@ -3541,12 +3615,16 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
     sp = _v_parse_split_info(raw_fname, caption)
     if sp and not sp[3]:
         if client is None:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = "Split video requires active history client to gather parts"
             return None
         split_meta = {}
         stitched, stitched_sz, stripped_fn, _ = await _v_gather_split_parts_window(
             client, chat_id, msg, raw_fname, caption, meta_out=split_meta
         )
         if not stitched:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = split_meta.get("fail_reason") or "Incomplete split video parts"
             return None
         parts_map = stitched
         size_bytes = stitched_sz
@@ -3965,7 +4043,7 @@ def _v_inspect_zip_tail_sig(tail: bytes):
     return {"expected_total": int(expected_total), "first_name": first_name}
 
 
-async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto"):
+async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None, source_key: str = "", source_category: str = "auto", skip_info: dict = None):
     if not _v_is_zip_message(msg):
         return []
     doc = msg.document
@@ -3981,6 +4059,8 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             fallback_client, chat_id, msg, zip_name, zip_cap, meta_out=split_meta
         )
         if not parts_map:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = split_meta.get("fail_reason") or "Incomplete split ZIP parts"
             return []
         anchor_msg_id = int(parts_map[0]["msg_id"])
         if split_meta.get("caption") and split_meta["caption"] not in zip_cap:
@@ -4014,6 +4094,8 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             raw_iso = zip_name[:-4] if zip_name.lower().endswith(".zip") else f"{zip_name}.iso"
             entries = [{"name": raw_iso, "base": raw_iso, "ext": "iso", "data_offset": 0, "size": total_zip_size}]
         else:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = f"Invalid ZIP header (magic={magic!r}, {len(parts_map)} part(s))"
             logger.warning(f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s)): bad magic={magic!r}")
             return []
     else:
@@ -4102,6 +4184,16 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
                 _video_store().add_video_msg_ref(int(chat_id), int(_p["msg_id"]), "split")
         head_dbg = await zip_read(0, 64)
         lh_dbg = _v_parse_local_zip_hdr(head_dbg)
+        if isinstance(skip_info, dict):
+            if int(zdiag.get("encrypted") or 0) > 0:
+                skip_info["reason"] = f"Password-protected / encrypted ZIP ({zdiag['encrypted']} encrypted file(s))"
+            elif zdiag.get("methods") and not (set(zdiag["methods"]) & {0, 8}):
+                skip_info["reason"] = f"Unsupported ZIP compression method(s) {zdiag['methods']} (only STORED/DEFLATE supported)"
+            elif int(zdiag.get("cd_total") or 0) > 0:
+                samp = ", ".join(zdiag.get("samples") or [])
+                skip_info["reason"] = f"ZIP contains 0 streamable video files ({zdiag['cd_total']} files; e.g. {samp})"
+            else:
+                skip_info["reason"] = f"Unreadable/truncated ZIP Central Directory (eocd={zdiag.get('eocd_ok')}, parts={len(parts_map)})"
         logger.warning(
             f"⚠️ [VideoAddon] ZIP skipped ({zip_name}, {len(parts_map)} part(s), total={_v_pretty_size(total_zip_size)}): "
             f"no streamable STORED/DEFLATE video entry (diag={zdiag}, local_hdr={lh_dbg})"
@@ -4346,7 +4438,7 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
                     continue
                 rm_id = int(rm.id)
                 if not _v_raw_msg_is_candidate(rm):
-                    plan.append(("non_video", rm_id))
+                    plan.append(("non_video", (rm_id, _v_describe_raw_skip(rm))))
                     continue
                 iid = _v_make_item_id(chat_id, rm_id)
                 sub_id = f"sub_{str(int(chat_id)).replace('-', 'n')}_{rm_id}"
@@ -4385,19 +4477,20 @@ async def _v_iter_source_messages(client, chat_id, topic_id=None, start_after_id
                 for m in await _fetch_batch(fetch_ids):
                     fetched_by_id[int(m.id)] = m
 
-            for kind, rm_id in plan:
+            for kind, rm_payload in plan:
                 if VIDEO_STATE["stop_requested"]:
                     return
                 if kind in ("non_video", "existing"):
-                    yield (kind, rm_id)
+                    yield (kind, rm_payload)
                 else:
+                    rm_id = int(rm_payload)
                     m = fetched_by_id.get(rm_id)
                     if not m:
-                        yield ("non_video", rm_id)
+                        yield ("non_video", (rm_id, {"file_name": f"msg_{rm_id}", "mime_type": "", "size_bytes": 0, "reason": "Message deleted or inaccessible during batch fetch"}))
                     elif use_topic_replies or ("_msg_matches_topic" not in globals()) or _msg_matches_topic(m, topic_id):
                         yield ("message", m)
                     else:
-                        yield ("non_video", rm_id)
+                        yield ("non_video", (rm_id, None))
 
             await _video_interruptible_sleep(0.25)
 
@@ -4779,15 +4872,41 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
     source_key = src["key"]
     source_cat = src.get("category") or "auto"
     owner_id = int(VIDEO_STATE.get("owner_user_id") or 0)
+    store = _video_store()
 
-    if mode == "full":
+    if mode == "wipe":
+        _v_cancel_live_queue(source_key=source_key)
+        VIDEO_FAST_START_CACHE.clear()
+        VIDEO_HEAD_CACHE.clear()
+        VIDEO_TAIL_CACHE.clear()
+        VIDEO_SUB_BYTES_CACHE.clear()
+        _V_CATALOG_CACHE.clear()
+        _V_DAV_INDEX_CACHE.clear()
+        await db.delete_video_items_by_source(source_key)
+        await db.delete_video_subtitles_by_source(source_key)
+        await asyncio.to_thread(store.clear_scan_logs, "video", source_key)
+        store.clear_video_msg_refs_for_chat(chat_id)
+        src["resume_offset_id"] = 0
+        src["highest_msg_id"] = 0
+        src["completed"] = False
+        src["scanned_count"] = 0
+        src["indexed_count"] = 0
+        src["matched_count"] = 0
+        src["unmatched_count"] = 0
+        src["skipped_non_video"] = 0
+        src["skipped_existing"] = 0
+        src["error_count"] = 0
+        logger.info(f"🧹 [VideoAddon] Wiped source {source_key} ({src.get('title', source_key)}) for fresh scan.")
+    elif mode == "full":
         src["resume_offset_id"] = 0
         src["completed"] = False
         src["scanned_count"] = 0
         src["skipped_non_video"] = 0
         src["skipped_existing"] = 0
         src["error_count"] = 0
-        _video_store().clear_video_msg_refs_for_chat(chat_id)
+        await asyncio.to_thread(store.clear_scan_logs, "video", source_key)
+        if topic_id is None:
+            store.clear_video_msg_refs_for_chat(chat_id)
 
     src["status"] = "scanning"
     src["last_error"] = ""
@@ -4795,8 +4914,12 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
     VIDEO_STATE["active_source_title"] = src.get("title", source_key)
     await _video_save_config_safe()
 
+    chat_username = str(src.get("username") or "").strip().lstrip("@")
     try:
-        await client.get_chat(chat_id)
+        ch_obj = await client.get_chat(chat_id)
+        if getattr(ch_obj, "username", None):
+            chat_username = str(ch_obj.username).strip().lstrip("@")
+            src["username"] = chat_username
     except Exception:
         if "_music_warm_peer_from_dialogs" in globals():
             await _music_warm_peer_from_dialogs(client, chat_id)
@@ -4804,17 +4927,54 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
     start_after_id = int(src.get("resume_offset_id") or 0)
     last_seen = start_after_id
     batch_upsert = []
+    log_batch = []
     processed = 0
+    src_title = src.get("title") or source_key
+
+    def _queue_log(mid: int, fname: str, reason: str, category: str = "skipped", mime: str = "", sz: int = 0):
+        log_batch.append({
+            "service": "video",
+            "source_key": source_key,
+            "source_title": src_title,
+            "chat_id": chat_id,
+            "topic_id": int(topic_id or 0),
+            "msg_id": int(mid),
+            "msg_link": _v_build_tg_msg_link(chat_id, mid, topic_id=topic_id, username=chat_username),
+            "file_name": str(fname or f"msg_{mid}"),
+            "mime_type": str(mime or ""),
+            "size_bytes": int(sz or 0),
+            "category": category,
+            "reason": str(reason or "Skipped"),
+        })
+
+    async def _flush_logs():
+        if log_batch:
+            to_write = list(log_batch)
+            log_batch.clear()
+            try:
+                await asyncio.to_thread(store.record_scan_logs_bulk, to_write)
+            except Exception:
+                pass
 
     try:
         async for kind, item in _v_iter_source_messages(
             client, chat_id, topic_id=topic_id, start_after_id=start_after_id,
-            owner_id=owner_id, rescan_unmatched=(mode == "full"),
+            owner_id=owner_id, rescan_unmatched=(mode in ("full", "wipe")),
         ):
             if VIDEO_STATE["stop_requested"]:
                 break
 
-            msg_id = item if kind in ("non_video", "existing") else int(item.id)
+            skip_meta = None
+            if kind == "non_video":
+                if isinstance(item, tuple):
+                    msg_id, skip_meta = int(item[0]), item[1]
+                else:
+                    msg_id = int(item)
+            elif kind == "existing":
+                msg_id = int(item)
+            else:
+                msg_id = int(item.id)
+
             src["scanned_count"] = int(src.get("scanned_count") or 0) + 1
             if msg_id > last_seen:
                 last_seen = int(msg_id)
@@ -4823,31 +4983,52 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
 
             if kind == "non_video":
                 src["skipped_non_video"] = int(src.get("skipped_non_video") or 0) + 1
+                if isinstance(skip_meta, dict):
+                    _queue_log(
+                        msg_id, skip_meta.get("file_name", ""), skip_meta.get("reason", "Skipped non-video"),
+                        category="skipped", mime=skip_meta.get("mime_type", ""), sz=skip_meta.get("size_bytes", 0),
+                    )
             elif kind == "existing":
                 src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
             else:
                 msg = item
-                _st = _video_store()
-                if _st.has_video_msg_ref(int(chat_id), int(msg.id)):
+                if store.has_video_msg_ref(int(chat_id), int(msg.id)):
                     src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
                     continue
                 if _v_is_zip_message(msg):
-                    zname = getattr(msg.document, "file_name", None) or f"zip_{msg.id}.zip"
+                    zdoc = msg.document
+                    zname = _v_decode_percent(getattr(zdoc, "file_name", None) or f"zip_{msg.id}.zip")
+                    zsz = int(getattr(zdoc, "file_size", 0) or 0)
+                    zmime = getattr(zdoc, "mime_type", None) or "application/zip"
                     VIDEO_STATE["current_item"] = f"#{msg.id} [ZIP] • {zname[:50]}"
+                    z_skip = {}
                     try:
-                        z_items = await _v_parse_zip_message(msg, client, chat_id, topic_id=topic_id, source_key=source_key, source_category=source_cat)
+                        z_items = await _v_parse_zip_message(
+                            msg, client, chat_id, topic_id=topic_id, source_key=source_key,
+                            source_category=source_cat, skip_info=z_skip,
+                        )
                         if not z_items:
                             src["skipped_non_video"] = int(src.get("skipped_non_video") or 0) + 1
+                            _queue_log(msg.id, zname, z_skip.get("reason") or "ZIP contained no streamable video files", category="skipped", mime=zmime, sz=zsz)
                         else:
-                            _st.add_video_msg_ref(int(chat_id), int(msg.id), "zip", z_items[0]["id"])
+                            store.add_video_msg_ref(int(chat_id), int(msg.id), "zip", z_items[0]["id"])
                             if int(z_items[0]["msg_id"]) != int(msg.id):
-                                _st.add_video_msg_ref(int(chat_id), int(z_items[0]["msg_id"]), "zip", z_items[0]["id"])
+                                store.add_video_msg_ref(int(chat_id), int(z_items[0]["msg_id"]), "zip", z_items[0]["id"])
                             keep_ids = {zi["id"] for zi in z_items}
                             anchor_ids = {int(zi["msg_id"]) for zi in z_items}
-                            stale_z = _st.find_stale_zip_video_ids(int(chat_id), anchor_ids, keep_ids)
+                            stale_z = store.find_stale_zip_video_ids(int(chat_id), anchor_ids, keep_ids)
                             if stale_z:
                                 await db.delete_video_items(stale_z)
                             for zi in z_items:
+                                if not zi.get("matched"):
+                                    _queue_log(
+                                        int(zi.get("msg_id") or msg.id),
+                                        zi.get("fileName") or zname,
+                                        f"Unmatched metadata (parsed title='{zi.get('clean_title')}', year={zi.get('year') or '-'}, type={zi.get('media_type')})",
+                                        category="unmatched",
+                                        mime=zi.get("mimeType") or zmime,
+                                        sz=int(zi.get("sizeBytes") or zsz),
+                                    )
                                 if zi.get("_unchanged"):
                                     continue
                                 if zi.get("zip_parts"):
@@ -4856,30 +5037,65 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                     except Exception as e:
                         src["error_count"] = int(src.get("error_count") or 0) + 1
                         src["last_error"] = str(e)[:180]
+                        _queue_log(msg.id, zname, f"ZIP parse error: {type(e).__name__}: {str(e)[:180]}", category="error", mime=zmime, sz=zsz)
                         logger.warning(f"⚠️ [VideoAddon] Parse failed on #{msg.id} in {source_key}: {e}")
                 elif _v_is_subtitle_message(msg):
+                    sdoc = msg.document
+                    sname = _v_decode_percent(getattr(sdoc, "file_name", None) or f"sub_{msg.id}.srt")
+                    ssz = int(getattr(sdoc, "file_size", 0) or 0)
                     try:
                         sub_doc = await _v_parse_subtitle_message(msg, chat_id, topic_id=topic_id, source_key=source_key, source_category=source_cat)
                         if sub_doc:
                             await db.upsert_video_subtitle(sub_doc)
-                    except Exception:
-                        pass
+                        else:
+                            _queue_log(msg.id, sname, "Subtitle skipped — could not resolve matching title", category="skipped", mime="text/plain", sz=ssz)
+                    except Exception as sub_e:
+                        _queue_log(msg.id, sname, f"Subtitle parse error: {type(sub_e).__name__}: {str(sub_e)[:160]}", category="error", mime="text/plain", sz=ssz)
                 elif _v_is_video_message(msg):
                     media = getattr(msg, "video", None) or getattr(msg, "document", None)
-                    fname = getattr(media, "file_name", None) or f"video_{msg.id}"
+                    fname = _v_decode_percent(getattr(media, "file_name", None) or f"video_{msg.id}")
+                    fsz = int(getattr(media, "file_size", 0) or 0)
+                    fmime = getattr(media, "mime_type", None) or ""
                     VIDEO_STATE["current_item"] = f"#{msg.id} • {fname[:55]}"
+                    v_skip = {}
                     try:
-                        parsed = await _v_parse_video_message(msg, chat_id, topic_id=topic_id, source_key=source_key, source_category=source_cat, client=client)
+                        parsed = await _v_parse_video_message(
+                            msg, chat_id, topic_id=topic_id, source_key=source_key,
+                            source_category=source_cat, client=client, skip_info=v_skip,
+                        )
                         if parsed:
+                            if not parsed.get("matched"):
+                                _queue_log(
+                                    int(parsed.get("msg_id") or msg.id),
+                                    parsed.get("fileName") or fname,
+                                    f"Unmatched metadata (parsed title='{parsed.get('clean_title')}', year={parsed.get('year') or '-'}, type={parsed.get('media_type')})",
+                                    category="unmatched",
+                                    mime=parsed.get("mimeType") or fmime,
+                                    sz=int(parsed.get("sizeBytes") or fsz),
+                                )
                             if parsed.get("zip_parts"):
                                 await _v_purge_stale_split_docs(chat_id, parsed["msg_id"], parsed["zip_parts"])
                             batch_upsert.append(_v_strip_internal(parsed))
+                        else:
+                            src["skipped_non_video"] = int(src.get("skipped_non_video") or 0) + 1
+                            _queue_log(msg.id, fname, v_skip.get("reason") or "Video skipped by parser", category="skipped", mime=fmime, sz=fsz)
                     except Exception as e:
                         src["error_count"] = int(src.get("error_count") or 0) + 1
                         src["last_error"] = str(e)[:180]
+                        _queue_log(msg.id, fname, f"Video parse error: {type(e).__name__}: {str(e)[:180]}", category="error", mime=fmime, sz=fsz)
                         logger.warning(f"⚠️ [VideoAddon] Parse failed on #{msg.id} in {source_key}: {e}")
                 else:
                     src["skipped_non_video"] = int(src.get("skipped_non_video") or 0) + 1
+                    med = getattr(msg, "document", None) or getattr(msg, "video", None)
+                    if med:
+                        _queue_log(
+                            msg.id,
+                            _v_decode_percent(getattr(med, "file_name", None) or f"file_{msg.id}"),
+                            "Message did not match video, ZIP, or subtitle criteria",
+                            category="skipped",
+                            mime=getattr(med, "mime_type", None) or "",
+                            sz=int(getattr(med, "file_size", 0) or 0),
+                        )
 
             processed += 1
             if processed >= 25 or len(batch_upsert) >= 20:
@@ -4887,6 +5103,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
                 if batch_upsert:
                     await db.bulk_upsert_video_items(batch_upsert)
                     batch_upsert.clear()
+                await _flush_logs()
                 src["resume_offset_id"] = last_seen
                 _v_recalc_source_counts(src)
                 await _video_save_config_safe()
@@ -4899,6 +5116,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
         if batch_upsert:
             await db.bulk_upsert_video_items(batch_upsert)
             batch_upsert.clear()
+        await _flush_logs()
         src["resume_offset_id"] = last_seen
         _v_recalc_source_counts(src)
         VIDEO_STATE["current_item"] = ""
@@ -4910,6 +5128,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
     except asyncio.CancelledError:
         if batch_upsert:
             await db.bulk_upsert_video_items(batch_upsert)
+        await _flush_logs()
         src["resume_offset_id"] = last_seen
         _v_recalc_source_counts(src)
         VIDEO_STATE["current_item"] = ""
@@ -4921,6 +5140,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
     except Exception as exc:
         if batch_upsert:
             await db.bulk_upsert_video_items(batch_upsert)
+        await _flush_logs()
         src["resume_offset_id"] = last_seen
         _v_recalc_source_counts(src)
         VIDEO_STATE["current_item"] = ""
@@ -4928,7 +5148,6 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
         src["last_error"] = str(exc)[:200]
         await _video_save_config_safe()
         logger.error(f"[VideoAddon] Scan error on {source_key}: {exc}", exc_info=True)
-
 
 async def run_video_scan_queue(mode: str = "resume", target_source_key=None):
     if VIDEO_STATE["scanning"]:
@@ -8598,9 +8817,10 @@ async def _api_video_get_config(request):
         vs = store.video_dashboard_stats()
         sc = store.count_video_subtitles()
         src_counts = {s["key"]: store.count_video(s["key"]) for s in cfg["sources"]} if vs["total"] > 0 else {}
-        return vs, sc, src_counts
+        _, log_counts = store.list_scan_logs("video", limit=1)
+        return vs, sc, src_counts, log_counts
 
-    vstats, sub_cnt, src_counts = await asyncio.to_thread(_read_video_stats)
+    vstats, sub_cnt, src_counts, scan_log_counts = await asyncio.to_thread(_read_video_stats)
     for s in cfg["sources"]:
         if s["key"] in src_counts:
             s["indexed_count"], s["matched_count"], s["unmatched_count"] = src_counts[s["key"]]
@@ -8653,6 +8873,7 @@ async def _api_video_get_config(request):
         "stremio_install_url": stremio_install_url,
         "webdav_url": f"{root}/dav/" if has_auth else f"{base}/dav/",
         "m3u_url": f"{base}/playlist.m3u",
+        "scan_log_counts": scan_log_counts,
     })
 
 async def _api_video_save_settings(request):
@@ -8841,6 +9062,7 @@ async def _api_video_remove_source(request):
         VIDEO_SUB_BYTES_CACHE.clear()
         await db.delete_video_items_by_source(key)
         await db.delete_video_subtitles_by_source(key)
+        await asyncio.to_thread(_video_store(uid).clear_scan_logs, "video", key)
 
     return web.json_response({"status": "success", "message": f"Source removed ({key})."})
 
@@ -8860,13 +9082,57 @@ async def _api_video_scan_control(request):
     if action == "remeta":
         res = await _video_re_enrich_unmatched()
         return web.json_response(res, status=200 if res.get("status") != "error" else 400)
-    if action in ("resume", "full"):
-        if VIDEO_STATE.get("scanning") and (action == "full" or (source_key and VIDEO_STATE.get("active_source_key") != source_key)):
+    if action in ("resume", "full", "wipe"):
+        if VIDEO_STATE.get("scanning") and (action in ("full", "wipe") or (source_key and VIDEO_STATE.get("active_source_key") != source_key)):
             await stop_video_scan()
         res = await run_video_scan_queue(mode=action, target_source_key=source_key)
         return web.json_response(res, status=200 if res.get("status") != "error" else 400)
     return web.json_response({"status": "error", "message": f"Unknown action: {action}"}, status=400)
 
+
+async def _api_video_scan_logs(request):
+    uid = request["authenticated_user_id"]
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
+    source_key = (request.query.get("source_key") or "").strip()
+    category = (request.query.get("category") or "all").strip().lower()
+    try:
+        limit = int(request.query.get("limit") or 400)
+    except ValueError:
+        limit = 400
+    items, counts = await asyncio.to_thread(_video_store(uid).list_scan_logs, "video", source_key, category, limit)
+    return web.json_response({"status": "success", "items": items, "counts": counts})
+
+
+async def _api_video_scan_logs_download(request):
+    uid = request["authenticated_user_id"]
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.Response(status=403, text="Forbidden")
+    await ensure_video_tenant_loaded(uid)
+    source_key = (request.query.get("source_key") or "").strip()
+    category = (request.query.get("category") or "all").strip().lower()
+    txt = await asyncio.to_thread(_video_store(uid).export_scan_logs_text, "video", source_key, category)
+    if request.query.get("inline") == "1":
+        return web.Response(text=txt, content_type="text/plain", charset="utf-8")
+    stamp = _v_dt.now().strftime("%Y%m%d_%H%M")
+    return web.Response(
+        text=txt,
+        content_type="text/plain",
+        charset="utf-8",
+        headers={"Content-Disposition": f'attachment; filename="stremio_scan_log_{stamp}.txt"'},
+    )
+
+
+async def _api_video_scan_logs_clear(request):
+    uid = request["authenticated_user_id"]
+    if not await db.has_permission(uid, "allow_stremio"):
+        return web.json_response({"status": "error", "message": "Stremio / Cinema server is restricted on your account."}, status=403)
+    await ensure_video_tenant_loaded(uid)
+    data = await _v_read_json(request)
+    source_key = (data.get("source_key") or "").strip() or None
+    removed = await asyncio.to_thread(_video_store(uid).clear_scan_logs, "video", source_key)
+    return web.json_response({"status": "success", "removed": removed, "message": f"Cleared {removed} scan log entry(s)."})
 
 async def _api_video_backup_download(request):
     uid = request["authenticated_user_id"]
@@ -9085,6 +9351,9 @@ def register_video_addon_routes(app_web):
     app_web.router.add_post("/api/video/sources/add", _api_video_add_source)
     app_web.router.add_post("/api/video/sources/remove", _api_video_remove_source)
     app_web.router.add_post("/api/video/scan", _api_video_scan_control)
+    app_web.router.add_get("/api/video/scan_logs", _api_video_scan_logs)
+    app_web.router.add_get("/api/video/scan_logs/download", _api_video_scan_logs_download)
+    app_web.router.add_post("/api/video/scan_logs/clear", _api_video_scan_logs_clear)
     app_web.router.add_get("/api/video/backup", _api_video_backup_download)
     app_web.router.add_post("/api/video/restore", _api_video_backup_restore)
     gd_reg = globals().get("register_gdrive_addon_routes")
