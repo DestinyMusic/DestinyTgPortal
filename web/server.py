@@ -5727,8 +5727,10 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         role = str(data.get("role", "User")).strip()
         if role not in ("User", "Sudo", "Admin"):
             return web.json_response({"status": "error", "message": "Role must be User, Sudo, or Admin."}, status=400)
-        if role == "Admin" and not db.is_owner(uid):
-            return web.json_response({"status": "error", "message": "Only a Root Owner can assign the Admin role."}, status=403)
+        if db.is_owner(target):
+            return web.json_response({"status": "error", "message": "Cannot modify the Primary Owner's role."}, status=403)
+        if not db.is_owner(uid) and (role == "Admin" or await db.is_user_admin(target)):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can assign or change Admin roles."}, status=403)
 
         try:
             await db.add_approved_user(target, role)
@@ -5749,7 +5751,9 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         if target == uid:
             return web.json_response({"status": "error", "message": "You cannot remove yourself."}, status=400)
         if db.is_owner(target):
-            return web.json_response({"status": "error", "message": "Cannot remove a Root Owner."}, status=403)
+            return web.json_response({"status": "error", "message": "Cannot remove the Primary Owner."}, status=403)
+        if await db.is_user_admin(target) and not db.is_owner(uid):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can remove another Admin."}, status=403)
 
         try:
             await db.remove_user_access(target)
@@ -5774,7 +5778,9 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         except (TypeError, ValueError):
             return web.json_response({"status": "error", "message": "Invalid target_id."}, status=400)
         if target <= 0 or db.is_owner(target):
-            return web.json_response({"status": "error", "message": "Cannot restrict a Root Owner."}, status=403)
+            return web.json_response({"status": "error", "message": "Cannot restrict the Primary Owner."}, status=403)
+        if await db.is_user_admin(target) and not db.is_owner(uid):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can restrict another Admin."}, status=403)
 
         updates = data.get("permissions") if isinstance(data.get("permissions"), dict) else data
         try:
@@ -5807,6 +5813,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         target = int(data.get("target_id", 0))
         if target <= 0:
             return web.json_response({"status": "error", "message": "Invalid target_id."}, status=400)
+        if not db.is_owner(uid) and (db.is_owner(target) or (await db.is_user_admin(target) and target != uid)):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can kill the Owner or another Admin."}, status=403)
         summary = await force_disconnect_user_runtime(
             target,
             stop_watchers=bool(data.get("stop_watchers", True)),
@@ -5917,6 +5925,9 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         if kind == "editor":
             tinfo = EDITOR_ACTIVE_TASKS.get(task_id)
             if tinfo:
+                ed_uid = int(tinfo.get("user_id", 0) or target_uid)
+                if ed_uid > 0 and ed_uid != uid and not db.is_owner(uid) and (db.is_owner(ed_uid) or await db.is_user_admin(ed_uid)):
+                    return web.json_response({"status": "error", "message": "Only the Primary Owner can cancel Owner or Admin jobs."}, status=403)
                 t = tinfo.get("task")
                 if t and not t.done():
                     t.cancel()
@@ -5928,6 +5939,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                 if task_id in tmap:
                     target_uid = int(cand_uid)
                     break
+        if target_uid > 0 and target_uid != uid and not db.is_owner(uid) and (db.is_owner(target_uid) or await db.is_user_admin(target_uid)):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can cancel Owner or Admin jobs."}, status=403)
         if target_uid > 0 and await force_cancel_user_task(target_uid, task_id):
             return web.json_response({"status": "success", "message": f"Cancelled task {task_id} for user {target_uid}."})
         return web.json_response({"status": "error", "message": "Task not found."}, status=404)
@@ -5940,6 +5953,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         target_uid = int(data.get("target_user_id", 0))
         if target_uid <= 0:
             return web.json_response({"status": "error", "message": "Invalid target_user_id."}, status=400)
+        if target_uid != uid and not db.is_owner(uid) and (db.is_owner(target_uid) or await db.is_user_admin(target_uid)):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can cancel Owner or Admin jobs."}, status=403)
         res = await force_cancel_all_user_tasks(target_uid)
         return web.json_response({"status": "success", "target_user_id": target_uid, **res})
 
@@ -5959,6 +5974,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                     target_uid = int(wdoc["user_id"])
             except Exception:
                 pass
+        if target_uid > 0 and target_uid != uid and not db.is_owner(uid) and (db.is_owner(target_uid) or await db.is_user_admin(target_uid)):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can cancel Owner or Admin jobs."}, status=403)
         if target_uid > 0 and await force_stop_user_watcher(target_uid, watcher_id):
             return web.json_response({"status": "success", "message": f"Watcher {watcher_id} stopped for user {target_uid}."})
         return web.json_response({"status": "error", "message": "Watcher not found."}, status=404)
@@ -5971,6 +5988,8 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         target_uid = int(data.get("target_user_id", 0))
         if target_uid <= 0:
             return web.json_response({"status": "error", "message": "Invalid target_user_id."}, status=400)
+        if target_uid != uid and not db.is_owner(uid) and (db.is_owner(target_uid) or await db.is_user_admin(target_uid)):
+            return web.json_response({"status": "error", "message": "Only the Primary Owner can cancel Owner or Admin jobs."}, status=403)
         stopped = await force_stop_all_user_watchers(target_uid)
         return web.json_response({"status": "success", "target_user_id": target_uid, "watchers_stopped": stopped})
 
