@@ -311,6 +311,13 @@ async def _execute_unrestricted_copy(client, acc, chat_id, msgid, dest_chat_id, 
     if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
         ACTIVE_PROCESSES[user_id][task_uuid]["fetcher"] = _get_client_label(acc if acc else client)
         ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(upload_client)
+        PROGRESS.pop(f"{task_uuid}:down", None)
+        PROGRESS.pop(f"{task_uuid}:up", None)
+        set_task_phase(
+            user_id, task_uuid, "Copying",
+            "Fast-copying album..." if getattr(msg, "media_group_id", None) else f"Fast-copying {msg_type}...",
+            current_file=media_filename(msg, msgid), part_total=0,
+        )
 
     warm_clients = [upload_client, acc] if (acc and acc is not upload_client) else [upload_client]
     await asyncio.gather(
@@ -381,6 +388,7 @@ async def _execute_unrestricted_copy(client, acc, chat_id, msgid, dest_chat_id, 
                 return bool(owner_copy)
             return False
     except FloodWait as e:
+        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
         USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5)
         await asyncio.sleep(e.value + 5)
         if acc:
@@ -404,6 +412,13 @@ async def _execute_public_live_unrestricted_copy(client, acc, chat_id, msgid, de
     if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
         ACTIVE_PROCESSES[user_id][task_uuid]["fetcher"] = _get_client_label(acc if acc else client)
         ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(upload_client)
+        PROGRESS.pop(f"{task_uuid}:down", None)
+        PROGRESS.pop(f"{task_uuid}:up", None)
+        set_task_phase(
+            user_id, task_uuid, "Copying",
+            "Fast-copying album..." if getattr(msg, "media_group_id", None) else f"Fast-copying {msg_type}...",
+            current_file=media_filename(msg, msgid), part_total=0,
+        )
 
     warm_clients = [upload_client, acc] if (acc and acc is not upload_client) else [upload_client]
     await asyncio.gather(
@@ -465,6 +480,7 @@ async def _execute_public_live_unrestricted_copy(client, acc, chat_id, msgid, de
                 return bool(owner_copy)
             return False
     except FloodWait as e:
+        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
         USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5)
         await asyncio.sleep(e.value + 5)
         if acc:
@@ -804,6 +820,7 @@ async def process_internal_metadata(file_path, cleanup_tags):
 async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_chat_id, dest_thread_id, msg, msg_type, index, total_count, status_message, delay, user_id, task_uuid, header_text, source_username=None):
     
     if msg_type == "Text":
+        set_task_phase(user_id, task_uuid, "Copying", "Sending text message...", current_file=f"Text #{msgid}", part_total=0)
         try:
             await safe_send(client, user_id, dest_chat_id, task_uuid, True, client.send_message, chat_id=dest_chat_id, text=msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
             return True
@@ -863,10 +880,11 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
         predicted_uploader = get_dynamic_upload_client(client, acc, user_id, task_uuid, index)
         ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(predicted_uploader)
 
-    # 🟢 [FIX] Wipe previous file's progress so stale numbers NEVER carry over!
+    # 🟢 [FIX] Wipe previous file's progress and set initial phase so UI never shows stale numbers
     if task_uuid:
         PROGRESS.pop(f"{task_uuid}:down", None)
         PROGRESS.pop(f"{task_uuid}:up", None)
+        set_task_phase(user_id, task_uuid, "Preparing", "Initializing transfer...", current_file=safe_filename, part_total=0)
         
     file_path = None
     download_success = False
@@ -903,17 +921,23 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                     return False
                 
                 file_size = 0
-                if msg_fresh.document: file_size = msg_fresh.document.file_size
-                elif msg_fresh.video: file_size = msg_fresh.video.file_size
-                elif msg_fresh.audio: file_size = msg_fresh.audio.file_size
+                if msg_fresh.document: file_size = int(msg_fresh.document.file_size or 0)
+                elif msg_fresh.video: file_size = int(msg_fresh.video.file_size or 0)
+                elif msg_fresh.audio: file_size = int(msg_fresh.audio.file_size or 0)
+                elif getattr(msg_fresh, "animation", None): file_size = int(msg_fresh.animation.file_size or 0)
+                elif getattr(msg_fresh, "voice", None): file_size = int(msg_fresh.voice.file_size or 0)
+                elif getattr(msg_fresh, "photo", None): file_size = int(getattr(msg_fresh.photo, "file_size", 0) or 0)
 
                 if file_size > split_limit:
                     if is_premium and acc:
                         if USER_DOWNLOAD_SEMAPHORES[user_id].locked():
+                            set_task_phase(user_id, task_uuid, "Queued", "Waiting for download slot...")
                             try:
                                 if status_message: await status_message.edit_text(f"🚀 **Large File ({_pretty_bytes(file_size)})**\n⏳ Waiting in Download Queue...")
                             except FloodWait: pass
                         async with USER_DOWNLOAD_SEMAPHORES[user_id]:
+                            init_task_transfer(task_uuid, "down", file_size)
+                            set_task_phase(user_id, task_uuid, "Downloading", f"Downloading ({_pretty_bytes(file_size)})...")
                             file_path = await hyper_download_media(
                                 fetcher, msg_fresh, file_name=str(file_path_to_save),
                                 user_id=user_id, dump_chat=dest_chat_id, dump_thread_id=dest_thread_id,
@@ -924,8 +948,13 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                         if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
                             raise RuntimeError("HyperDL/Pyrogram download returned empty/missing file")
 
+                        if cleanup_tags:
+                            set_task_phase(user_id, task_uuid, "Cleaning Metadata", "Stripping tags from media streams...")
                         await process_internal_metadata(file_path, cleanup_tags) # 🟢 NEW
                         
+                        set_task_phase(user_id, task_uuid, "Preparing Upload", "Opening Premium upload session...")
+                        if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
+                            ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(acc)
                         try:
                             if status_message: await status_message.edit_text(f"☁️ **Uploading via Premium Session...**")
                         except FloodWait: pass
@@ -984,6 +1013,9 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                             if p_mode: kwargs["parse_mode"] = p_mode
                             if ph_path and os.path.exists(ph_path): kwargs["thumb"] = ph_path
                             p_args = ["up", task_uuid]
+                            prem_sz = os.path.getsize(file_path) if os.path.exists(file_path) else file_size
+                            init_task_transfer(task_uuid, "up", prem_sz)
+                            set_task_phase(user_id, task_uuid, "Uploading", f"Uploading via Premium ({_pretty_bytes(prem_sz)})...")
                             
                             async with hyper_upload_lease(acc):
                                 if "Document" == msg_type: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=progress, progress_args=p_args, **kwargs)
@@ -992,6 +1024,7 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                                 else: sent_msg = await safe_send(acc, user_id, log_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=progress, progress_args=p_args, **kwargs)
                             
                             if sent_msg:
+                                set_task_phase(user_id, task_uuid, "Finalizing", "Delivering to destination...")
                                 try:
                                     bot_read_chat_id = user_id if log_chat_id == bot_id else log_chat_id
                                     await safe_send(client, user_id, dest_chat_id, task_uuid, True, client.copy_message, chat_id=dest_chat_id, from_chat_id=bot_read_chat_id, message_id=sent_msg.id, message_thread_id=dest_thread_id)
@@ -1006,10 +1039,13 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                         return True
                     else:
                         if USER_DOWNLOAD_SEMAPHORES[user_id].locked():
+                            set_task_phase(user_id, task_uuid, "Queued", "Waiting for download slot...")
                             try:
                                 if status_message: await status_message.edit_text(f"✂️ **Large File ({_pretty_bytes(file_size)})**\n⏳ Waiting in Download Queue...")
                             except FloodWait: pass
                         async with USER_DOWNLOAD_SEMAPHORES[user_id]:
+                            init_task_transfer(task_uuid, "down", file_size)
+                            set_task_phase(user_id, task_uuid, "Downloading", f"Downloading ({_pretty_bytes(file_size)})...")
                             file_path = await hyper_download_media(
                                 fetcher, msg_fresh, file_name=str(file_path_to_save),
                                 user_id=user_id, dump_chat=dest_chat_id, dump_thread_id=dest_thread_id,
@@ -1020,8 +1056,11 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                         if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
                             raise RuntimeError("HyperDL/Pyrogram download returned empty/missing file")
 
+                        if cleanup_tags:
+                            set_task_phase(user_id, task_uuid, "Cleaning Metadata", "Stripping tags from media streams...")
                         await process_internal_metadata(file_path, cleanup_tags) # 🟢 NEW
                         
+                        set_task_phase(user_id, task_uuid, "Splitting", f"Splitting {_pretty_bytes(file_size)} into parts...")
                         try:
                             if status_message: await status_message.edit_text(f"✂️ **Splitting large file ({_pretty_bytes(file_size)})...**")
                         except FloodWait: pass
@@ -1052,23 +1091,24 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                                 await asyncio.to_thread(os.remove, file_path)
                         except Exception:
                             pass
-                        
-                        if task_uuid and f"{task_uuid}:up" in PROGRESS: del PROGRESS[f"{task_uuid}:up"]
 
                     is_dest_dm_split = isinstance(dest_chat_id, int) and dest_chat_id > 0
+                    total_parts = len(parts)
                     async with USER_SEMAPHORES[user_id]:
                         async with SERVER_UPLOAD_LIMIT:
                             for p_idx, part in enumerate(parts):
                                 if _is_cancelled(): raise Exception("CANCELLED")
                                 upload_client = acc if (is_dest_dm_split and acc) else get_dynamic_upload_client(client, acc, user_id, task_uuid, index + p_idx)
                                 is_bot_part = (upload_client is not acc)
+                                part_size = os.path.getsize(part) if os.path.exists(part) else 0
+                                part_name = Path(part).name
+                                if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
+                                    ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(upload_client)
                                 
                                 # 🟢 DYNAMIC CAPTION (no repeated mediainfo on every split part)
                                 if msg_fresh.caption:
                                     final_cap = caption
                                 else:
-                                    part_size = os.path.getsize(part)
-                                    part_name = Path(part).name
                                     if caption and "\n\n" in caption:
                                         meta_tail = caption.split("\n\n", 1)[1]
                                         final_cap = f"<b>{html.escape(part_name)}</b>\n\n🗂 <code>{_pretty_bytes(part_size)}</code>" + (
@@ -1080,7 +1120,19 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                                 while True:
                                     await USER_FLOOD_LOCKS[user_id].wait_if_locked() 
                                     try:
-                                        kwargs = {"chat_id": dest_chat_id, "document": str(part), "caption": final_cap}
+                                        init_task_transfer(task_uuid, "up", part_size)
+                                        set_task_phase(
+                                            user_id, task_uuid, "Uploading",
+                                            f"Part {p_idx + 1}/{total_parts} ({_pretty_bytes(part_size)})",
+                                            current_file=part_name, part_index=p_idx + 1, part_total=total_parts,
+                                        )
+                                        kwargs = {
+                                            "chat_id": dest_chat_id,
+                                            "document": str(part),
+                                            "caption": final_cap,
+                                            "progress": progress,
+                                            "progress_args": ["up", task_uuid],
+                                        }
                                         if caption_entities: kwargs["caption_entities"] = caption_entities
                                         if p_mode: kwargs["parse_mode"] = p_mode
                                         if dest_thread_id: kwargs["message_thread_id"] = dest_thread_id
@@ -1089,8 +1141,18 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                                         try:
                                             async with hyper_upload_lease(upload_client):
                                                 await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_part, upload_client.send_document, **kwargs)
-                                        except Exception:
+                                        except Exception as part_up_err:
+                                            if isinstance(part_up_err, FloodWait) or "CANCELLED" in str(part_up_err).upper():
+                                                raise part_up_err
                                             if acc and is_bot_part:
+                                                if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
+                                                    ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(acc)
+                                                init_task_transfer(task_uuid, "up", part_size)
+                                                set_task_phase(
+                                                    user_id, task_uuid, "Uploading",
+                                                    f"Part {p_idx + 1}/{total_parts} (User Session)",
+                                                    current_file=part_name, part_index=p_idx + 1, part_total=total_parts,
+                                                )
                                                 async with hyper_upload_lease(acc):
                                                     await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_document, **kwargs)
                                             else:
@@ -1098,6 +1160,7 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                                         break
                                     except FloodWait as e: 
                                         if e.value > 300: raise e
+                                        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
                                         USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5) 
                                         await asyncio.sleep(e.value + 5)
                                     except Exception as part_err:
@@ -1120,10 +1183,16 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                     return True 
                 else:
                     if USER_DOWNLOAD_SEMAPHORES[user_id].locked():
+                        set_task_phase(user_id, task_uuid, "Queued", "Waiting for download slot...")
                         try:
                             if status_message: await status_message.edit_text(f"⏳ **Queued...**\nWaiting for active download to finish...")
                         except FloodWait: pass
                     async with USER_DOWNLOAD_SEMAPHORES[user_id]:
+                        init_task_transfer(task_uuid, "down", file_size)
+                        set_task_phase(
+                            user_id, task_uuid, "Downloading",
+                            f"Downloading ({_pretty_bytes(file_size)})..." if file_size else "Downloading...",
+                        )
                         file_path = await asyncio.wait_for(
                             hyper_download_media(
                                 fetcher, msg_fresh, file_name=str(file_path_to_save),
@@ -1137,6 +1206,8 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                     if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
                         raise RuntimeError("HyperDL/Pyrogram download returned empty/missing file")
 
+                    if cleanup_tags:
+                        set_task_phase(user_id, task_uuid, "Cleaning Metadata", "Stripping tags from media streams...")
                     await process_internal_metadata(file_path, cleanup_tags) # 🟢 NEW
                 
                 try:
@@ -1147,13 +1218,16 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                         if msg_fresh.document and msg_fresh.document.thumbs: thumb = msg_fresh.document.thumbs[0]
                         elif msg_fresh.video and msg_fresh.video.thumbs: thumb = msg_fresh.video.thumbs[0]
                         elif msg_fresh.audio and msg_fresh.audio.thumbs: thumb = msg_fresh.audio.thumbs[0]
-                        if thumb and not ph_path: ph_path = await fetcher.download_media(thumb.file_id, file_name=str(task_folder_path / "thumb.jpg"))
+                        if thumb and not ph_path:
+                            set_task_phase(user_id, task_uuid, "Preparing Upload", "Fetching thumbnail...")
+                            ph_path = await fetcher.download_media(thumb.file_id, file_name=str(task_folder_path / "thumb.jpg"))
                 except Exception: pass
 
                 download_success = True
                 break
             except FloodWait as e: 
                 if e.value > 300: raise e
+                set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
                 USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5) 
                 await asyncio.sleep(e.value + 5)
             except Exception as e:
@@ -1176,10 +1250,8 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
             _set_task_result_reason(user_id, task_uuid, "task cancelled after download")
             return False
 
-        if task_uuid:
-            PROGRESS.pop(f"{task_uuid}:up", None)
-            PROGRESS.pop(f"{task_uuid}:down", None)
-        
+        set_task_phase(user_id, task_uuid, "Preparing Upload", "Reading media info...")
+
         # --- 🟢 PRESERVE SOURCE CAPTION & CLEAN TAGS ---
         if msg_fresh.caption:
             caption, caption_entities = clean_caption(
@@ -1210,7 +1282,12 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
             upload_client = acc
         else:
             upload_client = get_dynamic_upload_client(client, acc, user_id, task_uuid, index)
-            
+
+        if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
+            ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(upload_client)
+        if SERVER_UPLOAD_LIMIT.locked() or USER_SEMAPHORES[user_id].locked():
+            set_task_phase(user_id, task_uuid, "Queued", "Waiting for upload slot...")
+
         async with SERVER_UPLOAD_LIMIT:
             async with USER_SEMAPHORES[user_id]:
                 while True:
@@ -1260,14 +1337,19 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                             upload_kwargs.pop("parse_mode", None)
 
                         is_bot_uploader = (upload_client is not acc)
+                        init_task_transfer(task_uuid, "up", file_size_final)
+                        set_task_phase(
+                            user_id, task_uuid, "Uploading",
+                            f"Uploading ({_pretty_bytes(file_size_final)})..." if file_size_final else "Uploading...",
+                        )
                         try:
                             async with hyper_upload_lease(upload_client):
                                 if msg_type == "Document": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_document, document=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
                                 elif msg_type == "Video": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_video, video=file_path, duration=v_dur, width=v_w, height=v_h, progress=p_func, progress_args=p_args, **upload_kwargs)
                                 elif msg_type == "Audio": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_audio, audio=file_path, duration=a_dur, performer=a_perf, title=a_tit, progress=p_func, progress_args=p_args, **upload_kwargs)
-                                elif msg_type == "Photo": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_photo, photo=file_path, **upload_kwargs)
+                                elif msg_type == "Photo": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_photo, photo=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
                                 elif msg_type == "Voice": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_voice, voice=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
-                                elif msg_type == "Animation": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_animation, animation=file_path, **upload_kwargs)
+                                elif msg_type == "Animation": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_animation, animation=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
                                 elif msg_type == "Sticker": await safe_send(upload_client, user_id, dest_chat_id, task_uuid, is_bot_uploader, upload_client.send_sticker, chat_id=dest_chat_id, sticker=file_path, message_thread_id=dest_thread_id)
                                 else:
                                     raise ValueError(f"Unsupported upload type: {msg_type}")
@@ -1278,13 +1360,15 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                             if acc and upload_client is not acc:
                                 if task_uuid and user_id in ACTIVE_PROCESSES and task_uuid in ACTIVE_PROCESSES[user_id]:
                                     ACTIVE_PROCESSES[user_id][task_uuid]["uploader"] = _get_client_label(acc)
+                                init_task_transfer(task_uuid, "up", file_size_final)
+                                set_task_phase(user_id, task_uuid, "Uploading", "Retrying via User Session...")
                                 async with hyper_upload_lease(acc):
                                     if msg_type == "Document": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_document, document=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
                                     elif msg_type == "Video": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_video, video=file_path, duration=v_dur, width=v_w, height=v_h, progress=p_func, progress_args=p_args, **upload_kwargs)
                                     elif msg_type == "Audio": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_audio, audio=file_path, duration=a_dur, performer=a_perf, title=a_tit, progress=p_func, progress_args=p_args, **upload_kwargs)
-                                    elif msg_type == "Photo": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_photo, photo=file_path, **upload_kwargs)
+                                    elif msg_type == "Photo": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_photo, photo=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
                                     elif msg_type == "Voice": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_voice, voice=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
-                                    elif msg_type == "Animation": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_animation, animation=file_path, **upload_kwargs)
+                                    elif msg_type == "Animation": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_animation, animation=file_path, progress=p_func, progress_args=p_args, **upload_kwargs)
                                     elif msg_type == "Sticker": await safe_send(acc, user_id, dest_chat_id, task_uuid, False, acc.send_sticker, chat_id=dest_chat_id, sticker=file_path, message_thread_id=dest_thread_id)
                                     else:
                                         raise ValueError(f"Unsupported upload type: {msg_type}")
@@ -1297,6 +1381,7 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
                             break
                     except FloodWait as e:
                         if e.value > 300: raise e
+                        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
                         USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5) 
                         await asyncio.sleep(e.value + 5)
                     except Exception as e:
@@ -1321,6 +1406,10 @@ async def _execute_restricted_download_upload(client, acc, chatid, msgid, dest_c
         return upload_success
 
     finally:
+        if task_uuid:
+            PROGRESS.pop(f"{task_uuid}:down", None)
+            PROGRESS.pop(f"{task_uuid}:up", None)
+            set_task_phase(user_id, task_uuid, "Waiting", "Moving to next item...", part_total=0)
         try:
             if 'task_folder_path' in locals() and task_folder_path.exists():
                 await asyncio.to_thread(shutil.rmtree, task_folder_path, True)
