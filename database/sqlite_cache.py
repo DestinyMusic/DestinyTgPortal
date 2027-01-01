@@ -2299,8 +2299,9 @@ class TenantSQLiteStore:
             if it["mime_type"]:
                 meta_bits.append(it["mime_type"])
             meta_str = f" ({' | '.join(meta_bits)})" if meta_bits else ""
+            link_str = it["msg_link"] or f"msg #{it['msg_id']}"
             lines.append(f"{idx}. [{cat_tag}] {it['source_title']} ({it['source_key']})")
-            lines.append(f"   Link  : {it['msg_link'] or f'msg #{it[\"msg_id\"]}'}")
+            lines.append(f"   Link  : {link_str}")
             lines.append(f"   File  : {it['file_name'] or '(no file)'}{meta_str}")
             lines.append(f"   Reason: {it['reason']}")
             lines.append("")
