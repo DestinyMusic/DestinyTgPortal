@@ -144,6 +144,8 @@ async def start_task_final(client: Client, message_context: Message, task_data: 
         "dest_title_name": task_data.get("dest_title", "Direct Message"), 
         "item": task_data.get("link", "Unknown"),
         "started": time.time(),
+        "phase": "Starting",
+        "phase_detail": "Initializing batch task...",
         "delay": delay,
         "allowed_types": list(task_data.get("allowed_types", [])),
         "include_keywords": list(task_data.get("include_keywords", [])),
@@ -281,6 +283,15 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
     if is_content_protected:
         return "FALLBACK_RESTRICTED"
 
+    if task_uuid:
+        PROGRESS.pop(f"{task_uuid}:down", None)
+        PROGRESS.pop(f"{task_uuid}:up", None)
+        set_task_phase(
+            user_id, task_uuid, "Copying",
+            "Fast-copying album..." if getattr(msg, "media_group_id", None) else f"Fast-copying {msg_type}...",
+            current_file=media_filename(msg, msgid), part_total=0,
+        )
+
     # 🟢 Text Fast-Forward
     if msg_type == "Text":
         try:
@@ -351,6 +362,7 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
             return "FAILED"
 
     except FloodWait as e:
+        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
         USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5)
         await asyncio.sleep(e.value + 5)
         return "FAILED" 
@@ -409,6 +421,8 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
         "dest_title_name": dest_title,
         "item": text[:50]+"...", 
         "started": time.time(),
+        "phase": "Starting",
+        "phase_detail": "Resolving source & destination...",
         "delay": delay,
         "allowed_types": list(allowed_types or []),
         "include_keywords": list(include_keywords or []),
@@ -618,6 +632,11 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                 chunk_messages = []
                 chunk_success = False
                 
+                set_task_phase(
+                    user_id, task_uuid, "Scanning",
+                    f"Loading messages {chunk_ids[0]}–{chunk_ids[-1]}...",
+                    part_total=0,
+                )
                 try:
                     # 🔥 THE MAGIC: Fetching 100 messages in one single API call!
                     chunk_messages = await fetcher.get_messages(ACTUAL_CHAT_ID, chunk_ids)
@@ -629,6 +648,7 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                         was_cancelled = True
                         break
                     
+                    set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
                     try: 
                         if not is_restricted: await status_message.edit_text(f"⏳ **Rate Limiting Detected**\nSleeping for {e.value} seconds to catch breath...")
                     except Exception: pass
@@ -759,6 +779,7 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                             was_cancelled = True
                             break
 
+                        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
                         try: 
                             if not is_restricted: await status_message.edit_text(f"⏳ **Rate Limiting Detected**\nSleeping for {e.value} seconds...")
                         except Exception: pass
@@ -811,6 +832,8 @@ async def process_links_logic(client: Client, message: Message, text: str, dest_
                         if is_success:
                             elapsed_time = time.time() - loop_start_time
                             actual_sleep = max(0, delay - elapsed_time)
+                            if actual_sleep >= 1:
+                                set_task_phase(user_id, task_uuid, "Delay", f"Next item in {int(round(actual_sleep))}s...", part_total=0)
                             await asyncio.sleep(actual_sleep)
                         else:
                             # 🟢 SPEED FIX: Zero artificial delay per skipped message!
