@@ -7281,8 +7281,8 @@
             }
         }
 
-        let _statsPollTimer = null;
-        let _statsInFlight = false;
+        var _statsPollTimer = null;
+        var _statsInFlight = false;
 
         function _scheduleStatsPoll(hasActiveWork) {
             if (_statsPollTimer) clearTimeout(_statsPollTimer);
