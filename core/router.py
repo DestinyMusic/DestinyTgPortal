@@ -221,19 +221,26 @@ async def handle_private(client: Client, acc, message: Message, chatid, msgid: i
 # ==============================================================================
 
 def _get_client_label(c):
-    if not c: return "Unknown"
-    name = getattr(c, "name", "")
-    if name.startswith("worker_bot_"):
-        return f"🤖 Worker {name.split('_')[-1]}"
-    elif name.startswith("User_") or name.startswith("temp_acc_"):
-        try:
-            fn = c.me.first_name if getattr(c, "me", None) else "User Session"
-            return f"👤 {fn}"
-        except:
-            return "👤 User Session"
-    elif name == "RestrictedBot":
+    if not c:
+        return "Unknown"
+    name = str(getattr(c, "name", "") or "")
+    me = getattr(c, "me", None)
+    is_user = name.startswith(("User_", "temp_acc_")) or (me is not None and getattr(me, "is_bot", True) is False)
+    icon = "👤" if is_user else "🤖"
+    if me is not None:
+        fn = " ".join(x for x in (getattr(me, "first_name", None), getattr(me, "last_name", None)) if x).strip()
+        uname = getattr(me, "username", None)
+        if fn and uname:
+            return f"{icon} {fn} (@{uname})"
+        if uname:
+            return f"{icon} @{uname}"
+        if fn:
+            return f"{icon} {fn}"
+    if is_user:
+        return "👤 User Session"
+    if name == "RestrictedBot":
         return "🤖 Main Bot"
-    return f"🤖 {name}"
+    return f"🤖 {name or 'Bot'}"
 
 def get_dynamic_upload_client(client, acc, user_id, task_uuid, msg_index):
     """Dynamically slices Task Bots across concurrent tasks and picks the least-loaded bot (HyperUL)."""
