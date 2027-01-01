@@ -12,6 +12,7 @@ import random
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -255,6 +256,25 @@ class TenantSQLiteStore:
                 CREATE INDEX IF NOT EXISTS idx_vs_kitsu ON video_subtitles(kitsu_id) WHERE kitsu_id != '';
                 CREATE INDEX IF NOT EXISTS idx_vs_anilist ON video_subtitles(anilist_id) WHERE anilist_id != '';
                 CREATE INDEX IF NOT EXISTS idx_vs_source ON video_subtitles(source_key);
+
+                CREATE TABLE IF NOT EXISTS scan_skip_logs (
+                    service TEXT NOT NULL,
+                    source_key TEXT NOT NULL,
+                    source_title TEXT NOT NULL DEFAULT '',
+                    chat_id INTEGER NOT NULL DEFAULT 0,
+                    topic_id INTEGER NOT NULL DEFAULT 0,
+                    msg_id INTEGER NOT NULL DEFAULT 0,
+                    msg_link TEXT NOT NULL DEFAULT '',
+                    file_name TEXT NOT NULL DEFAULT '',
+                    mime_type TEXT NOT NULL DEFAULT '',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    category TEXT NOT NULL DEFAULT 'skipped',
+                    reason TEXT NOT NULL DEFAULT '',
+                    ts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (service, source_key, msg_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_ssl_svc_ts ON scan_skip_logs(service, ts DESC, msg_id DESC);
+                CREATE INDEX IF NOT EXISTS idx_ssl_svc_src ON scan_skip_logs(service, source_key, category);
             """)
 
             try:
@@ -2116,6 +2136,175 @@ class TenantSQLiteStore:
             return 0
         with self.lock:
             return int(self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] or 0)
+
+    # ---------- SCAN SKIP / ERROR / UNMATCHED LOGS ----------
+    def record_scan_logs_bulk(self, entries: list, max_per_service: int = 2500):
+        if not entries:
+            return
+        now_ts = int(time.time())
+        rows = []
+        services_seen = set()
+        for e in entries:
+            svc = str(e.get("service") or "").strip().lower()
+            skey = str(e.get("source_key") or "").strip()
+            mid = int(e.get("msg_id") or 0)
+            if not svc or not skey or mid <= 0:
+                continue
+            services_seen.add(svc)
+            rows.append((
+                svc,
+                skey,
+                str(e.get("source_title") or skey)[:140],
+                int(e.get("chat_id") or 0),
+                int(e.get("topic_id") or 0),
+                mid,
+                str(e.get("msg_link") or "")[:300],
+                str(e.get("file_name") or "")[:300],
+                str(e.get("mime_type") or "")[:80],
+                int(e.get("size_bytes") or 0),
+                str(e.get("category") or "skipped").strip().lower(),
+                str(e.get("reason") or "")[:300],
+                int(e.get("ts") or now_ts),
+            ))
+        if not rows:
+            return
+        with self.lock:
+            self.conn.executemany("""
+                INSERT OR REPLACE INTO scan_skip_logs (
+                    service, source_key, source_title, chat_id, topic_id, msg_id,
+                    msg_link, file_name, mime_type, size_bytes, category, reason, ts
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """, rows)
+            for svc in services_seen:
+                cnt = int(self.conn.execute(
+                    "SELECT COUNT(*) FROM scan_skip_logs WHERE service = ?", (svc,)
+                ).fetchone()[0] or 0)
+                if cnt > max_per_service:
+                    excess = cnt - max_per_service
+                    self.conn.execute("""
+                        DELETE FROM scan_skip_logs
+                        WHERE rowid IN (
+                            SELECT rowid FROM scan_skip_logs
+                            WHERE service = ?
+                            ORDER BY ts ASC, msg_id ASC
+                            LIMIT ?
+                        )
+                    """, (svc, excess))
+            self.conn.commit()
+
+    def record_scan_log(self, **kwargs):
+        self.record_scan_logs_bulk([kwargs])
+
+    def list_scan_logs(self, service: str, source_key: str = "", category: str = "", limit: int = 400) -> tuple:
+        svc = str(service or "").strip().lower()
+        skey = str(source_key or "").strip()
+        cat = str(category or "").strip().lower()
+        lim = max(1, min(2500, int(limit or 400)))
+        with self.lock:
+            c_where = "WHERE service = ?"
+            c_args = [svc]
+            if skey:
+                c_where += " AND source_key = ?"
+                c_args.append(skey)
+            cnt_row = self.conn.execute(f"""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN category = 'skipped' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN category = 'error' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN category = 'unmatched' THEN 1 ELSE 0 END), 0)
+                FROM scan_skip_logs {c_where}
+            """, c_args).fetchone()
+            counts = {
+                "total": int(cnt_row[0] or 0),
+                "skipped": int(cnt_row[1] or 0),
+                "error": int(cnt_row[2] or 0),
+                "unmatched": int(cnt_row[3] or 0),
+            }
+
+            where = c_where
+            args = list(c_args)
+            if cat and cat != "all":
+                where += " AND category = ?"
+                args.append(cat)
+            args.append(lim)
+            rows = self.conn.execute(f"""
+                SELECT source_key, source_title, chat_id, topic_id, msg_id, msg_link,
+                       file_name, mime_type, size_bytes, category, reason, ts
+                FROM scan_skip_logs
+                {where}
+                ORDER BY ts DESC, msg_id DESC
+                LIMIT ?
+            """, args).fetchall()
+            items = [
+                {
+                    "source_key": r["source_key"],
+                    "source_title": r["source_title"],
+                    "chat_id": int(r["chat_id"] or 0),
+                    "topic_id": int(r["topic_id"] or 0),
+                    "msg_id": int(r["msg_id"] or 0),
+                    "msg_link": r["msg_link"],
+                    "file_name": r["file_name"],
+                    "mime_type": r["mime_type"],
+                    "size_bytes": int(r["size_bytes"] or 0),
+                    "category": r["category"],
+                    "reason": r["reason"],
+                    "ts": int(r["ts"] or 0),
+                }
+                for r in rows
+            ]
+            return items, counts
+
+    def clear_scan_logs(self, service: str, source_key: str = None) -> int:
+        svc = str(service or "").strip().lower()
+        with self.lock:
+            if source_key:
+                cur = self.conn.execute(
+                    "DELETE FROM scan_skip_logs WHERE service = ? AND source_key = ?",
+                    (svc, str(source_key)),
+                )
+            else:
+                cur = self.conn.execute("DELETE FROM scan_skip_logs WHERE service = ?", (svc,))
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
+    def export_scan_logs_text(self, service: str, source_key: str = "", category: str = "") -> str:
+        items, counts = self.list_scan_logs(service, source_key=source_key, category=category, limit=2500)
+        label = "STREMIO / CINEMA" if str(service).lower() == "video" else "MUSIC SERVER"
+        lines = [
+            f"DESTINY TG PORTAL — {label} SCAN DIAGNOSTIC LOG",
+            f"Exported: {time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}",
+            f"Filter: source={source_key or 'ALL'} | category={category or 'all'}",
+            f"Totals: {counts['total']} total ({counts['skipped']} skipped, {counts['error']} errors, {counts['unmatched']} unmatched/untagged)",
+            "=" * 78,
+            "",
+        ]
+        if not items:
+            lines.append("No skipped, errored, or unmatched entries recorded.")
+            return "\n".join(lines) + "\n"
+
+        def _fmt_sz(n: int) -> str:
+            if not n or n <= 0:
+                return "-"
+            for u in ("B", "KB", "MB", "GB"):
+                if n < 1024 or u == "GB":
+                    return f"{n:.2f} {u}" if u in ("MB", "GB") else f"{int(n)} {u}"
+                n /= 1024.0
+            return f"{n:.2f} TB"
+
+        for idx, it in enumerate(items, start=1):
+            cat_tag = str(it["category"]).upper()
+            meta_bits = []
+            if it["size_bytes"] > 0:
+                meta_bits.append(_fmt_sz(it["size_bytes"]))
+            if it["mime_type"]:
+                meta_bits.append(it["mime_type"])
+            meta_str = f" ({' | '.join(meta_bits)})" if meta_bits else ""
+            lines.append(f"{idx}. [{cat_tag}] {it['source_title']} ({it['source_key']})")
+            lines.append(f"   Link  : {it['msg_link'] or f'msg #{it[\"msg_id\"]}'}")
+            lines.append(f"   File  : {it['file_name'] or '(no file)'}{meta_str}")
+            lines.append(f"   Reason: {it['reason']}")
+            lines.append("")
+        return "\n".join(lines)
 
     def close(self):
         with self.lock:
