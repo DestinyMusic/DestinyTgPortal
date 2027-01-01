@@ -284,84 +284,112 @@ async def handle_public_unrestricted(client: Client, acc, chatid: str, msgid: in
             current_file=media_filename(msg, msgid), part_total=0,
         )
 
-    # 🟢 Text Fast-Forward
-    if msg_type == "Text":
+    # 🟢 Pre-resolve album members once so FloodWait retries don't refetch them
+    group_size = 1
+    if msg_type != "Text" and msg.media_group_id:
         try:
-            await upload_client.send_message(dest_chat_id, msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
-            return "SUCCESS"
-        except Exception as e:
-            # 🟢 KICKS TO DOWNLOAD MODE IF FORWARDS ARE RESTRICTED
-            if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e): return "FALLBACK_RESTRICTED"
-            if acc:
+            m_group = await fetcher.get_media_group(chatid, msgid)
+        except Exception:
+            m_group = [msg]
+        group_size = len(m_group)
+        if task_uuid:
+            for m in m_group:
+                batch_temp.SKIP_IDS[task_uuid].add(m.id)
+
+    for attempt in range(2):
+        try:
+            await USER_FLOOD_LOCKS[user_id].wait_if_locked()
+
+            # 🟢 Text Fast-Forward
+            if msg_type == "Text":
                 try:
-                    await acc.send_message(dest_chat_id, msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
+                    await upload_client.send_message(dest_chat_id, msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
                     return "SUCCESS"
-                except Exception as e2: 
-                    if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2): return "FALLBACK_RESTRICTED"
-                    _set_task_result_reason(user_id, task_uuid, f"text upload failed: {type(e2).__name__}: {e2}")
+                except FloodWait:
+                    raise
+                except Exception as e:
+                    if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e):
+                        return "FALLBACK_RESTRICTED"
+                    if acc:
+                        try:
+                            await acc.send_message(dest_chat_id, msg.text, entities=msg.entities, message_thread_id=dest_thread_id)
+                            return "SUCCESS"
+                        except FloodWait:
+                            raise
+                        except Exception as e2:
+                            if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2):
+                                return "FALLBACK_RESTRICTED"
+                            _set_task_result_reason(user_id, task_uuid, f"text upload failed: {type(e2).__name__}: {e2}")
+                            return "FAILED"
+                    _set_task_result_reason(user_id, task_uuid, f"text upload failed: {type(e).__name__}: {e}")
                     return "FAILED"
-            _set_task_result_reason(user_id, task_uuid, f"text upload failed: {type(e).__name__}: {e}")
-            return "FAILED"
 
-    try:
-        await USER_FLOOD_LOCKS[user_id].wait_if_locked()
-        
-        # 🟢 ALBUM LOGIC RE-INTEGRATED
-        if msg.media_group_id:
-            try: m_group = await fetcher.get_media_group(chatid, msgid)
-            except: m_group = [msg]
-            
-            group_size = len(m_group)
-            if task_uuid:
-                for m in m_group: batch_temp.SKIP_IDS[task_uuid].add(m.id)
+            # 🟢 Album Copy
+            if msg.media_group_id:
+                try:
+                    copy_res = await upload_client.copy_media_group(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                except FloodWait:
+                    raise
+                except Exception as e:
+                    if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e):
+                        return "FALLBACK_RESTRICTED"
+                    if acc:
+                        try:
+                            copy_res = await acc.copy_media_group(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                        except FloodWait:
+                            raise
+                        except Exception as e2:
+                            if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2):
+                                return "FALLBACK_RESTRICTED"
+                            copy_res = False
+                    else:
+                        copy_res = False
 
+                if copy_res:
+                    if delay > 0 and group_size > 1:
+                        await asyncio.sleep(delay * (group_size - 1))
+                    return "SUCCESS"
+                _set_task_result_reason(user_id, task_uuid, "media-group copy returned no result")
+                return "FAILED"
+
+            # 🟢 Single Media Copy
             try:
-                copy_res = await upload_client.copy_media_group(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                copy_res = await upload_client.copy_message(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                if not copy_res:
+                    raise ValueError("Bot copy failed")
+                return "SUCCESS"
+            except FloodWait:
+                raise
             except Exception as e:
-                if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e): return "FALLBACK_RESTRICTED"
+                if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e):
+                    return "FALLBACK_RESTRICTED"
                 if acc:
                     try:
-                        copy_res = await acc.copy_media_group(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                        copy_res = await acc.copy_message(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
+                        return "SUCCESS" if copy_res else "FAILED"
+                    except FloodWait:
+                        raise
                     except Exception as e2:
-                        if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2): return "FALLBACK_RESTRICTED"
-                        copy_res = False
-                else: copy_res = False
-            
-            if copy_res:
-                if delay > 0 and group_size > 1: await asyncio.sleep(delay * (group_size - 1))
-                return "SUCCESS"
-            _set_task_result_reason(user_id, task_uuid, "media-group copy returned no result")
-            return "FAILED"
+                        if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2):
+                            return "FALLBACK_RESTRICTED"
+                        _set_task_result_reason(user_id, task_uuid, f"copy failed: {type(e2).__name__}: {e2}")
+                        return "FAILED"
+                _set_task_result_reason(user_id, task_uuid, f"copy failed: {type(e).__name__}: {e}")
+                return "FAILED"
 
-        # 🟢 Single Media Copy
-        try:
-            copy_res = await upload_client.copy_message(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
-            if not copy_res: raise ValueError("Bot copy failed")
-            return "SUCCESS"
+        except FloodWait as e:
+            wait_s = int(e.value) + 5
+            set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {wait_s}s...")
+            USER_FLOOD_LOCKS[user_id].set_lock(wait_s)
+            await asyncio.sleep(wait_s)
+            if attempt == 1:
+                _set_task_result_reason(user_id, task_uuid, f"FloodWait persisted after retry ({e.value}s)")
+                return "FAILED"
         except Exception as e:
-            if "CHAT_FORWARDS_RESTRICTED" in str(e) or "RESTRICTED" in str(e):
-                return "FALLBACK_RESTRICTED"
-            if acc:
-                try: 
-                    copy_res = await acc.copy_message(chat_id=dest_chat_id, from_chat_id=chatid, message_id=msgid, message_thread_id=dest_thread_id)
-                    return "SUCCESS" if copy_res else "FAILED"
-                except Exception as e2: 
-                    if "CHAT_FORWARDS_RESTRICTED" in str(e2) or "RESTRICTED" in str(e2):
-                        return "FALLBACK_RESTRICTED"
-                    _set_task_result_reason(user_id, task_uuid, f"copy failed: {type(e2).__name__}: {e2}")
-                    return "FAILED"
-            _set_task_result_reason(user_id, task_uuid, f"copy failed: {type(e).__name__}: {e}")
+            logger.error(f"Total copy failure for {msgid}: {e}")
+            _set_task_result_reason(user_id, task_uuid, f"copy failure: {type(e).__name__}: {e}")
             return "FAILED"
-
-    except FloodWait as e:
-        set_task_phase(user_id, task_uuid, "FloodWait", f"Rate limit: waiting {e.value + 5}s...")
-        USER_FLOOD_LOCKS[user_id].set_lock(e.value + 5)
-        await asyncio.sleep(e.value + 5)
-        return "FAILED" 
-    except Exception as e:
-        logger.error(f"Total copy failure for {msgid}: {e}")
-        _set_task_result_reason(user_id, task_uuid, f"copy failure: {type(e).__name__}: {e}")
-        return "FAILED"
+    return "FAILED"
 
 async def process_links_logic(client: Client, message: Message, text: str, dest_chat_id=None, dest_thread_id=None, dest_title="Direct Message", delay=3, acc_user_id=None, task_uuid=None, is_restricted=False, allowed_types=None, resume_from_id=None, saved_source_title=None, include_keywords=None, exclude_keywords=None, cleanup_keywords=None, thumb_file_id=None, thumb_b64=None):
     user_id = acc_user_id or (message.from_user.id if message and message.from_user else 0)
