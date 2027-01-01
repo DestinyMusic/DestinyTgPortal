@@ -1143,6 +1143,8 @@
         .srv-icon-btn.pause { color: #fbbf24; border-color: rgba(245,158,11,0.38); background: rgba(245,158,11,0.12); }
         .srv-icon-btn.pause:hover { background: #f59e0b; color: #fff; }
         .srv-icon-btn.rescan { color: #a78bfa; border-color: rgba(139,92,246,0.38); background: rgba(139,92,246,0.1); }
+        .srv-icon-btn.wipe { color: #fb923c; border-color: rgba(249,115,22,0.42); background: rgba(249,115,22,0.12); }
+        .srv-icon-btn.wipe:hover { background: #ea580c; color: #fff; }
         .srv-icon-btn.del { color: #fb7185; border-color: rgba(239,68,68,0.38); background: rgba(239,68,68,0.1); }
         .srv-icon-btn.del:hover { background: #ef4444; color: #fff; }
 
@@ -1174,6 +1176,30 @@
         .srv-cmd-btn.rescan:hover { background: #7c3aed; color: #fff; }
         .srv-cmd-btn.accent { background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.38); color: #fbbf24; }
         .srv-cmd-btn.accent:hover { background: #d97706; color: #fff; }
+        .srv-cmd-btn.wipe { grid-column: 1 / -1; background: rgba(249,115,22,0.14); border-color: rgba(249,115,22,0.42); color: #fb923c; }
+        .srv-cmd-btn.wipe:hover { background: #ea580c; color: #fff; }
+
+        .scan-log-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; margin: 10px 0; }
+        .scan-log-scroll {
+            max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;
+            padding: 10px; border-radius: 12px; background: rgba(0,0,0,0.28); border: 1px solid var(--card-border);
+            scrollbar-width: thin;
+        }
+        .scan-log-item {
+            background: var(--surface-subtle); border: 1px solid var(--card-border);
+            border-left: 3px solid #fbbf24; border-radius: 10px; padding: 10px 12px;
+            font-size: 11.5px; line-height: 1.45;
+        }
+        .scan-log-item.cat-error { border-left-color: #ef4444; }
+        .scan-log-item.cat-unmatched { border-left-color: #a78bfa; }
+        .scan-log-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+        .scan-log-link {
+            color: #38bdf8; font-family: 'JetBrains Mono', monospace; font-size: 11px;
+            text-decoration: none; font-weight: 700; word-break: break-all;
+        }
+        .scan-log-link:hover { text-decoration: underline; }
+        .scan-log-fname { color: var(--text); font-weight: 700; word-break: break-all; margin: 3px 0; font-family: 'JetBrains Mono', monospace; font-size: 11.5px; }
+        .scan-log-reason { color: var(--subtext); word-break: break-word; }
 
         .srv-toggle-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; }
         .srv-toggle-row {
@@ -3138,8 +3164,35 @@
                             <button type="button" class="srv-cmd-btn primary" onclick="controlMusicScan('resume')">▶️ Start / Resume</button>
                             <button type="button" class="srv-cmd-btn stop" onclick="controlMusicScan('stop')">⏹️ Stop / Pause</button>
                             <button type="button" class="srv-cmd-btn rescan" onclick="controlMusicScan('full')">🔄 Full Rescan</button>
-                            <button type="button" class="srv-cmd-btn accent" onclick="triggerMusicDedupe()">🧹 Deduplicate</button>
+                            <button type="button" class="srv-cmd-btn accent" onclick="triggerMusicDedupe()">✨ Deduplicate</button>
+                            <button type="button" class="srv-cmd-btn wipe" onclick="controlMusicScan('wipe')">🧹 Wipe &amp; Fresh Rescan All</button>
                         </div>
+
+                        <details class="modern-drawer" id="music-scan-logs-drawer" ontoggle="if(this.open) loadServerScanLogs('music')">
+                            <summary id="music-scan-logs-summary">📋 Left-Out, Errors &amp; Untagged Files Log (0)</summary>
+                            <div class="modern-drawer-body">
+                                <div class="scan-log-toolbar">
+                                    <div class="log-filter-pills" id="music-scan-log-pills">
+                                        <button type="button" class="log-pill active" data-cat="all" onclick="setScanLogCategory('music', 'all', this)">All</button>
+                                        <button type="button" class="log-pill" data-cat="skipped" onclick="setScanLogCategory('music', 'skipped', this)">⏭️ Skipped</button>
+                                        <button type="button" class="log-pill" data-cat="error" onclick="setScanLogCategory('music', 'error', this)">❌ Errors</button>
+                                        <button type="button" class="log-pill" data-cat="unmatched" onclick="setScanLogCategory('music', 'unmatched', this)">⚠️ Untagged</button>
+                                    </div>
+                                    <select id="music-scan-log-source" onchange="loadServerScanLogs('music')" style="max-width: 220px;">
+                                        <option value="">All Sources</option>
+                                    </select>
+                                </div>
+                                <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px;">
+                                    <button type="button" class="srv-refresh-btn" onclick="loadServerScanLogs('music')">🔄 Refresh</button>
+                                    <button type="button" class="srv-refresh-btn" onclick="copyServerScanLogs('music')">📋 Copy Log</button>
+                                    <button type="button" class="srv-refresh-btn" onclick="downloadServerScanLogs('music')">📥 Download .txt</button>
+                                    <button type="button" class="srv-refresh-btn" onclick="clearServerScanLogs('music')" style="color: #fb7185;">🗑️ Clear</button>
+                                </div>
+                                <div id="music-scan-logs-list" class="scan-log-scroll">
+                                    <div style="color: var(--subtext); font-size: 12px;">Open or run a scan to inspect skipped, errored, or untagged files.</div>
+                                </div>
+                            </div>
+                        </details>
                     </div>
                 </div>
 
@@ -3363,7 +3416,34 @@
                             <button type="button" class="srv-cmd-btn stop" onclick="controlVideoScan('stop')">⏹️ Stop / Pause</button>
                             <button type="button" class="srv-cmd-btn rescan" onclick="controlVideoScan('full')">🔄 Full Rescan</button>
                             <button type="button" class="srv-cmd-btn accent" onclick="controlVideoScan('remeta')">✨ Refresh Meta</button>
+                            <button type="button" class="srv-cmd-btn wipe" onclick="controlVideoScan('wipe')">🧹 Wipe &amp; Fresh Rescan All</button>
                         </div>
+
+                        <details class="modern-drawer" id="video-scan-logs-drawer" ontoggle="if(this.open) loadServerScanLogs('video')">
+                            <summary id="video-scan-logs-summary">📋 Left-Out, Errors &amp; Unmatched Files Log (0)</summary>
+                            <div class="modern-drawer-body">
+                                <div class="scan-log-toolbar">
+                                    <div class="log-filter-pills" id="video-scan-log-pills">
+                                        <button type="button" class="log-pill active" data-cat="all" onclick="setScanLogCategory('video', 'all', this)">All</button>
+                                        <button type="button" class="log-pill" data-cat="skipped" onclick="setScanLogCategory('video', 'skipped', this)">⏭️ Skipped</button>
+                                        <button type="button" class="log-pill" data-cat="error" onclick="setScanLogCategory('video', 'error', this)">❌ Errors</button>
+                                        <button type="button" class="log-pill" data-cat="unmatched" onclick="setScanLogCategory('video', 'unmatched', this)">⚠️ Unmatched</button>
+                                    </div>
+                                    <select id="video-scan-log-source" onchange="loadServerScanLogs('video')" style="max-width: 220px;">
+                                        <option value="">All Sources</option>
+                                    </select>
+                                </div>
+                                <div style="display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px;">
+                                    <button type="button" class="srv-refresh-btn" onclick="loadServerScanLogs('video')">🔄 Refresh</button>
+                                    <button type="button" class="srv-refresh-btn" onclick="copyServerScanLogs('video')">📋 Copy Log</button>
+                                    <button type="button" class="srv-refresh-btn" onclick="downloadServerScanLogs('video')">📥 Download .txt</button>
+                                    <button type="button" class="srv-refresh-btn" onclick="clearServerScanLogs('video')" style="color: #fb7185;">🗑️ Clear</button>
+                                </div>
+                                <div id="video-scan-logs-list" class="scan-log-scroll">
+                                    <div style="color: var(--subtext); font-size: 12px;">Open or run a scan to inspect left-out, errored, or unmatched files.</div>
+                                </div>
+                            </div>
+                        </details>
                     </div>
                 </div>
 
@@ -12664,7 +12744,8 @@
                             <div class="srv-src-actions">
                                 ${playBtn}
                                 ${pauseBtn}
-                                <button type="button" class="srv-icon-btn rescan" title="Rescan This Source" onclick="controlMusicScan('full', '${safeKey}')">🔄</button>
+                                <button type="button" class="srv-icon-btn rescan" title="Incremental Rescan (Check Missing)" onclick="controlMusicScan('full', '${safeKey}')">🔄</button>
+                                <button type="button" class="srv-icon-btn wipe" title="Wipe & Fresh Rescan This Source" onclick="controlMusicScan('wipe', '${safeKey}')">🧹</button>
                                 <button type="button" class="srv-icon-btn del" title="Remove Source" onclick="removeMusicSource('${safeKey}')">🗑️</button>
                             </div>
                         </div>
@@ -12773,6 +12854,7 @@
                 }
 
                 _renderMusicSources(d.sources || [], d.active_source_key);
+                syncScanLogUi('music', d.sources || [], d.scan_log_counts);
 
                 const musicDis = document.getElementById('music-urls-disabled');
                 if (d.manifest_url && d.enabled) {
@@ -12856,10 +12938,17 @@
         }
 
         async function controlMusicScan(action, sourceKey = null) {
-            const confirmMsg = sourceKey
-                ? `Reset checkpoint and rescan only source ${sourceKey} from the beginning?`
-                : 'Reset checkpoints and rescan all enabled music sources from the beginning?';
-            if (action === 'full' && !confirm(confirmMsg)) return;
+            if (action === 'full') {
+                const msg = sourceKey
+                    ? `Reset checkpoint and scan ${sourceKey} for missed/untagged tracks (keeps existing indexed tracks)?`
+                    : 'Reset checkpoints and scan all enabled music sources for missed/untagged tracks?';
+                if (!confirm(msg)) return;
+            } else if (action === 'wipe') {
+                const msg = sourceKey
+                    ? `⚠️ WIPE & FRESH RESCAN:\nDelete ALL indexed tracks for source ${sourceKey} from MongoDB/SQLite and scan it completely fresh from msg #1?\n(Your other sources will NOT be touched.)`
+                    : '⚠️ WIPE & FRESH RESCAN ALL:\nDelete ALL indexed tracks across every enabled music source and rebuild from msg #1?';
+                if (!confirm(msg)) return;
+            }
             const res = await fetch('/api/music/scan', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ user_id: currentUser, action, source_key: sourceKey })
@@ -12959,7 +13048,8 @@
                             <div class="srv-src-actions">
                                 ${playBtn}
                                 ${pauseBtn}
-                                <button type="button" class="srv-icon-btn rescan" title="Rescan This Channel" onclick="controlVideoScan('full', '${safeKey}')">🔄</button>
+                                <button type="button" class="srv-icon-btn rescan" title="Incremental Rescan (Check Missing)" onclick="controlVideoScan('full', '${safeKey}')">🔄</button>
+                                <button type="button" class="srv-icon-btn wipe" title="Wipe & Fresh Rescan This Channel/Topic" onclick="controlVideoScan('wipe', '${safeKey}')">🧹</button>
                                 <button type="button" class="srv-icon-btn del" title="Remove Channel" onclick="removeVideoSource('${safeKey}')">🗑️</button>
                             </div>
                         </div>
@@ -13055,6 +13145,7 @@
                 }
 
                 _renderVideoSources(d.sources || [], d.active_source_key);
+                syncScanLogUi('video', d.sources || [], d.scan_log_counts);
 
                 const card = document.getElementById('video-urls-card');
                 const videoDis = document.getElementById('video-urls-disabled');
@@ -13216,10 +13307,17 @@
         }
 
         async function controlVideoScan(action, sourceKey = null) {
-            const confirmMsg = sourceKey
-                ? `Reset checkpoint and rescan only channel ${sourceKey} from the beginning?`
-                : 'Reset checkpoints and rescan all enabled cinema sources from the beginning?';
-            if (action === 'full' && !confirm(confirmMsg)) return;
+            if (action === 'full') {
+                const msg = sourceKey
+                    ? `Reset checkpoint and scan ${sourceKey} for missed/unmatched videos (keeps existing indexed items)?`
+                    : 'Reset checkpoints and scan all enabled cinema sources for missed/unmatched videos?';
+                if (!confirm(msg)) return;
+            } else if (action === 'wipe') {
+                const msg = sourceKey
+                    ? `⚠️ WIPE & FRESH RESCAN:\nDelete ALL indexed videos & subtitles for ${sourceKey} from MongoDB/SQLite and scan it completely fresh from msg #1?\n(Your other channels/topics will NOT be touched.)`
+                    : '⚠️ WIPE & FRESH RESCAN ALL:\nDelete ALL indexed videos & subtitles across every enabled cinema source and rebuild from msg #1?';
+                if (!confirm(msg)) return;
+            }
             const res = await fetch('/api/video/scan', {
                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ user_id: currentUser, action, source_key: sourceKey })
@@ -13227,6 +13325,148 @@
             const d = await res.json();
             showToast(d.message || 'Updated', d.status === 'success' ? 'success' : 'error');
             setTimeout(loadVideoAddonConfig, 800);
+        }
+
+        const _scanLogState = {
+            video: { cat: 'all' },
+            music: { cat: 'all' },
+        };
+
+        function syncScanLogUi(svc, sources, counts) {
+            const sumEl = document.getElementById(`${svc}-scan-logs-summary`);
+            if (sumEl && counts) {
+                const umLbl = svc === 'video' ? 'Unmatched' : 'Untagged';
+                sumEl.innerText = `📋 Left-Out, Errors & ${umLbl} Log (${counts.total || 0} • ⏭️ ${counts.skipped || 0} | ❌ ${counts.error || 0} | ⚠️ ${counts.unmatched || 0})`;
+            }
+            const sel = document.getElementById(`${svc}-scan-log-source`);
+            if (sel && Array.isArray(sources)) {
+                const prev = sel.value;
+                const opts = ['<option value="">All Sources</option>'].concat(
+                    sources.map(s => `<option value="${_escHtml(s.key)}">${_escHtml(s.title || s.key)} (${_escHtml(s.key)})</option>`)
+                );
+                const nextHtml = opts.join('');
+                if (sel.dataset.lastHtml !== nextHtml) {
+                    sel.dataset.lastHtml = nextHtml;
+                    sel.innerHTML = nextHtml;
+                    if (prev && Array.from(sel.options).some(o => o.value === prev)) sel.value = prev;
+                    if (typeof sel._syncGlassDisplay === 'function') sel._syncGlassDisplay();
+                }
+            }
+            const drawer = document.getElementById(`${svc}-scan-logs-drawer`);
+            if (drawer && drawer.open) loadServerScanLogs(svc);
+        }
+
+        function setScanLogCategory(svc, cat, btnEl) {
+            _scanLogState[svc].cat = cat || 'all';
+            document.querySelectorAll(`#${svc}-scan-log-pills .log-pill`).forEach(b => {
+                b.classList.toggle('active', b === btnEl || b.dataset.cat === _scanLogState[svc].cat);
+            });
+            loadServerScanLogs(svc);
+        }
+
+        async function loadServerScanLogs(svc) {
+            if (!currentUser) return;
+            const box = document.getElementById(`${svc}-scan-logs-list`);
+            if (!box) return;
+            const skey = document.getElementById(`${svc}-scan-log-source`)?.value || '';
+            const cat = _scanLogState[svc]?.cat || 'all';
+            try {
+                const qs = new URLSearchParams({ user_id: currentUser, source_key: skey, category: cat, limit: '400' });
+                const res = await fetch(`/api/${svc}/scan_logs?${qs.toString()}`, { cache: 'no-store' });
+                const d = await res.json();
+                if (d.status !== 'success') {
+                    box.innerHTML = `<div style="color:#fb7185;font-size:12px;">${_escHtml(d.message || 'Failed to load logs')}</div>`;
+                    return;
+                }
+                const c = d.counts || {};
+                const sumEl = document.getElementById(`${svc}-scan-logs-summary`);
+                if (sumEl) {
+                    const umLbl = svc === 'video' ? 'Unmatched' : 'Untagged';
+                    sumEl.innerText = `📋 Left-Out, Errors & ${umLbl} Log (${c.total || 0} • ⏭️ ${c.skipped || 0} | ❌ ${c.error || 0} | ⚠️ ${c.unmatched || 0})`;
+                }
+                const items = d.items || [];
+                if (!items.length) {
+                    box.innerHTML = '<div style="color:var(--subtext);font-size:12px;text-align:center;padding:12px;">No left-out, errored, or unmatched entries recorded for this filter.</div>';
+                    return;
+                }
+                box.innerHTML = items.map(it => {
+                    const catCls = it.category === 'error' ? 'cat-error' : (it.category === 'unmatched' ? 'cat-unmatched' : '');
+                    const chipCls = it.category === 'error' ? 'err' : (it.category === 'unmatched' ? 'purple' : 'warn');
+                    const catLbl = it.category === 'unmatched' ? (svc === 'video' ? 'UNMATCHED' : 'UNTAGGED') : String(it.category || 'SKIPPED').toUpperCase();
+                    const isHttp = String(it.msg_link || '').startsWith('http');
+                    const linkHtml = isHttp
+                        ? `<a class="scan-log-link" href="${_escHtml(it.msg_link)}" target="_blank" rel="noopener" data-no-i18n="1">🔗 ${_escHtml(it.msg_link)}</a>`
+                        : `<span class="scan-log-link" data-no-i18n="1">msg #${it.msg_id}</span>`;
+                    const szTxt = it.size_bytes > 0 ? formatBytesSos(it.size_bytes) : '';
+                    const metaBits = [szTxt, it.mime_type].filter(Boolean).join(' • ');
+                    return `
+                        <div class="scan-log-item ${catCls}">
+                            <div class="scan-log-head">
+                                <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                                    <span class="srv-chip ${chipCls}">${catLbl}</span>
+                                    <strong style="color:var(--text);" data-no-i18n="1">${_escHtml(it.source_title || it.source_key)}</strong>
+                                </span>
+                                ${linkHtml}
+                            </div>
+                            <div class="scan-log-fname" data-no-i18n="1">📄 ${_escHtml(it.file_name || '(no file)')}${metaBits ? ` <span style="color:var(--subtext);font-weight:500;">(${_escHtml(metaBits)})</span>` : ''}</div>
+                            <div class="scan-log-reason" data-no-i18n="1">↳ ${_escHtml(it.reason || '')}</div>
+                        </div>
+                    `;
+                }).join('');
+            } catch (_) {
+                box.innerHTML = '<div style="color:#fb7185;font-size:12px;">Network error loading scan logs.</div>';
+            }
+        }
+
+        async function copyServerScanLogs(svc) {
+            const skey = document.getElementById(`${svc}-scan-log-source`)?.value || '';
+            const cat = _scanLogState[svc]?.cat || 'all';
+            const qs = new URLSearchParams({ user_id: currentUser, source_key: skey, category: cat, inline: '1' });
+            try {
+                const res = await fetch(`/api/${svc}/scan_logs/download?${qs.toString()}`, { cache: 'no-store' });
+                const txt = await res.text();
+                if (!txt) return showToast('Log is empty.', 'error');
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(txt);
+                } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = txt;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                }
+                showToast('Full scan diagnostic log copied to clipboard!', 'success');
+            } catch (_) {
+                showToast('Copy failed — use Download .txt instead.', 'error');
+            }
+        }
+
+        function downloadServerScanLogs(svc) {
+            const skey = document.getElementById(`${svc}-scan-log-source`)?.value || '';
+            const cat = _scanLogState[svc]?.cat || 'all';
+            const qs = new URLSearchParams({ user_id: currentUser, source_key: skey, category: cat });
+            window.location.href = `/api/${svc}/scan_logs/download?${qs.toString()}`;
+        }
+
+        async function clearServerScanLogs(svc) {
+            const skey = document.getElementById(`${svc}-scan-log-source`)?.value || '';
+            const scope = skey ? `source ${skey}` : `all ${svc} sources`;
+            if (!confirm(`Clear recorded scan diagnostic logs for ${scope}?`)) return;
+            try {
+                const res = await fetch(`/api/${svc}/scan_logs/clear`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ user_id: currentUser, source_key: skey })
+                });
+                const d = await res.json();
+                showToast(d.message || 'Cleared', d.status === 'success' ? 'success' : 'error');
+                loadServerScanLogs(svc);
+            } catch (_) {
+                showToast('Failed to clear scan logs.', 'error');
+            }
         }
 
         function downloadVideoBackup() {
