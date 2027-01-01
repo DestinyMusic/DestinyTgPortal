@@ -636,17 +636,62 @@ def _v_strip_internal(item: dict) -> dict:
 # ------------------------------------------------------------------------------
 
 _RE_SE_PATTERNS = [
-    re.compile(r"\bS(\d{1,2})[\s._-]*E(\d{1,3})\b", re.I),
-    re.compile(r"\b(\d{1,2})x(\d{1,3})\b", re.I),
-    re.compile(r"\bSeason[\s._-]*(\d{1,2})[\s._-]*(?:Episode|Ep)[\s._-]*(\d{1,3})\b", re.I),
+    re.compile(r"\bS(\d{1,2})[\s._-]*E(\d{1,4})(?:v\d+|end)?\b", re.I),
+    re.compile(r"\b(\d{1,2})x(\d{1,4})(?:v\d+)?\b", re.I),
+    re.compile(r"\bSeason[\s._-]*(\d{1,2})[\s._-]*(?:Episode|Ep)[\s._-]*(\d{1,4})(?:v\d+|end)?\b", re.I),
 ]
+_RE_SPECIAL_EP_RE = re.compile(r"\b(?:OVA|OAD|SP|Special)[\s._-]*0*(\d{1,3})(?:v\d+)?\b", re.I)
 _RE_EP_ONLY_PATTERNS = [
-    re.compile(r"\b(?:Episode|Ep)[\s._-]*0*(\d{1,4})\b", re.I),
-    re.compile(r"\bE0*(\d{1,4})\b", re.I),
-    re.compile(r"(?:^|\s)-\s*0*(\d{1,4})(?=$|\s|\[|\(|v\d|\.)", re.I),
+    re.compile(r"\b(?:Episode|Ep)[\s._-]*0*(\d{1,4})(?:v\d+|end)?\b", re.I),
+    re.compile(r"\bE0*(\d{1,4})(?:v\d+|end)?\b", re.I),
+    re.compile(r"(?:^|\s)[-|–—]\s*0*(\d{1,4})(?:v\d+|end)?(?=$|\s|\[|\(|\||\.|_)", re.I),
+    re.compile(r"\|\s*0*(\d{1,4})\s*\|"),
 ]
-_RE_SEASON_ONLY = re.compile(r"\b(?:Season|S)[\s._-]*(\d{1,2})\b", re.I)
-_RE_SEASON_PACK_ONLY = re.compile(r"\b(?:Season[\s._-]*0*(\d{1,2})|S0*(\d{1,2}))(?=$|[\s._\-\[\(])", re.I)
+_RE_BARE_DRAMA_EP_RE = re.compile(
+    r"(?:^|\s)0*(\d{1,3})(?:v\d+|end)?(?=\s+(?:2160p?|1440p?|1080p?|720p?|576p?|480p?|360p?|4k|web|bluray|hdtv|hdrip|x264|x265|hevc|av1|10bit|aac|ddp|nf|amzn|viki|wetv|iqiyi|youku|raw|sub|esub)\b|\s*$)",
+    re.I,
+)
+_RE_ORDINAL_SEASON_RE = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b", re.I)
+_RE_COUR_PART_RE = re.compile(r"\b(?:Cour|Part)[\s._-]*(\d{1,2})\b", re.I)
+_RE_SEASON_ONLY = re.compile(r"\b(?:Season[\s._-]*(\d{1,2})|S0*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)\b", re.I)
+_RE_SEASON_PACK_ONLY = re.compile(r"\b(?:Season[\s._-]*0*(\d{1,2})|S0*(\d{1,2})|(\d{1,2})(?:st|nd|rd|th)\s+Season)(?=$|[\s._\-\[\(])", re.I)
+_V_NON_LATIN_CHAR_RE = re.compile(r"[\u0600-\uFFFF]")
+_V_EAST_ASIAN_LANGS = frozenset({"ko", "zh", "cn", "ja", "th", "vi", "tl", "yue"})
+_V_EAST_ASIAN_COUNTRIES = frozenset({
+    "south korea", "korea", "republic of korea", "north korea",
+    "japan", "china", "taiwan", "hong kong", "thailand", "vietnam", "philippines",
+})
+_V_COUNTRY_TO_ISO = {
+    "south korea": "ko", "korea": "ko", "republic of korea": "ko",
+    "japan": "ja", "china": "zh", "taiwan": "zh", "hong kong": "zh",
+    "thailand": "th", "vietnam": "vi", "philippines": "tl",
+    "india": "hi", "united states": "en", "usa": "en", "united kingdom": "en",
+    "uk": "en", "canada": "en", "australia": "en", "france": "fr",
+    "germany": "de", "spain": "es", "italy": "it", "russia": "ru",
+    "turkey": "tr", "indonesia": "id", "brazil": "pt", "mexico": "es",
+}
+
+
+def _v_split_bilingual_titles(title: str) -> list:
+    """Splits mixed native+English titles ('눈물의 여왕 Queen of Tears') into clean lookup candidates."""
+    t = (title or "").strip()
+    if not t or not _V_NON_LATIN_CHAR_RE.search(t):
+        return [t] if t else []
+    latin_only = re.sub(r"[\u0600-\uFFFF]+", " ", t)
+    latin_only = re.sub(r"^[\s._\-–—:|~/()\[\]]+|[\s._\-–—:|~/()\[\]]+$", "", latin_only)
+    latin_only = re.sub(r"\s+", " ", latin_only).strip()
+    native_only = re.sub(r"[A-Za-z0-9]+", " ", t)
+    native_only = re.sub(r"^[\s._\-–—:|~/()\[\]]+|[\s._\-–—:|~/()\[\]]+$", "", native_only)
+    native_only = re.sub(r"\s+", " ", native_only).strip()
+
+    out = []
+    if len(re.findall(r"[A-Za-z]", latin_only)) >= 3:
+        out.append(latin_only)
+    if len(native_only) >= 2:
+        out.append(native_only)
+    if t not in out:
+        out.append(t)
+    return out
 _RE_BARE_RES = re.compile(r"(?<=\s)(2160|1440|1080|720|576|480|360)(?=$|\s|[\[\(\-_])")
 _RE_YEAR = re.compile(r"(?:^|[\s.(_\[-])((?:19[3-9]\d|20[0-3]\d))(?=$|[\s.)_\]-])")
 _RE_ANIME_HINT = re.compile(
@@ -939,17 +984,21 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
     clean = re.sub(r"@\w+", " ", clean)
     clean = _V_INLINE_DOMAIN_RE.sub(" ", clean)
     clean = _v_strip_leading_prefixes(clean)
-    clean = _V_SEGMENT_PART_RE.sub(" ", clean)
     clean = re.sub(r"[_]+", " ", clean)
     clean = re.sub(r"(?<=[A-Za-z])\.(?=(?:19|20)\d{2}\b|\d{3,4}p\b)", " ", clean, flags=re.I)
     clean = re.sub(r"\.(?!\d)", " ", clean)
 
-    # Combined multi-episode range (E01-E04) or single S/E detection
+    cat = (source_category or "auto").lower()
+    # Combined multi-episode range (E01-E04), Specials (OVA/SP), or single S/E detection
     season, episode, episode_end = None, None, None
+    has_explicit_ep = False
+    abs_episode = None
     cut_pos = len(clean)
+
     comb = _v_parse_combined_episodes(clean)
     if comb:
         season, episode, episode_end = comb["season"], comb["start"], comb["end"]
+        has_explicit_ep = True
         cm = _V_COMBINED_EP_RE.search(clean)
         if cm:
             cut_pos = min(cut_pos, cm.start())
@@ -961,32 +1010,70 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
             m = pat.search(clean)
             if m:
                 season, episode = int(m.group(1)), int(m.group(2))
+                has_explicit_ep = True
                 cut_pos = min(cut_pos, m.start())
                 break
+        if episode is None:
+            spm = _RE_SPECIAL_EP_RE.search(clean)
+            if spm and spm.start() > 1:
+                season, episode = 0, int(spm.group(1))
+                has_explicit_ep = True
+                cut_pos = min(cut_pos, spm.start())
         if episode is None:
             for pat in _RE_EP_ONLY_PATTERNS:
                 m = pat.search(clean)
                 if m:
                     ep_num = int(m.group(1))
-                    if not (1930 <= ep_num <= 2035):
+                    if not (1930 <= ep_num <= 2035) and ep_num not in (360, 480, 576, 720, 1080, 1440, 2160):
                         episode = ep_num
+                        has_explicit_ep = True
                         sm = _RE_SEASON_ONLY.search(clean[:m.start()])
-                        season = int(sm.group(1)) if sm else 1
+                        if sm:
+                            season = int(next(g for g in sm.groups() if g is not None))
+                            cut_pos = min(cut_pos, sm.start())
+                        else:
+                            season = 1
+                            if ep_num >= 13:
+                                abs_episode = ep_num
                         cut_pos = min(cut_pos, m.start())
                         break
+        if episode is None and cat in ("series", "anime", "asian_drama"):
+            bm_ep = _RE_BARE_DRAMA_EP_RE.search(clean)
+            if bm_ep and bm_ep.start() > 2:
+                ep_num = int(bm_ep.group(1))
+                if 1 <= ep_num <= 999 and not (1930 <= ep_num <= 2035) and ep_num not in (360, 480, 576, 720, 1080, 1440, 2160):
+                    # Ensure it's not "Part 2" or "CD 1"
+                    prev_tok = clean[:bm_ep.start()].strip().split()[-1].lower() if clean[:bm_ep.start()].strip() else ""
+                    if prev_tok not in ("part", "cd", "disc", "disk", "season", "vol", "volume", "reply"):
+                        episode = ep_num
+                        has_explicit_ep = True
+                        sm = _RE_SEASON_ONLY.search(clean[:bm_ep.start()])
+                        season = int(next(g for g in sm.groups() if g is not None)) if sm else 1
+                        cut_pos = min(cut_pos, sm.start() if sm else bm_ep.start())
         if season is None and episode is None:
             sm_pack = _RE_SEASON_PACK_ONLY.search(clean)
             if sm_pack and sm_pack.start() > 1:
-                season = int(sm_pack.group(1) or sm_pack.group(2))
+                season = int(next(g for g in sm_pack.groups() if g is not None))
                 cut_pos = min(cut_pos, sm_pack.start())
+
+    # Preserve Part 2 / Cour 2 for episodic shows; only treat Part 1/CD1 as movie segment_part when non-episodic
+    if has_explicit_ep or season is not None:
+        segment_part = None
+        cm_part = _RE_COUR_PART_RE.search(clean[:cut_pos])
+        if cm_part and cm_part.start() > 1:
+            cut_pos = min(cut_pos, cm_part.start())
+    else:
+        clean_seg = _V_SEGMENT_PART_RE.sub(" ", clean[:cut_pos])
+        clean = clean_seg + clean[cut_pos:]
+        cut_pos = len(clean_seg)
 
     se_cut_pos = cut_pos
     year = None
+    year_title_alt = None
     year_matches = [m for m in _RE_YEAR.finditer(clean) if m.start() > 0]
     if year_matches:
         ym = year_matches[-1]
         cand_year = int(ym.group(1))
-        # Fold embedded years back into series titles ("Scam 1992 The Harshad Mehta Story S01E01")
         fold_year_into_title = False
         if (season is not None or episode is not None) and ym.end() < se_cut_pos:
             between_toks = [t for t in re.split(r"[\s._\-–—]+", clean[ym.end():se_cut_pos]) if t]
@@ -997,6 +1084,10 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
                 fold_year_into_title = True
         if not fold_year_into_title:
             year = cand_year
+            pre_y = re.sub(r"[\s._\-–—:|~]+$", "", clean[:ym.start()]).strip()
+            if pre_y and len(pre_y.split()) <= 2:
+                # Keep "Reply 1988" / "Blade Runner 2049" as fallback query if stripping year fails
+                year_title_alt = f"{pre_y} {cand_year}"
             cut_pos = min(cut_pos, ym.start())
 
     noise_rx = _RE_NOISE_CUT if cut_pos == len(clean) else _RE_TECH_CUT
@@ -1009,6 +1100,7 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
 
     title_part = clean[:cut_pos]
     title_part = re.sub(r"\[[^\]]*\]|\([^)]*\)|【[^】]*】", " ", title_part)
+    title_part = _RE_ORDINAL_SEASON_RE.sub(" ", title_part)
     title_part = re.sub(r"[\s._\-–—:|~]+$", "", title_part)
     title_part = re.sub(r"^[\s._\-–—:|~]+", "", title_part)
     title_part = re.sub(r"\s+", " ", title_part).strip()
@@ -1016,22 +1108,29 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
     if not title_part:
         title_part = re.sub(r"[._]+", " ", stem).strip()[:80] or "Untitled"
 
-    cat = (source_category or "auto").lower()
-    if cat in ("movie", "series", "anime", "asian_drama"):
+    # Cross-category smart initial classification (explicit episode markers override a 'movie' lock)
+    if cat == "movie" and has_explicit_ep:
+        if _RE_ANIME_HINT.search(combined):
+            media_type = "anime"
+        elif _RE_ASIAN_DRAMA_HINT.search(combined):
+            media_type = "asian_drama"
+        else:
+            media_type = "series"
+    elif cat in ("movie", "series", "anime", "asian_drama"):
         media_type = cat
-    elif _RE_ANIME_HINT.search(combined) and (episode is not None or "[" in raw_name):
+    elif _RE_ANIME_HINT.search(combined) and (has_explicit_ep or "[" in raw_name):
         media_type = "anime"
-    elif _RE_ASIAN_DRAMA_HINT.search(combined) and (episode is not None or season is not None):
+    elif _RE_ASIAN_DRAMA_HINT.search(combined) and (has_explicit_ep or season is not None):
         media_type = "asian_drama"
-    elif episode is not None or season is not None:
+    elif has_explicit_ep or season is not None:
         media_type = "series"
     else:
         media_type = "movie"
 
-    is_anime_movie = (media_type == "anime" and episode is None and season is None)
-    if media_type in ("series", "anime", "asian_drama") and not is_anime_movie:
-        season = season if season is not None else 1
-        episode = episode if episode is not None else 1
+    is_anime_movie = (media_type == "anime" and not has_explicit_ep and season is None)
+    is_asian_movie = (media_type == "asian_drama" and not has_explicit_ep and season is None)
+    if has_explicit_ep and season is None:
+        season = 1
 
     low_c = combined.lower()
     if re.search(r"\b(2160p|216op|4k|uhd)\b", low_c) or re.search(r"(?<=\S[\s._-])2160(?=$|[\s._\-\[\(])", low_c) or height >= 1800 or width >= 3400:
@@ -1100,8 +1199,12 @@ def _video_parse_release_info(file_name: str, caption: str = "", source_category
     return {
         "clean_title": title_part,
         "year": year,
+        "year_title_alt": year_title_alt,
         "media_type": media_type,
         "is_anime_movie": is_anime_movie,
+        "is_asian_movie": is_asian_movie,
+        "has_explicit_ep": has_explicit_ep,
+        "abs_episode": abs_episode,
         "season": season,
         "episode": episode,
         "episode_end": episode_end,
@@ -1128,46 +1231,92 @@ def _video_quality_rank(item: dict) -> int:
 
 
 def _v_refine_media_type(item: dict, source_category: str = "auto") -> dict:
-    """Refines media_type on Auto-Detect, or applies cross-type fallback when a locked source missed."""
+    """
+    Evidence-driven cross-checking classifier for ALL channel modes (auto, movie, series, anime, asian_drama).
+    Corrects misfiled content (e.g., Series in Movies channel, non-Anime in Anime channel, Asian Movie in Drama channel).
+    """
     cat = (source_category or "auto").lower()
-    if cat in ("movie", "series", "anime", "asian_drama"):
-        fb_type = (item.get("resolved_media_type") or "").lower()
-        if fb_type in ("movie", "series", "anime", "asian_drama") and fb_type != cat:
-            item["media_type"] = fb_type
-            if item.get("resolved_is_anime_movie"):
-                item["is_anime_movie"] = True
-            else:
-                item.pop("is_anime_movie", None)
-        return item
+    fb_type = (item.get("resolved_media_type") or "").lower()
+    if fb_type in ("movie", "series", "anime", "asian_drama"):
+        item["media_type"] = fb_type
+        if item.get("resolved_is_anime_movie"):
+            item["is_anime_movie"] = True
+        else:
+            item.pop("is_anime_movie", None)
+        if item.get("resolved_is_asian_movie"):
+            item["is_asian_movie"] = True
+        else:
+            item.pop("is_asian_movie", None)
 
     mtype = (item.get("media_type") or "movie").lower()
     olang = (item.get("original_language") or "").lower()
+    country_l = (item.get("country") or "").lower()
     langs = {str(l).lower() for l in (item.get("languages") or [])}
     genres = {str(g).lower() for g in (item.get("genres") or [])}
     fname = str(item.get("fileName") or "")
-    has_ep = bool(item.get("episode") or item.get("season"))
-    is_animation = ("animation" in genres) or ("anime" in genres)
+    has_ep = bool(item.get("episode") is not None or item.get("season") is not None)
+    is_matched = bool(item.get("matched"))
 
-    # 1. Promote East Asian Animation (or AniList/Kitsu hits) to Anime / Anime Movies
-    if mtype != "anime" and (
-        item.get("anilist_id")
-        or item.get("kitsu_id")
-        or (is_animation and (olang in ("ja", "zh", "cn", "ko") or bool(langs & {"japanese", "chinese", "korean"})))
-    ):
+    is_animation = ("animation" in genres) or ("anime" in genres)
+    is_east_asian_origin = (
+        olang in _V_EAST_ASIAN_LANGS
+        or any(c in country_l for c in _V_EAST_ASIAN_COUNTRIES)
+    )
+    has_anime_ids = bool(item.get("anilist_id") or item.get("kitsu_id") or item.get("mal_id"))
+    has_mdl = bool(item.get("mdl_slug"))
+
+    # 1. Strong Anime signal -> classify as Anime (Series or Movie)
+    if has_anime_ids or (is_animation and (is_east_asian_origin or bool(langs & {"japanese", "chinese", "korean"}))):
         item["media_type"] = "anime"
+        item.pop("is_asian_movie", None)
         if not has_ep:
             item["is_anime_movie"] = True
         else:
             item.pop("is_anime_movie", None)
         return item
 
-    # 2. Promote live-action Asian series (K/C/J/Thai/etc.) to Asian Dramas
-    if mtype == "series" and not is_animation and (
-        olang in ("ko", "zh", "cn", "ja", "th", "vi", "tl")
-        or bool(langs & {"korean", "chinese", "japanese", "thai"})
+    # 2. Non-Anime accidentally placed in an 'anime' channel -> reclassify cleanly
+    if mtype == "anime" and is_matched and not has_anime_ids and not is_animation:
+        item.pop("is_anime_movie", None)
+        if is_east_asian_origin or has_mdl:
+            item["media_type"] = "asian_drama"
+            if not has_ep:
+                item["is_asian_movie"] = True
+            else:
+                item.pop("is_asian_movie", None)
+        else:
+            item["media_type"] = "series" if has_ep else "movie"
+            item.pop("is_asian_movie", None)
+        return item
+
+    # 3. Live-action East/SE Asian content -> Asian Drama (Series or Movie)
+    is_asian_signal = (
+        has_mdl
+        or is_east_asian_origin
+        or (cat == "asian_drama" and not (is_matched and olang and olang not in _V_EAST_ASIAN_LANGS and not is_east_asian_origin))
+        or (not olang and bool(langs & {"korean", "chinese", "japanese", "thai"}) and not is_animation)
         or bool(_RE_ASIAN_DRAMA_HINT.search(fname))
-    ):
+    )
+    if not is_animation and is_asian_signal:
         item["media_type"] = "asian_drama"
+        item.pop("is_anime_movie", None)
+        if not has_ep:
+            item["is_asian_movie"] = True
+        else:
+            item.pop("is_asian_movie", None)
+        return item
+
+    # 4. Non-Asian live-action accidentally placed in an 'asian_drama' channel -> reclassify cleanly
+    if mtype == "asian_drama" and is_matched and not has_mdl and not is_east_asian_origin and olang and olang not in _V_EAST_ASIAN_LANGS:
+        item.pop("is_asian_movie", None)
+        item["media_type"] = "series" if has_ep else "movie"
+        return item
+
+    # 5. Enforce movie vs series consistency with episode markers
+    if mtype == "movie" and has_ep:
+        item["media_type"] = "series"
+    elif mtype == "series" and not has_ep and fb_type == "movie":
+        item["media_type"] = "movie"
     return item
 
 # ------------------------------------------------------------------------------
@@ -1202,7 +1351,202 @@ async def _tmdb_get(path: str, params: dict = None):
     return None
 
 
-async def _anilist_search(title: str, year=None, is_movie: bool = False):
+_V_FRIBB_DB_PATH = os.path.join(os.environ.get("SQLITE_CACHE_DIR", "/app/data"), "fribb_anime_map.db")
+_V_FRIBB_LOCK = asyncio.Lock()
+_V_FRIBB_URLS = (
+    "https://cdn.jsdelivr.net/gh/Fribb/anime-lists@master/anime-list-full.json",
+    "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json",
+)
+_V_FRIBB_LAST_FAIL = 0.0
+
+
+def _v_fribb_build_db_sync(raw_json_bytes: bytes, db_path: str) -> int:
+    import sqlite3 as _sq
+    data = json.loads(raw_json_bytes.decode("utf-8", errors="ignore"))
+    if not isinstance(data, list) or not data:
+        return 0
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    tmp_path = f"{db_path}.tmp"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+    conn = _sq.connect(tmp_path, timeout=30.0)
+    try:
+        conn.executescript("""
+            PRAGMA journal_mode=OFF;
+            PRAGMA synchronous=OFF;
+            CREATE TABLE fribb_map (
+                anidb_id INTEGER,
+                anilist_id INTEGER,
+                mal_id INTEGER,
+                kitsu_id INTEGER,
+                imdb_id TEXT,
+                tmdb_id INTEGER,
+                tmdb_kind TEXT,
+                anime_type TEXT,
+                season INTEGER,
+                ep_offset INTEGER
+            );
+        """)
+        rows = []
+        for entry in data:
+            if not isinstance(entry, dict):
+                continue
+            raw_imdb = entry.get("imdb_id")
+            if isinstance(raw_imdb, list):
+                imdb_s = next((str(x).strip().lower() for x in raw_imdb if str(x).strip().lower().startswith("tt")), "")
+            else:
+                imdb_s = str(raw_imdb or "").strip().lower()
+                if not imdb_s.startswith("tt"):
+                    imdb_s = ""
+
+            raw_tmdb = entry.get("themoviedb_id")
+            tmdb_id, tmdb_kind = 0, ""
+            if isinstance(raw_tmdb, dict):
+                if raw_tmdb.get("tv"):
+                    tmdb_id, tmdb_kind = int(raw_tmdb["tv"]), "tv"
+                elif raw_tmdb.get("movie"):
+                    mv = raw_tmdb["movie"]
+                    tmdb_id = int(mv[0]) if isinstance(mv, list) and mv else (int(mv) if str(mv).isdigit() else 0)
+                    tmdb_kind = "movie" if tmdb_id else ""
+            elif isinstance(raw_tmdb, int) or (isinstance(raw_tmdb, str) and raw_tmdb.isdigit()):
+                tmdb_id = int(raw_tmdb)
+                tmdb_kind = "movie" if str(entry.get("type") or "").upper() == "MOVIE" else "tv"
+
+            raw_s = entry.get("season")
+            if isinstance(raw_s, dict):
+                s_val = raw_s.get("tmdb") if raw_s.get("tmdb") is not None else raw_s.get("tvdb")
+            else:
+                s_val = raw_s
+            s_int = int(s_val) if (s_val is not None and str(s_val).lstrip("-").isdigit()) else -1
+
+            raw_off = entry.get("episode_offset")
+            if isinstance(raw_off, dict):
+                off_val = raw_off.get("tmdb") if raw_off.get("tmdb") is not None else raw_off.get("tvdb")
+            else:
+                off_val = raw_off
+            off_int = int(off_val) if (off_val is not None and str(off_val).lstrip("-").isdigit()) else 0
+
+            rows.append((
+                int(entry.get("anidb_id") or 0),
+                int(entry.get("anilist_id") or 0),
+                int(entry.get("mal_id") or 0),
+                int(entry.get("kitsu_id") or 0),
+                imdb_s,
+                tmdb_id,
+                tmdb_kind,
+                str(entry.get("type") or "").upper(),
+                s_int,
+                off_int,
+            ))
+        conn.executemany("INSERT INTO fribb_map VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executescript("""
+            CREATE INDEX idx_fm_al ON fribb_map(anilist_id) WHERE anilist_id > 0;
+            CREATE INDEX idx_fm_mal ON fribb_map(mal_id) WHERE mal_id > 0;
+            CREATE INDEX idx_fm_kit ON fribb_map(kitsu_id) WHERE kitsu_id > 0;
+            CREATE INDEX idx_fm_imdb ON fribb_map(imdb_id) WHERE imdb_id != '';
+            CREATE INDEX idx_fm_tmdb ON fribb_map(tmdb_id) WHERE tmdb_id > 0;
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+    os.replace(tmp_path, db_path)
+    return len(rows)
+
+
+async def _v_fribb_ensure_db() -> bool:
+    global _V_FRIBB_LAST_FAIL
+    if os.path.isfile(_V_FRIBB_DB_PATH) and (time.time() - os.path.getmtime(_V_FRIBB_DB_PATH)) < 7 * 86400:
+        return True
+    if (time.time() - _V_FRIBB_LAST_FAIL) < 1800:
+        return os.path.isfile(_V_FRIBB_DB_PATH)
+    async with _V_FRIBB_LOCK:
+        if os.path.isfile(_V_FRIBB_DB_PATH) and (time.time() - os.path.getmtime(_V_FRIBB_DB_PATH)) < 7 * 86400:
+            return True
+        sess = await _video_http()
+        for url in _V_FRIBB_URLS:
+            try:
+                async with sess.get(url, timeout=aiohttp.ClientTimeout(total=25)) as resp:
+                    if resp.status != 200:
+                        continue
+                    raw_b = await resp.read()
+                    if len(raw_b) > 200_000:
+                        cnt = await asyncio.to_thread(_v_fribb_build_db_sync, raw_b, _V_FRIBB_DB_PATH)
+                        if cnt > 0:
+                            logger.info(f"🎌 [VideoAddon] Synced Fribb offline anime bridge ({cnt} mappings -> SQLite).")
+                            return True
+            except Exception as exc:
+                logger.debug(f"[VideoAddon] Fribb fetch failed ({url}): {exc}")
+        _V_FRIBB_LAST_FAIL = time.time()
+        return os.path.isfile(_V_FRIBB_DB_PATH)
+
+
+def _v_fribb_lookup_sync(anilist_id=None, mal_id=None, kitsu_id=None, imdb_id=None, tmdb_id=None, season=None):
+    import sqlite3 as _sq
+    if not os.path.isfile(_V_FRIBB_DB_PATH):
+        return None
+    conn = _sq.connect(_V_FRIBB_DB_PATH, timeout=5.0)
+    conn.row_factory = _sq.Row
+    try:
+        row = None
+        if anilist_id:
+            row = conn.execute("SELECT * FROM fribb_map WHERE anilist_id = ? LIMIT 1", (int(anilist_id),)).fetchone()
+        if not row and kitsu_id:
+            row = conn.execute("SELECT * FROM fribb_map WHERE kitsu_id = ? LIMIT 1", (int(kitsu_id),)).fetchone()
+        if not row and mal_id:
+            row = conn.execute("SELECT * FROM fribb_map WHERE mal_id = ? LIMIT 1", (int(mal_id),)).fetchone()
+        if not row and imdb_id:
+            iid = str(imdb_id).strip().lower()
+            if season is not None:
+                row = conn.execute("SELECT * FROM fribb_map WHERE imdb_id = ? AND season = ? LIMIT 1", (iid, int(season))).fetchone()
+            if not row:
+                row = conn.execute("SELECT * FROM fribb_map WHERE imdb_id = ? ORDER BY CASE WHEN season=1 THEN 0 ELSE 1 END, season ASC LIMIT 1", (iid,)).fetchone()
+        if not row and tmdb_id:
+            tid = int(tmdb_id)
+            if season is not None:
+                row = conn.execute("SELECT * FROM fribb_map WHERE tmdb_id = ? AND season = ? LIMIT 1", (tid, int(season))).fetchone()
+            if not row:
+                row = conn.execute("SELECT * FROM fribb_map WHERE tmdb_id = ? ORDER BY CASE WHEN season=1 THEN 0 ELSE 1 END, season ASC LIMIT 1", (tid,)).fetchone()
+        return dict(row) if row else None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+async def _v_fribb_lookup(anilist_id=None, mal_id=None, kitsu_id=None, imdb_id=None, tmdb_id=None, season=None):
+    if not await _v_fribb_ensure_db():
+        return None
+    return await asyncio.to_thread(_v_fribb_lookup_sync, anilist_id, mal_id, kitsu_id, imdb_id, tmdb_id, season)
+
+
+async def _v_map_abs_episode_via_cinemeta(imdb_id: str, abs_ep: int):
+    """Converts absolute anime episode (e.g. One Piece 1122) -> (season, episode) via Cinemeta episode list."""
+    if not imdb_id or not str(imdb_id).startswith("tt") or not abs_ep or int(abs_ep) <= 0:
+        return None, None
+    det = await _cinemeta_detail(str(imdb_id).lower(), is_movie=False)
+    videos = (det or {}).get("videos") or []
+    if not videos:
+        return None, None
+    scounts = {}
+    for v in videos:
+        try:
+            sn, en = int(v.get("season")), int(v.get("episode"))
+            if sn > 0 and en > 0:
+                scounts[sn] = max(scounts.get(sn, 0), en)
+        except (TypeError, ValueError):
+            continue
+    if not scounts:
+        return None, None
+    rem = int(abs_ep)
+    for sn in sorted(scounts.keys()):
+        cnt = scounts[sn]
+        if rem <= cnt:
+            return sn, rem
+        rem -= cnt
+    return None, None
+
+
+async def _anilist_search(title: str, year=None, is_movie: bool = False, season=None):
     sess = await _video_http()
     gql = """
     query ($search: String, $formatIn: [MediaFormat]) {
@@ -1224,11 +1568,12 @@ async def _anilist_search(title: str, year=None, is_movie: bool = False):
       }
     }
     """
-    formats = ["MOVIE"] if is_movie else ["TV", "TV_SHORT", "OVA", "ONA", "SPECIAL", "MOVIE"]
+    formats = ["MOVIE"] if is_movie else ["TV", "TV_SHORT", "OVA", "ONA", "SPECIAL"]
+    q_search = f"{title} Season {int(season)}" if (not is_movie and season and int(season) > 1) else title
     try:
         async with sess.post(
             "https://graphql.anilist.co",
-            json={"query": gql, "variables": {"search": title, "formatIn": formats}},
+            json={"query": gql, "variables": {"search": q_search, "formatIn": formats}},
             headers={"Content-Type": "application/json", "Accept": "application/json"},
         ) as resp:
             if resp.status == 429:
@@ -1845,12 +2190,24 @@ async def _cinemeta_search(title: str, year=None, is_movie: bool = True, season=
                 continue
         ep_missing = _v_episode_status(scounts, season, episode) == "missing"
 
+    cm_country = str(detail.get("country") or "").strip()
+    cm_lang_raw = str(detail.get("language") or "").strip()
+    cm_olang = ""
+    if cm_lang_raw:
+        first_lang = cm_lang_raw.split(",")[0].strip().lower()
+        cm_olang = _V_LANG_NAME_TO_ISO1.get(first_lang, "")
+    if not cm_olang and cm_country:
+        first_c = cm_country.split(",")[0].strip().lower()
+        cm_olang = _V_COUNTRY_TO_ISO.get(first_c, "")
+
     yr = _v_year_from_str(detail.get("releaseInfo") or detail.get("year") or best_cand.get("releaseInfo") or "")
     return {
         "meta": {
             "imdb_id": imdb_id,
             "title": detail.get("name") or best_cand.get("name") or title,
             "year": yr or year,
+            "original_language": cm_olang or None,
+            "country": cm_country or None,
             "poster": detail.get("poster") or best_cand.get("poster"),
             "background": detail.get("background") or best_cand.get("background"),
             "description": str(detail.get("description") or best_cand.get("description") or "")[:600] or None,
@@ -1860,8 +2217,8 @@ async def _cinemeta_search(title: str, year=None, is_movie: bool = True, season=
         "name_score": best_name_score,
         "score": best_score,
         "ep_missing": ep_missing,
+        "indian": _v_is_indian_meta(cm_olang, [cm_country] if cm_country else None),
     }
-
 
 async def _imdb_suggest_search(title: str, year=None, is_movie: bool = True):
     """Strict type-filtered & similarity-checked IMDb autocomplete (never leaks movies into series)."""
@@ -2055,51 +2412,102 @@ async def _jikan_mal_search(title: str, year=None, is_movie: bool = False):
         return None
 
 
+_V_KURYANA_HOSTS = ("https://kuryana.tbdh.app", "https://kuryana.vercel.app")
+
+
 async def _mdl_kuryana_search(title: str, year=None, is_movie: bool = False):
-    """Scored MyDramaList lookup via Kuryana v2 (rejects weak/mismatched hits so query_title stays clean)."""
+    """Dual-host MyDramaList lookup via Kuryana v2 + /v2/dramas/{slug} AKA/country/genre enrichment."""
     sess = await _video_http()
-    try:
-        async with sess.get(
-            "https://kuryana.tbdh.app/v2/search",
-            params={"q": title, "page": "1"},
-            timeout=aiohttp.ClientTimeout(total=6),
-        ) as resp:
-            if resp.status != 200:
-                return None
-            payload = await resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            res = (data.get("results") if isinstance(data, dict) else None) or (payload.get("results") if isinstance(payload, dict) else None) or {}
-            dramas = res.get("dramas") if isinstance(res, dict) else (res if isinstance(res, list) else [])
-            if not dramas:
-                return None
-            best, best_sc = None, 0.0
-            for d in dramas[:8]:
-                if not isinstance(d, dict):
-                    continue
-                d_type = str(d.get("type") or "").lower()
-                if is_movie and "drama" in d_type:
-                    continue
-                if not is_movie and "movie" in d_type:
-                    continue
-                d_title = str(d.get("title") or "").strip()
-                d_year = _v_year_from_str(d.get("year") or "")
-                sc = _v_score_candidate(
-                    title, year, d_title, d_year,
-                    year_reliable=is_movie, year_lower_bound=not is_movie,
-                )
-                if sc > best_sc:
-                    best_sc, best = sc, d
-            if not best or best_sc < _V_CINEMETA_THRESHOLD:
-                return None
-            yr_i = _v_year_from_str(best.get("year") or "")
-            return {
-                "mdl_slug": best.get("slug") or None,
-                "title": best.get("title") or title,
-                "year": yr_i or year,
-                "poster": best.get("thumb") or best.get("poster") or None,
-            }
-    except Exception:
+    payload = None
+    active_host = _V_KURYANA_HOSTS[0]
+    for host in _V_KURYANA_HOSTS:
+        try:
+            async with sess.get(
+                f"{host}/v2/search",
+                params={"q": title, "page": "1"},
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                if resp.status == 200:
+                    payload = await resp.json()
+                    active_host = host
+                    break
+        except Exception:
+            continue
+    if not isinstance(payload, dict):
         return None
+
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    res = data.get("results") or payload.get("results") or {}
+    dramas = res.get("dramas") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+    if not dramas:
+        return None
+
+    best, best_sc = None, 0.0
+    for d in dramas[:10]:
+        if not isinstance(d, dict):
+            continue
+        d_type = str(d.get("type") or "").lower()
+        if is_movie and "drama" in d_type:
+            continue
+        if not is_movie and "movie" in d_type:
+            continue
+        d_title = str(d.get("title") or "").strip()
+        d_year = _v_year_from_str(d.get("year") or "")
+        sc = _v_score_candidate(
+            title, year, d_title, d_year,
+            year_reliable=is_movie, year_lower_bound=not is_movie,
+        )
+        if sc > best_sc:
+            best_sc, best = sc, d
+    if not best or best_sc < _V_CINEMETA_THRESHOLD:
+        return None
+
+    slug = str(best.get("slug") or "").strip().lstrip("/")
+    yr_i = _v_year_from_str(best.get("year") or "")
+    out = {
+        "mdl_slug": slug or None,
+        "title": best.get("title") or title,
+        "year": yr_i or year,
+        "poster": best.get("thumb") or best.get("poster") or None,
+        "mdl_aliases": [],
+    }
+
+    # Pull /v2/dramas/{slug} for English AKAs, country, genres & synopsis
+    if slug:
+        try:
+            async with sess.get(f"{active_host}/v2/dramas/{slug}", timeout=aiohttp.ClientTimeout(total=6)) as dresp:
+                if dresp.status == 200:
+                    dd = (await dresp.json()).get("data") or {}
+                    details = dd.get("details") or {}
+                    others = dd.get("others") or {}
+                    country = str(details.get("country") or "").strip()
+                    if country:
+                        out["country"] = country
+                        ol = _V_COUNTRY_TO_ISO.get(country.lower(), "")
+                        if ol:
+                            out["original_language"] = ol
+                    if dd.get("poster"):
+                        out["poster"] = dd["poster"]
+                    if dd.get("synopsis"):
+                        out["description"] = str(dd["synopsis"]).strip()[:600]
+                    if dd.get("rating"):
+                        try:
+                            rv = float(dd["rating"])
+                            if 0 < rv <= 10:
+                                out["rating"] = f"{rv:.1f}"
+                        except Exception:
+                            pass
+                    g_list = others.get("genres") or dd.get("genres") or []
+                    if isinstance(g_list, list) and g_list:
+                        out["genres"] = [str(g).strip() for g in g_list if str(g).strip()][:6]
+                    akas = others.get("also_known_as") or []
+                    if isinstance(akas, str):
+                        akas = [x.strip() for x in akas.split(",") if x.strip()]
+                    if isinstance(akas, list):
+                        out["mdl_aliases"] = [str(a).strip() for a in akas if str(a).strip()][:6]
+        except Exception:
+            pass
+    return out
 
 def _v_merge_meta(dest: dict, src: dict, overwrite_title: bool = False):
     if not src:
@@ -2130,16 +2538,20 @@ def _v_fallback_types(primary_type: str, has_episode: bool) -> list:
 
 async def _resolve_video_metadata(
     clean_title: str, year=None, media_type: str = "movie", is_anime_movie: bool = False,
-    season=None, episode=None, hints=None, explicit_id=None, allow_type_fallback: bool = True,
+    is_asian_movie: bool = False, season=None, episode=None, hints=None, explicit_id=None,
+    allow_type_fallback: bool = True, year_title_alt=None,
 ):
-    norm_t = _v_normalize_title(clean_title)
+    bilingual_cands = _v_split_bilingual_titles(clean_title)
+    eff_title = bilingual_cands[0] if bilingual_cands else clean_title
+    norm_t = _v_normalize_title(eff_title)
     if not norm_t and not explicit_id:
         return {}
     hints = hints or {}
     exp_tag = f"{explicit_id[0]}:{explicit_id[1]}" if explicit_id else ""
     ind_tag = "1" if hints.get("indian") else "0"
-    se_tag = f"s{int(season)}" if (not ((media_type == "movie") or is_anime_movie) and season is not None) else ""
-    cache_key = f"v3::{media_type}::{int(bool(is_anime_movie))}::{norm_t}::{year or ''}::{ind_tag}::{se_tag}::{exp_tag}"
+    is_mov_flag = (media_type == "movie") or is_anime_movie or is_asian_movie
+    se_tag = f"s{int(season)}" if (not is_mov_flag and season is not None) else ""
+    cache_key = f"v4::{media_type}::{int(bool(is_anime_movie))}{int(bool(is_asian_movie))}::{norm_t}::{year or ''}::{ind_tag}::{se_tag}::{exp_tag}"
 
     cached = VIDEO_META_CACHE.get(cache_key)
     if cached is not None:
@@ -2161,9 +2573,10 @@ async def _resolve_video_metadata(
         use_jikan = bool(cfg.get("jikan_enabled", True))
         use_tvmaze = bool(cfg.get("tvmaze_enabled", True))
         has_tmdb_key = bool((cfg.get("tmdb_api_key") or os.environ.get("TMDB_API_KEY") or "").strip())
-        tmdb_is_movie = (media_type == "movie") or is_anime_movie
+        tmdb_is_movie = (media_type == "movie") or is_anime_movie or is_asian_movie
         tmdb_endpoint = "movie" if tmdb_is_movie else "tv"
-        query_title = clean_title
+        query_title = eff_title
+        mdl_aliases = []
 
         # 0. Explicit IMDb/TMDB ID lock (from caption link or bare tt... ID)
         if explicit_id:
@@ -2219,16 +2632,33 @@ async def _resolve_video_metadata(
                     }, overwrite_title=True)
                     sources_hit.append("tmdb")
 
-        # 1. Anime / Asian Drama specialized APIs (all internally alias- & year-scored)
+        # 1. Anime / Asian Drama specialized APIs + Offline Fribb Cross-ID Bridge
         if not meta.get("imdb_id") and not meta.get("tmdb_id"):
             if media_type == "anime":
                 if use_anilist:
-                    ani = await _anilist_search(clean_title, year=year, is_movie=is_anime_movie)
+                    ani = await _anilist_search(query_title, year=year, is_movie=is_anime_movie, season=season)
                     if ani:
                         _v_merge_meta(meta, ani, overwrite_title=True)
-                        query_title = ani.get("title") or clean_title
+                        query_title = ani.get("title") or query_title
                         sources_hit.append("anilist")
-                if use_kitsu:
+                # Instant offline Fribb bridge -> exact IMDb/TMDB/Kitsu/MAL/Season/Offset (0 extra API calls)
+                if meta.get("anilist_id") or meta.get("mal_id"):
+                    fr = await _v_fribb_lookup(anilist_id=meta.get("anilist_id"), mal_id=meta.get("mal_id"))
+                    if fr:
+                        if fr.get("imdb_id"):
+                            meta.setdefault("imdb_id", fr["imdb_id"])
+                        if fr.get("tmdb_id"):
+                            meta.setdefault("tmdb_id", fr["tmdb_id"])
+                        if fr.get("kitsu_id"):
+                            meta.setdefault("kitsu_id", str(fr["kitsu_id"]))
+                        if fr.get("mal_id"):
+                            meta.setdefault("mal_id", fr["mal_id"])
+                        if int(fr.get("season") or -1) >= 0:
+                            meta["fribb_season"] = int(fr["season"])
+                        if int(fr.get("ep_offset") or 0) > 0:
+                            meta["fribb_ep_offset"] = int(fr["ep_offset"])
+                        sources_hit.append("fribb")
+                if use_kitsu and not meta.get("kitsu_id"):
                     kit = await _kitsu_search(query_title, year=year, is_movie=is_anime_movie)
                     if kit:
                         _v_merge_meta(meta, kit)
@@ -2238,9 +2668,25 @@ async def _resolve_video_metadata(
                     if mal:
                         _v_merge_meta(meta, mal)
                         sources_hit.append("mal")
+                # Second Fribb check if Kitsu/Jikan supplied the first ID
+                if not meta.get("imdb_id") and (meta.get("kitsu_id") or meta.get("mal_id")):
+                    fr2 = await _v_fribb_lookup(kitsu_id=meta.get("kitsu_id"), mal_id=meta.get("mal_id"))
+                    if fr2:
+                        if fr2.get("imdb_id"):
+                            meta.setdefault("imdb_id", fr2["imdb_id"])
+                        if fr2.get("tmdb_id"):
+                            meta.setdefault("tmdb_id", fr2["tmdb_id"])
+                        if fr2.get("anilist_id"):
+                            meta.setdefault("anilist_id", fr2["anilist_id"])
+                        if int(fr2.get("season") or -1) >= 0:
+                            meta["fribb_season"] = int(fr2["season"])
+                        if int(fr2.get("ep_offset") or 0) > 0:
+                            meta["fribb_ep_offset"] = int(fr2["ep_offset"])
+                        sources_hit.append("fribb")
             elif media_type == "asian_drama" and bool(cfg.get("mdl_enabled", True)):
-                mdl = await _mdl_kuryana_search(clean_title, year=year, is_movie=tmdb_is_movie)
+                mdl = await _mdl_kuryana_search(query_title, year=year, is_movie=tmdb_is_movie)
                 if mdl:
+                    mdl_aliases = list(mdl.pop("mdl_aliases", None) or [])
                     _v_merge_meta(meta, mdl)
                     if mdl.get("title"):
                         query_title = mdl["title"]
@@ -2349,6 +2795,38 @@ async def _resolve_video_metadata(
                 _v_merge_meta(meta, om)
                 sources_hit.append("omdb")
 
+        # 4b. Retry Cinemeta/TMDB using MDL English AKA when romanized drama title missed IMDb
+        if not meta.get("imdb_id") and mdl_aliases:
+            for aka in mdl_aliases[:2]:
+                if _v_normalize_title(aka) == _v_normalize_title(query_title):
+                    continue
+                if has_tmdb_key:
+                    th_aka = await _tmdb_search_scored(aka, is_movie=tmdb_is_movie, year=year, hints=hints, season=season, episode=episode)
+                    if th_aka and th_aka["meta"].get("imdb_id"):
+                        _v_merge_meta(meta, th_aka["meta"])
+                        sources_hit.append("tmdb_aka")
+                        break
+                if use_cinemeta:
+                    cm_aka = await _cinemeta_search(aka, year=year, is_movie=tmdb_is_movie, season=season, episode=episode)
+                    if cm_aka and cm_aka["meta"].get("imdb_id"):
+                        _v_merge_meta(meta, cm_aka["meta"])
+                        sources_hit.append("cinemeta_aka")
+                        break
+
+        # 4c. Auto-Detect Fribb check on IMDb/TMDB hits (zero-key Anime promotion even without TMDB key)
+        if media_type != "anime" and (meta.get("imdb_id") or meta.get("tmdb_id")):
+            fr_auto = await _v_fribb_lookup(imdb_id=meta.get("imdb_id"), tmdb_id=meta.get("tmdb_id"), season=season)
+            if fr_auto and (fr_auto.get("anilist_id") or fr_auto.get("kitsu_id")):
+                if fr_auto.get("anilist_id"):
+                    meta.setdefault("anilist_id", fr_auto["anilist_id"])
+                if fr_auto.get("kitsu_id"):
+                    meta.setdefault("kitsu_id", str(fr_auto["kitsu_id"]))
+                if fr_auto.get("mal_id"):
+                    meta.setdefault("mal_id", fr_auto["mal_id"])
+                if int(fr_auto.get("ep_offset") or 0) > 0:
+                    meta["fribb_ep_offset"] = int(fr_auto["ep_offset"])
+                sources_hit.append("fribb")
+
         # 5. Auto-Detect Anime Backfill: if TMDB/Cinemeta/TVMaze revealed East Asian Animation, pull AniList/Kitsu/MAL IDs too
         g_low = {str(g).lower() for g in (meta.get("genres") or [])}
         olang = str(meta.get("original_language") or "").lower()
@@ -2384,19 +2862,34 @@ async def _resolve_video_metadata(
             slug = hashlib.md5(f"{media_type}:{norm_t}:{year or ''}".encode()).hexdigest()[:12]
             meta["canonical_id"] = f"destiny_{'m' if tmdb_is_movie else 's'}_{slug}"
 
+        # Retry with year folded into title ("Reply 1988", "Blade Runner 2049") before cross-type fallback
+        if not is_matched and allow_type_fallback and year_title_alt and _v_normalize_title(year_title_alt) != norm_t:
+            yr_meta = await _resolve_video_metadata(
+                year_title_alt, year=None, media_type=media_type,
+                is_anime_movie=is_anime_movie, is_asian_movie=is_asian_movie,
+                season=season, episode=episode, hints=hints, explicit_id=None,
+                allow_type_fallback=True, year_title_alt=None,
+            )
+            if yr_meta.get("imdb_id") or yr_meta.get("tmdb_id") or yr_meta.get("kitsu_id") or yr_meta.get("anilist_id"):
+                meta = dict(yr_meta)
+                is_matched = True
+
         if not is_matched and allow_type_fallback and not explicit_id and norm_t:
             has_ep = bool(season is not None or episode is not None)
             for fb_type in _v_fallback_types(media_type, has_ep):
                 fb_is_ani_mov = (fb_type == "anime" and not has_ep)
+                fb_is_asian_mov = (fb_type == "asian_drama" and not has_ep)
                 fb_meta = await _resolve_video_metadata(
-                    clean_title, year=year, media_type=fb_type,
-                    is_anime_movie=fb_is_ani_mov, season=season, episode=episode,
-                    hints=hints, explicit_id=None, allow_type_fallback=False,
+                    eff_title, year=year, media_type=fb_type,
+                    is_anime_movie=fb_is_ani_mov, is_asian_movie=fb_is_asian_mov,
+                    season=season, episode=episode, hints=hints, explicit_id=None,
+                    allow_type_fallback=False,
                 )
                 if fb_meta.get("imdb_id") or fb_meta.get("tmdb_id") or fb_meta.get("kitsu_id") or fb_meta.get("anilist_id"):
                     fb_meta = dict(fb_meta)
                     fb_meta["resolved_media_type"] = fb_type
                     fb_meta["resolved_is_anime_movie"] = fb_is_ani_mov
+                    fb_meta["resolved_is_asian_movie"] = fb_is_asian_mov
                     meta = fb_meta
                     is_matched = True
                     break
@@ -3711,9 +4204,11 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
     explicit_id = _v_extract_explicit_id(f"{caption}\n{file_name}", msg=msg)
     meta = await _resolve_video_metadata(
         parsed["clean_title"], year=parsed["year"],
-        media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
+        media_type=parsed["media_type"], is_anime_movie=parsed.get("is_anime_movie", False),
+        is_asian_movie=parsed.get("is_asian_movie", False),
         season=parsed.get("season"), episode=parsed.get("episode"),
         hints=_v_build_release_hints(parsed), explicit_id=explicit_id,
+        year_title_alt=parsed.get("year_title_alt"),
     )
     if (
         not (meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id"))
@@ -3727,10 +4222,12 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
     ):
         meta_alt = await _resolve_video_metadata(
             secondary["clean_title"], year=secondary["year"],
-            media_type=secondary["media_type"], is_anime_movie=secondary["is_anime_movie"],
+            media_type=secondary["media_type"], is_anime_movie=secondary.get("is_anime_movie", False),
+            is_asian_movie=secondary.get("is_asian_movie", False),
             season=secondary.get("season") or parsed.get("season"),
             episode=secondary.get("episode") or parsed.get("episode"),
             hints=_v_build_release_hints(secondary), explicit_id=explicit_id,
+            year_title_alt=secondary.get("year_title_alt"),
         )
         if meta_alt.get("imdb_id") or meta_alt.get("tmdb_id") or meta_alt.get("kitsu_id") or meta_alt.get("anilist_id"):
             meta = meta_alt
@@ -3757,14 +4254,17 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "iso_slices": iso_slices or None,
         "zip_parts": parts_map,
         "media_type": parsed["media_type"],
-        "is_anime_movie": True if parsed["is_anime_movie"] else None,
+        "is_anime_movie": True if parsed.get("is_anime_movie") else None,
+        "is_asian_movie": True if parsed.get("is_asian_movie") else None,
         "clean_title": parsed["clean_title"],
         "title": meta.get("title") or parsed["clean_title"],
         "year": meta.get("year") or parsed["year"],
         "original_language": meta.get("original_language"),
+        "country": meta.get("country"),
         "season": parsed["season"],
         "episode": parsed["episode"],
         "episode_end": parsed["episode_end"],
+        "abs_episode": parsed.get("abs_episode"),
         "segment_part": None if is_split_video else parsed["segment_part"],
         "canonical_id": meta.get("canonical_id"),
         "imdb_id": meta.get("imdb_id"),
@@ -3772,6 +4272,7 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "kitsu_id": meta.get("kitsu_id"),
         "anilist_id": meta.get("anilist_id"),
         "mal_id": meta.get("mal_id"),
+        "mdl_slug": meta.get("mdl_slug"),
         "poster": meta.get("poster"),
         "background": meta.get("background"),
         "description": meta.get("description"),
@@ -3780,6 +4281,7 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "meta_source": meta.get("meta_source"),
         "resolved_media_type": meta.get("resolved_media_type"),
         "resolved_is_anime_movie": meta.get("resolved_is_anime_movie"),
+        "resolved_is_asian_movie": meta.get("resolved_is_asian_movie"),
         "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
         "resolution": parsed["resolution"],
         "hdr": parsed["hdr"],
@@ -3804,6 +4306,23 @@ async def _v_parse_video_message(msg, chat_id: int, topic_id=None, source_key: s
         "added_at": int(time.time()),
     }
     _v_refine_media_type(item, source_category)
+    # Convert absolute anime episode numbers (e.g. One Piece 1122) to IMDb (season, episode)
+    if item.get("media_type") == "anime" and not item.get("is_anime_movie"):
+        abs_ep = item.get("abs_episode")
+        if abs_ep and item.get("imdb_id"):
+            m_s, m_e = await _v_map_abs_episode_via_cinemeta(item["imdb_id"], abs_ep)
+            if m_s is not None and m_e is not None:
+                item["season"], item["episode"] = m_s, m_e
+        elif meta.get("fribb_season") is not None and int(meta["fribb_season"]) > 1 and int(item.get("season") or 1) == 1 and not abs_ep:
+            item["season"] = int(meta["fribb_season"])
+            if int(meta.get("fribb_ep_offset") or 0) > 0 and item.get("episode"):
+                item["episode"] = int(item["episode"]) + int(meta["fribb_ep_offset"])
+    # Ensure final episodic items always have a valid season/episode (never leaves movies with S01E01)
+    if item.get("media_type") in ("series", "anime", "asian_drama") and not item.get("is_anime_movie") and not item.get("is_asian_movie"):
+        if item.get("season") is None:
+            item["season"] = 1
+        if item.get("episode") is None:
+            item["episode"] = 1
     return {k: v for k, v in item.items() if v is not None}
 
 async def _v_read_parts_range(owner_id, chat_id, parts_map, off, length, fallback_client, cached_pool=None):
@@ -3861,7 +4380,7 @@ def _v_extract_inner_se(base_file: str, inner_path: str = "", is_multi_pack: boo
                     ep1 = int(m.group(1))
                     sm = _RE_SEASON_ONLY.search(clean[:m.start()])
                     if sm:
-                        s_num = int(sm.group(1))
+                        s_num = int(next(g for g in sm.groups() if g is not None))
                     break
         if ep1 is None and is_multi_pack:
             m_num = re.match(r"^(?:ep(?:isode)?[\s._-]*)?0*(\d{1,4})(?=$|[\s._\-])", clean, re.I)
@@ -3876,7 +4395,7 @@ def _v_extract_inner_se(base_file: str, inner_path: str = "", is_multi_pack: boo
     if s_num is None and inner_dir:
         m_ds = _RE_SEASON_PACK_ONLY.search(re.sub(r"[._/]+", " ", inner_dir))
         if m_ds:
-            s_num = int(m_ds.group(1) or m_ds.group(2))
+            s_num = int(next(g for g in m_ds.groups() if g is not None))
     return s_num, ep1, ep2
 
 
@@ -3908,7 +4427,7 @@ def _v_plan_zip_entries(
     cat_low = (source_category or "auto").lower()
     zip_clean_sp = re.sub(r"[._]+", " ", _v_decode_percent(zip_name or ""))
     zip_sm = _RE_SEASON_PACK_ONLY.search(zip_clean_sp)
-    zip_season = int(zip_sm.group(1) or zip_sm.group(2)) if zip_sm else folder_season
+    zip_season = int(next(g for g in zip_sm.groups() if g is not None)) if zip_sm else folder_season
     zip_has_pack_hint = bool(_V_ZIP_PACK_HINT_RE.search(zip_clean_sp))
 
     # Pass 1: probe every inner file's season/episode markers
@@ -4263,10 +4782,12 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
         if meta is None:
             meta = await _resolve_video_metadata(
                 parsed["clean_title"], year=parsed["year"],
-                media_type=parsed["media_type"], is_anime_movie=parsed["is_anime_movie"],
+                media_type=parsed["media_type"], is_anime_movie=parsed.get("is_anime_movie", False),
+                is_asian_movie=parsed.get("is_asian_movie", False),
                 season=parsed.get("season"), episode=parsed.get("episode"),
                 hints=_v_build_release_hints(parsed),
                 explicit_id=_v_extract_explicit_id(f"{caption}\n{zip_name}\n{base_file}", msg=msg),
+                year_title_alt=parsed.get("year_title_alt"),
             )
             pack_meta_cache[meta_key] = meta
 
@@ -4291,14 +4812,17 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "zip_inner_skip": int(e.get("inner_skip") or 0) if int(e.get("outer_method") or 0) == 8 else None,
             "zip_parts": parts_map if is_split else None,
             "media_type": parsed["media_type"],
-            "is_anime_movie": True if parsed["is_anime_movie"] else None,
+            "is_anime_movie": True if parsed.get("is_anime_movie") else None,
+            "is_asian_movie": True if parsed.get("is_asian_movie") else None,
             "clean_title": parsed["clean_title"],
             "title": meta.get("title") or parsed["clean_title"],
             "year": meta.get("year") or parsed["year"],
             "original_language": meta.get("original_language"),
+            "country": meta.get("country"),
             "season": parsed["season"],
             "episode": parsed["episode"],
             "episode_end": parsed["episode_end"],
+            "abs_episode": parsed.get("abs_episode"),
             "segment_part": None if is_split else parsed["segment_part"],
             "canonical_id": meta.get("canonical_id"),
             "imdb_id": meta.get("imdb_id"),
@@ -4306,6 +4830,7 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "kitsu_id": meta.get("kitsu_id"),
             "anilist_id": meta.get("anilist_id"),
             "mal_id": meta.get("mal_id"),
+            "mdl_slug": meta.get("mdl_slug"),
             "poster": meta.get("poster"),
             "background": meta.get("background"),
             "description": meta.get("description"),
@@ -4314,6 +4839,7 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "meta_source": meta.get("meta_source"),
             "resolved_media_type": meta.get("resolved_media_type"),
             "resolved_is_anime_movie": meta.get("resolved_is_anime_movie"),
+            "resolved_is_asian_movie": meta.get("resolved_is_asian_movie"),
             "matched": bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id")),
             "resolution": parsed["resolution"],
             "hdr": parsed["hdr"],
@@ -5290,12 +5816,13 @@ async def _video_re_enrich_unmatched():
                     year=item.get("year"),
                     media_type=item.get("media_type") or "movie",
                     is_anime_movie=bool(item.get("is_anime_movie")),
+                    is_asian_movie=bool(item.get("is_asian_movie")),
                     season=item.get("season"), episode=item.get("episode"),
                     hints=_v_build_release_hints(item),
                     explicit_id=_v_extract_explicit_id(item.get("fileName") or ""),
                 )
                 if meta:
-                    for k in ("title", "year", "original_language", "canonical_id", "imdb_id", "tmdb_id", "kitsu_id", "anilist_id", "mal_id", "poster", "background", "description", "genres", "rating", "meta_source"):
+                    for k in ("title", "year", "original_language", "country", "canonical_id", "imdb_id", "tmdb_id", "kitsu_id", "anilist_id", "mal_id", "mdl_slug", "poster", "background", "description", "genres", "rating", "meta_source", "resolved_media_type", "resolved_is_anime_movie", "resolved_is_asian_movie"):
                         if meta.get(k) is not None:
                             item[k] = meta[k]
                     item["matched"] = bool(meta.get("imdb_id") or meta.get("tmdb_id") or meta.get("kitsu_id") or meta.get("anilist_id"))
@@ -5956,8 +6483,8 @@ def _v_build_catalogs_list(compact: bool = False, include_hub: bool = False):
 
     genres_set, gd_genres_set = set(), set()
     has_any = False
-    tg_flags = {"movie": False, "series": False, "anime": False, "anime_mov": False, "asian": False}
-    gd_flags = {"movie": False, "series": False, "anime": False, "anime_mov": False, "asian": False}
+    tg_flags = {"movie": False, "series": False, "anime": False, "anime_mov": False, "asian": False, "asian_mov": False}
+    gd_flags = {"movie": False, "series": False, "anime": False, "anime_mov": False, "asian": False, "asian_mov": False}
     populated_m, populated_s = set(), set()
 
     for v in _video_store().iter_video_items(batch_size=1000):
@@ -5980,9 +6507,9 @@ def _v_build_catalogs_list(compact: bool = False, include_hub: bool = False):
         elif mtype == "anime":
             target_f["anime_mov" if is_ani_mov else "anime"] = True
         elif mtype == "asian_drama":
-            target_f["asian"] = True
+            target_f["asian_mov" if bool(v.get("is_asian_movie")) else "asian"] = True
         if auto_en:
-            is_mov = (mtype == "movie") or is_ani_mov
+            is_mov = (mtype == "movie") or is_ani_mov or bool(v.get("is_asian_movie"))
             for t in _v_item_auto_tags(v):
                 (populated_m if is_mov else populated_s).add(t)
 
@@ -6003,6 +6530,8 @@ def _v_build_catalogs_list(compact: bool = False, include_hub: bool = False):
         catalogs.append({"type": "movie", "id": "destiny_anime_movies", "name": f"{tg_label} Anime Movies", "extra": base_extra})
     if tg_flags["asian"]:
         catalogs.append({"type": "series", "id": "destiny_asian_dramas", "name": f"{tg_label} Asian Dramas", "extra": extra_g})
+    if tg_flags["asian_mov"]:
+        catalogs.append({"type": "movie", "id": "destiny_asian_movies", "name": f"{tg_label} Asian Movies", "extra": base_extra})
 
     if gd_sep and any(gd_flags.values()):
         gd_genres = sorted(gd_genres_set)[:30]
@@ -6017,6 +6546,8 @@ def _v_build_catalogs_list(compact: bool = False, include_hub: bool = False):
             catalogs.append({"type": "movie", "id": "gdrive_anime_movies", "name": f"{gd_label} Anime Movies", "extra": base_extra})
         if gd_flags["asian"]:
             catalogs.append({"type": "series", "id": "gdrive_asian_dramas", "name": f"{gd_label} Asian Dramas", "extra": gd_extra_g})
+        if gd_flags["asian_mov"]:
+            catalogs.append({"type": "movie", "id": "gdrive_asian_movies", "name": f"{gd_label} Asian Movies", "extra": base_extra})
 
     if auto_en and has_any:
         if _V_IMDB_LISTS.get("popular_movie"):
@@ -7205,7 +7736,7 @@ async def _v_poster_handler(request):
     imdb_id = str(first.get("imdb_id") or (lookup_id if lookup_id.startswith("tt") else "")).lower()
     tmdb_id = first.get("tmdb_id")
     is_movie = (req_type == "movie") if req_type in ("movie", "series") else (
-        (first.get("media_type") == "movie") or bool(first.get("is_anime_movie")) if first else True
+        (first.get("media_type") == "movie") or bool(first.get("is_anime_movie")) or bool(first.get("is_asian_movie")) if first else True
     )
 
     if not poster_url and imdb_id.startswith("tt"):
@@ -7284,7 +7815,8 @@ def _v_group_catalog_entries(cat_id: str):
             continue
         mtype = (item.get("media_type") or "movie").lower()
         is_ani_mov = bool(item.get("is_anime_movie"))
-        is_mov = (mtype == "movie") or is_ani_mov
+        is_asian_mov = bool(item.get("is_asian_movie"))
+        is_mov = (mtype == "movie") or is_ani_mov or is_asian_mov
 
         if cat_id.startswith("gdrive_"):
             if not is_gd:
@@ -7297,7 +7829,9 @@ def _v_group_catalog_entries(cat_id: str):
                 continue
             elif cat_id == "gdrive_anime_movies" and not (mtype == "anime" and is_ani_mov):
                 continue
-            elif cat_id == "gdrive_asian_dramas" and mtype != "asian_drama":
+            elif cat_id == "gdrive_asian_dramas" and not (mtype == "asian_drama" and not is_asian_mov):
+                continue
+            elif cat_id == "gdrive_asian_movies" and not (mtype == "asian_drama" and is_asian_mov):
                 continue
         elif cat_id.startswith("destiny_"):
             if gd_sep and is_gd:
@@ -7310,7 +7844,9 @@ def _v_group_catalog_entries(cat_id: str):
                 continue
             elif cat_id == "destiny_anime_movies" and not (mtype == "anime" and is_ani_mov):
                 continue
-            elif cat_id == "destiny_asian_dramas" and mtype != "asian_drama":
+            elif cat_id == "destiny_asian_dramas" and not (mtype == "asian_drama" and not is_asian_mov):
+                continue
+            elif cat_id == "destiny_asian_movies" and not (mtype == "asian_drama" and is_asian_mov):
                 continue
         elif cat_id in ("imdb_popular_m", "imdb_popular_s"):
             want_mov = cat_id == "imdb_popular_m"
@@ -7326,7 +7862,7 @@ def _v_group_catalog_entries(cat_id: str):
 
         cid = item.get("canonical_id") or item["id"]
         if cid not in groups:
-            stremio_type = "movie" if (mtype == "movie" or is_ani_mov) else "series"
+            stremio_type = "movie" if is_mov else "series"
             prov_lbl = "Google Drive" if is_gd else "Telegram"
             pop_rank = 0
             if cat_id in ("imdb_popular_m", "imdb_popular_s"):
@@ -7588,12 +8124,29 @@ async def _v_stream_handler(request):
             season_filter, ep_filter = int(parts[-2]), int(parts[-1])
 
     candidates = await asyncio.to_thread(_video_store().find_videos_by_canonical, base_id)
+    # Fribb cross-ID bridge: if Stremio requests kitsu:<id>:<ep> or anilist:<id>:<ep>, also resolve to imdb_id + offset
+    if not candidates and base_id.startswith(("kitsu:", "anilist:")):
+        _k_id = base_id.split(":", 1)[1]
+        fr_hit = await _v_fribb_lookup(
+            kitsu_id=_k_id if base_id.startswith("kitsu:") else None,
+            anilist_id=_k_id if base_id.startswith("anilist:") else None,
+        )
+        if fr_hit and fr_hit.get("imdb_id"):
+            candidates = await asyncio.to_thread(_video_store().find_videos_by_canonical, fr_hit["imdb_id"])
+            if req_type == "series" and ep_filter is not None:
+                if int(fr_hit.get("season") or -1) >= 0:
+                    season_filter = int(fr_hit["season"])
+                if int(fr_hit.get("ep_offset") or 0) > 0:
+                    ep_filter = int(ep_filter) + int(fr_hit["ep_offset"])
+
     if req_type == "movie":
-        candidates = [c for c in candidates if (c.get("media_type") == "movie") or bool(c.get("is_anime_movie"))]
+        candidates = [c for c in candidates if (c.get("media_type") == "movie") or bool(c.get("is_anime_movie")) or bool(c.get("is_asian_movie"))]
     elif req_type == "series":
-        candidates = [c for c in candidates if (c.get("media_type") != "movie") and not bool(c.get("is_anime_movie"))]
+        candidates = [c for c in candidates if (c.get("media_type") != "movie") and not bool(c.get("is_anime_movie")) and not bool(c.get("is_asian_movie"))]
     if req_type == "series" and ep_filter is not None:
         def _ep_match(c, strict_season=True):
+            if c.get("abs_episode") and int(c["abs_episode"]) == ep_filter and season_filter == 1:
+                return True
             if strict_season and int(c.get("season") or 1) != season_filter:
                 return False
             e1 = int(c.get("episode") or 0)
@@ -8405,7 +8958,8 @@ def _v_build_dav_catalog_index():
         iid = str(item["id"])
         mtype = str(item.get("media_type") or "movie").lower()
         is_ani_mov = bool(item.get("is_anime_movie"))
-        is_mov = (mtype == "movie") or is_ani_mov
+        is_asian_mov = bool(item.get("is_asian_movie"))
+        is_mov = (mtype == "movie") or is_ani_mov or is_asian_mov
 
         title = _v_dav_clean_label(item.get("title") or item.get("clean_title") or "Untitled")
         yr = int(item.get("year") or 0)
@@ -8485,7 +9039,7 @@ def _v_build_dav_catalog_index():
         by_src_dir = prov_root + ("06 - By Account" if is_gd else "06 - By Channel", rec["src_dir"])
 
         if is_mov:
-            cat_sub = "04 - Anime Movies" if is_ani_mov else "01 - Movies"
+            cat_sub = "04 - Anime Movies" if is_ani_mov else ("05 - Asian Movies" if is_asian_mov else "01 - Movies")
             _add_movie_flat(("01 - Global", cat_sub), rec)
             _add_movie_flat(prov_root + (cat_sub,), rec)
             _add_movie_flat(by_src_dir, rec)
@@ -8762,7 +9316,7 @@ async def _v_webdav_handler(request):
     return web.Response(status=405, text="Method Not Allowed", headers=_v_cors_headers({"Allow": "OPTIONS, GET, HEAD, PROPFIND"}))
 
 def _v_build_nfo_bytes(item: dict) -> bytes:
-    is_mov = (item.get("media_type") == "movie") or bool(item.get("is_anime_movie"))
+    is_mov = (item.get("media_type") == "movie") or bool(item.get("is_anime_movie")) or bool(item.get("is_asian_movie"))
     tag = "movie" if is_mov else "tvshow"
     lines = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', f"<{tag}>"]
     lines.append(f"  <title>{_html.escape(str(item.get('title') or item.get('clean_title') or 'Untitled'))}</title>")
