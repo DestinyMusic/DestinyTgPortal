@@ -1656,14 +1656,19 @@ async def _m_gather_split_parts_window(client, chat_id: int, seed_msg, seed_fnam
             fwd_misses = 0
 
     runs, _, parts_by_num = _segment_runs()
+    nums = sorted(parts_by_num.keys())
     if isinstance(meta_out, dict):
         meta_out["all_found"] = dict(found_by_mid)
         meta_out["runs"] = runs
+        meta_out["found_parts"] = nums
 
     if len(parts_by_num) < 2:
+        if isinstance(meta_out, dict):
+            meta_out["fail_reason"] = f"Incomplete split file — only found part {nums or [seed_pnum]} (missing other part(s))"
         return None, 0, stripped_name, is_zip
-    nums = sorted(parts_by_num.keys())
     if nums != list(range(1, len(nums) + 1)):
+        if isinstance(meta_out, dict):
+            meta_out["fail_reason"] = f"Incomplete split sequence — found parts {nums} (missing gap/part 1)"
         logger.warning(f"[MusicAddon] Incomplete split '{stripped_name}' in {chat_id}: found parts {nums}")
         return None, 0, stripped_name, is_zip
 
@@ -1693,8 +1698,10 @@ async def _m_purge_stale_split_docs(chat_id: int, anchor_msg_id: int, parts_map:
     if found:
         await db.delete_music_tracks(found)
 
-async def parse_music_track_message(msg, fallback_client, chat_id, topic_id=None, source_key=""):
+async def parse_music_track_message(msg, fallback_client, chat_id, topic_id=None, source_key="", skip_info: dict = None):
     if not _music_is_audio_message(msg):
+        if isinstance(skip_info, dict):
+            skip_info["reason"] = "Message did not pass audio file check"
         return None
     audio_obj = getattr(msg, "audio", None)
     doc_obj = getattr(msg, "document", None)
@@ -1710,9 +1717,16 @@ async def parse_music_track_message(msg, fallback_client, chat_id, topic_id=None
     sp = _m_parse_split_info(raw_fname, caption)
     if sp and not sp[3]:
         if fallback_client is None:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = "Split audio requires active history client to gather parts"
             return None
-        stitched, stitched_sz, stripped_fn, _ = await _m_gather_split_parts_window(fallback_client, chat_id, msg, raw_fname, caption)
+        split_meta = {}
+        stitched, stitched_sz, stripped_fn, _ = await _m_gather_split_parts_window(
+            fallback_client, chat_id, msg, raw_fname, caption, meta_out=split_meta
+        )
         if not stitched:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = split_meta.get("fail_reason") or "Incomplete split audio parts"
             return None
         parts_map = stitched
         size_bytes = stitched_sz
@@ -2167,7 +2181,7 @@ def _m_inspect_zip_tail_sig(tail: bytes):
     return {"expected_total": int(expected_total), "first_name": first_name}
 
 
-async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, source_key=""):
+async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, source_key="", skip_info: dict = None):
     """
     ZIP64-aware multi-track audio archive inspector for single & split ZIPs (.zip, .zip.001, _part001.zip).
     Combines local-header + audio-tag sniff into ONE read per track (2x faster on multi-track albums).
@@ -2188,6 +2202,8 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
             fallback_client, chat_id, msg, zip_name, zip_cap, meta_out=split_meta
         )
         if not parts_map:
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = split_meta.get("fail_reason") or "Incomplete split ZIP parts"
             return []
         anchor_msg_id = int(parts_map[0]["msg_id"])
         if split_meta.get("caption") and split_meta["caption"] not in zip_cap:
@@ -2203,6 +2219,8 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
     # 1. Fast PK magic check (skips MKV/MP4 videos renamed to .zip.001)
     magic = await zip_read(0, 4)
     if not magic.startswith(b"PK"):
+        if isinstance(skip_info, dict):
+            skip_info["reason"] = f"Invalid ZIP header (magic={magic!r}, {len(parts_map)} part(s))"
         return []
 
     # 2. Read full ZIP64-aware Central Directory (+ self-heal jumbled split ZIPs on miss)
@@ -2280,8 +2298,10 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
                 break
 
     if not entries:
+        if isinstance(skip_info, dict):
+            skip_info["reason"] = f"Unreadable/truncated ZIP Central Directory ({len(parts_map)} part(s))"
         return []
-
+       
     # Mark split parts as seen ONLY after ZIP structure is verified valid
     if len(parts_map) > 1:
         for _p in parts_map:
@@ -2322,6 +2342,16 @@ async def parse_music_zip_message(msg, fallback_client, chat_id, topic_id=None, 
     if not audio_entries:
         if unsupported_audio_count > 0:
             note = f"Unsupported ZIP compression method on {unsupported_audio_count} audio file(s) (only STORED/DEFLATE supported)"
+            if isinstance(skip_info, dict):
+                skip_info["reason"] = note
+        elif isinstance(skip_info, dict):
+            samples = [
+                (e.get("name") or "").split("/")[-1][:30]
+                for e in entries[:4]
+                if not (e.get("name") or "").endswith("/")
+            ]
+            skip_info["reason"] = f"ZIP contains 0 audio files ({len(entries)} entries; e.g. {', '.join(samples)})"
+        if unsupported_audio_count > 0:
             logger.warning(f"📦 [MusicAddon] Skipped #{anchor_msg_id} '{zip_name}': {note}")
             MUSIC_STATE["recent_errors"].insert(0, {
                 "source": source_key or str(chat_id),
@@ -3215,6 +3245,73 @@ def _raw_msg_is_audio_candidate(rm):
         or mime in ("application/ogg", "application/x-flac")
     )
 
+
+def _m_build_tg_msg_link(chat_id: int, msg_id: int, topic_id=None, username: str = "") -> str:
+    uname = str(username or "").strip().lstrip("@")
+    mid = int(msg_id or 0)
+    tid = int(topic_id) if topic_id else 0
+    if uname:
+        return f"https://t.me/{uname}/{tid}/{mid}" if tid > 1 else f"https://t.me/{uname}/{mid}"
+    cid_s = str(int(chat_id or 0))
+    if cid_s.startswith("-100"):
+        bare = cid_s[4:]
+        return f"https://t.me/c/{bare}/{tid}/{mid}" if tid > 1 else f"https://t.me/c/{bare}/{mid}"
+    return f"chat:{cid_s}#{mid}"
+
+
+def _m_describe_raw_skip(rm):
+    """Returns skip diagnostic metadata for skipped files/documents, or None for plain text/stickers/voice/small images."""
+    media = getattr(rm, "media", None)
+    doc = getattr(media, "document", None)
+    if not doc:
+        return None
+    attrs = getattr(doc, "attributes", None) or []
+    fname = ""
+    is_sticker = False
+    is_animated = False
+    is_voice = False
+    is_round = False
+    has_video_attr = False
+    for a in attrs:
+        if isinstance(a, raw.types.DocumentAttributeFilename):
+            fname = _music_decode_percent(getattr(a, "file_name", "") or "").strip()
+        elif isinstance(a, raw.types.DocumentAttributeSticker):
+            is_sticker = True
+        elif isinstance(a, raw.types.DocumentAttributeAnimated):
+            is_animated = True
+        elif isinstance(a, raw.types.DocumentAttributeAudio) and getattr(a, "voice", False):
+            is_voice = True
+        elif isinstance(a, raw.types.DocumentAttributeVideo):
+            if getattr(a, "round_message", False):
+                is_round = True
+            else:
+                has_video_attr = True
+    if is_sticker or is_animated or is_voice or is_round:
+        return None
+
+    mime = (getattr(doc, "mime_type", None) or "").lower()
+    size_bytes = int(getattr(doc, "size", 0) or getattr(doc, "file_size", 0) or 0)
+    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+    cap = (getattr(rm, "message", None) or "").strip()
+
+    if size_bytes <= 0:
+        reason = "Empty file (0 bytes)"
+    elif ext in MUSIC_VIDEO_EXTS or has_video_attr or mime.startswith("video/"):
+        reason = f"Video file (.{ext or 'video'}) — skipped by Music audio scanner"
+    elif ext in ("rar", "7z", "tar", "gz", "bz2", "xz"):
+        reason = f"Unsupported archive format (.{ext}) — only .zip / .zip.001 is streamable"
+    elif ext in ("jpg", "jpeg", "png", "webp", "gif", "bmp", "svg") and size_bytes < 5 * 1024 * 1024:
+        return None
+    else:
+        reason = f"Non-audio document (ext=.{ext or 'none'}, mime={mime or 'none'})"
+
+    return {
+        "file_name": fname or (cap.splitlines()[0][:120] if cap else f"document_{getattr(rm, 'id', 0)}"),
+        "mime_type": mime,
+        "size_bytes": size_bytes,
+        "reason": reason,
+    }
+
 async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0, owner_id=0, rescan_untagged=False):
     """
     Oldest -> newest scanner (msg.id > start_after_id) using add_offset=-99, limit=100.
@@ -3275,7 +3372,7 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
                     continue
                 rm_id = int(rm.id)
                 if not _raw_msg_is_audio_candidate(rm):
-                    plan.append(("non_audio", rm_id))
+                    plan.append(("non_audio", (rm_id, _m_describe_raw_skip(rm))))
                     continue
                 tid = _make_track_id(chat_id, rm_id)
                 _st = _music_store()
@@ -3294,19 +3391,20 @@ async def _iter_source_messages(client, chat_id, topic_id=None, start_after_id=0
                 for m in await _fetch_batch_messages(fetch_ids):
                     fetched_by_id[int(m.id)] = m
 
-            for kind, rm_id in plan:
+            for kind, rm_payload in plan:
                 if MUSIC_STATE["stop_requested"]:
                     return
                 if kind in ("non_audio", "existing"):
-                    yield (kind, rm_id)
+                    yield (kind, rm_payload)
                 else:
+                    rm_id = int(rm_payload)
                     m = fetched_by_id.get(rm_id)
                     if not m:
-                        yield ("non_audio", rm_id)
+                        yield ("non_audio", (rm_id, {"file_name": f"msg_{rm_id}", "mime_type": "", "size_bytes": 0, "reason": "Message deleted or inaccessible during batch fetch"}))
                     elif use_topic_replies or _msg_matches_topic(m, topic_id):
                         yield ("message", m)
                     else:
-                        yield ("non_audio", rm_id)
+                        yield ("non_audio", (rm_id, None))
 
     async def _invoke_topic_page(offset_id: int, limit: int = 100):
         nonlocal use_topic_replies, peer
@@ -3531,13 +3629,35 @@ async def _scan_single_source(client, src, mode="resume"):
     """
     mode='resume': scans strictly oldest -> newest from src['resume_offset_id'] + 1 (also catches up new posts).
     mode='full': resets checkpoint to 0 and scans from msg #1 upward (existing tracks skip instantly).
+    mode='wipe': deletes all tracks & logs for this source_key, resets checkpoint to 0, and fresh-scans from msg #1.
     """
     chat_id = int(src["chat_id"])
     topic_id = src.get("topic_id")
     source_key = src["key"]
     owner_id = int(MUSIC_STATE.get("owner_user_id") or 0)
+    store = _music_store()
 
-    if mode == "full":
+    if mode == "wipe":
+        MUSIC_FAST_START_CACHE.clear()
+        MUSIC_TAG_SLICE_CACHE.clear()
+        MUSIC_TAIL_SLICE_CACHE.clear()
+        MUSIC_ARTWORK_CACHE.clear()
+        await db.delete_music_tracks_by_source(source_key)
+        await asyncio.to_thread(store.clear_scan_logs, "music", source_key)
+        store.clear_music_msg_refs_for_chat(chat_id)
+        src["resume_offset_id"] = 0
+        src["highest_msg_id"] = 0
+        src["completed"] = False
+        src["scanned_count"] = 0
+        src["indexed_count"] = 0
+        src["tagged_count"] = 0
+        src["untagged_count"] = 0
+        src["skipped_non_audio"] = 0
+        src["skipped_existing"] = 0
+        src["error_count"] = 0
+        src["recent_errors"] = []
+        logger.info(f"🧹 [MusicAddon] Wiped source {source_key} ({src.get('title', source_key)}) for fresh scan.")
+    elif mode == "full":
         src["resume_offset_id"] = 0
         src["completed"] = False
         src["scanned_count"] = 0
@@ -3545,7 +3665,9 @@ async def _scan_single_source(client, src, mode="resume"):
         src["skipped_existing"] = 0
         src["error_count"] = 0
         src["recent_errors"] = []
-        _music_store().clear_music_msg_refs_for_chat(chat_id)
+        await asyncio.to_thread(store.clear_scan_logs, "music", source_key)
+        if topic_id is None:
+            store.clear_music_msg_refs_for_chat(chat_id)
 
     src["status"] = "scanning"
     src["last_error"] = ""
@@ -3553,26 +3675,67 @@ async def _scan_single_source(client, src, mode="resume"):
     MUSIC_STATE["active_source_title"] = src.get("title", source_key)
     await _music_save_config_safe()
 
+    chat_username = str(src.get("username") or "").strip().lstrip("@")
     try:
-        await client.get_chat(chat_id)
+        ch_obj = await client.get_chat(chat_id)
+        if getattr(ch_obj, "username", None):
+            chat_username = str(ch_obj.username).strip().lstrip("@")
+            src["username"] = chat_username
     except Exception:
         await _music_warm_peer_from_dialogs(client, chat_id)
 
     start_after_id = int(src.get("resume_offset_id") or 0)
     last_seen = start_after_id
     batch_upsert = []
+    log_batch = []
     processed_since_save = 0
     new_since_dav_rebuild = 0
+    src_title = src.get("title") or source_key
+
+    def _queue_log(mid: int, fname: str, reason: str, category: str = "skipped", mime: str = "", sz: int = 0):
+        log_batch.append({
+            "service": "music",
+            "source_key": source_key,
+            "source_title": src_title,
+            "chat_id": chat_id,
+            "topic_id": int(topic_id or 0),
+            "msg_id": int(mid),
+            "msg_link": _m_build_tg_msg_link(chat_id, mid, topic_id=topic_id, username=chat_username),
+            "file_name": str(fname or f"msg_{mid}"),
+            "mime_type": str(mime or ""),
+            "size_bytes": int(sz or 0),
+            "category": category,
+            "reason": str(reason or "Skipped"),
+        })
+
+    async def _flush_logs():
+        if log_batch:
+            to_write = list(log_batch)
+            log_batch.clear()
+            try:
+                await asyncio.to_thread(store.record_scan_logs_bulk, to_write)
+            except Exception:
+                pass
 
     try:
         async for kind, item in _iter_source_messages(
             client, chat_id, topic_id=topic_id, start_after_id=start_after_id, owner_id=owner_id,
-            rescan_untagged=(mode == "full"),
+            rescan_untagged=(mode in ("full", "wipe")),
         ):
             if MUSIC_STATE["stop_requested"]:
                 break
 
-            msg_id = item if kind in ("non_audio", "existing") else int(item.id)
+            skip_meta = None
+            if kind == "non_audio":
+                if isinstance(item, tuple):
+                    msg_id, skip_meta = int(item[0]), item[1]
+                else:
+                    msg_id = int(item)
+            elif kind == "existing":
+                msg_id = int(item)
+            else:
+                msg_id = int(item.id)
+
             src["scanned_count"] = int(src.get("scanned_count") or 0) + 1
             if msg_id > last_seen:
                 last_seen = int(msg_id)
@@ -3581,51 +3744,96 @@ async def _scan_single_source(client, src, mode="resume"):
 
             if kind == "non_audio":
                 src["skipped_non_audio"] = int(src.get("skipped_non_audio") or 0) + 1
+                if isinstance(skip_meta, dict):
+                    _queue_log(
+                        msg_id, skip_meta.get("file_name", ""), skip_meta.get("reason", "Skipped non-audio"),
+                        category="skipped", mime=skip_meta.get("mime_type", ""), sz=skip_meta.get("size_bytes", 0),
+                    )
             elif kind == "existing":
                 src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
             else:
                 msg = item
-                _st = _music_store()
-                if _st.has_music_msg_ref(int(chat_id), int(msg.id)):
+                if store.has_music_msg_ref(int(chat_id), int(msg.id)):
                     src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
                     continue
                 tid = _make_track_id(chat_id, msg.id)
-                exists_t, is_tagged_t = _st.get_music_track_status(tid)
+                exists_t, is_tagged_t = store.get_music_track_status(tid)
                 if _music_is_zip_message(msg):
-                    zname = getattr(msg.document, "file_name", None) or f"zip_{msg.id}.zip"
+                    zdoc = msg.document
+                    zname = _music_decode_percent(getattr(zdoc, "file_name", None) or f"zip_{msg.id}.zip")
+                    zsz = int(getattr(zdoc, "file_size", 0) or 0)
+                    zmime = getattr(zdoc, "mime_type", None) or "application/zip"
                     MUSIC_STATE["current_item"] = f"#{msg.id} [ZIP] • {zname[:50]}"
+                    z_skip = {}
                     try:
                         zip_tracks = await parse_music_zip_message(
-                            msg, client, chat_id, topic_id=topic_id, source_key=source_key
+                            msg, client, chat_id, topic_id=topic_id, source_key=source_key, skip_info=z_skip
                         )
                         if not zip_tracks:
                             src["skipped_non_audio"] = int(src.get("skipped_non_audio") or 0) + 1
+                            _queue_log(msg.id, zname, z_skip.get("reason") or "ZIP contained no streamable audio files", category="skipped", mime=zmime, sz=zsz)
                         else:
-                            _st.add_music_msg_ref(int(chat_id), int(zip_tracks[0]["msg_id"]), "zip", zip_tracks[0]["id"])
+                            store.add_music_msg_ref(int(chat_id), int(zip_tracks[0]["msg_id"]), "zip", zip_tracks[0]["id"])
                             for zt in zip_tracks:
+                                if not zt.get("tagged"):
+                                    _queue_log(
+                                        int(zt.get("msg_id") or msg.id),
+                                        zt.get("fileName") or zname,
+                                        f"Untagged audio (fallback title='{zt.get('title')}', artist='{zt.get('artist')}')",
+                                        category="unmatched",
+                                        mime=zt.get("mimeType") or zmime,
+                                        sz=int(zt.get("sizeBytes") or zsz),
+                                    )
                                 if zt.get("zip_parts"):
                                     await _m_purge_stale_split_docs(chat_id, zt["msg_id"], zt["zip_parts"])
                                 batch_upsert.append(_music_strip_internal_fields(zt))
                     except Exception as parse_err:
                         _music_record_scan_error(src, msg.id, zname, parse_err)
+                        _queue_log(msg.id, zname, f"ZIP parse error: {type(parse_err).__name__}: {str(parse_err)[:180]}", category="error", mime=zmime, sz=zsz)
                 elif not _music_is_audio_message(msg):
                     src["skipped_non_audio"] = int(src.get("skipped_non_audio") or 0) + 1
-                elif exists_t and not (mode == "full" and not is_tagged_t):
+                    med = getattr(msg, "document", None) or getattr(msg, "audio", None)
+                    if med:
+                        _queue_log(
+                            msg.id,
+                            _music_decode_percent(getattr(med, "file_name", None) or f"file_{msg.id}"),
+                            "Message did not match audio or ZIP criteria",
+                            category="skipped",
+                            mime=getattr(med, "mime_type", None) or "",
+                            sz=int(getattr(med, "file_size", 0) or 0),
+                        )
+                elif exists_t and not (mode in ("full", "wipe") and not is_tagged_t):
                     src["skipped_existing"] = int(src.get("skipped_existing") or 0) + 1
                 else:
                     media = getattr(msg, "audio", None) or getattr(msg, "document", None)
-                    fname = getattr(media, "file_name", None) or f"msg_{msg.id}"
+                    fname = _music_decode_percent(getattr(media, "file_name", None) or f"msg_{msg.id}")
+                    fsz = int(getattr(media, "file_size", 0) or 0)
+                    fmime = getattr(media, "mime_type", None) or ""
                     MUSIC_STATE["current_item"] = f"#{msg.id} • {fname[:55]}"
+                    a_skip = {}
                     try:
                         parsed = await parse_music_track_message(
-                            msg, client, chat_id, topic_id=topic_id, source_key=source_key
+                            msg, client, chat_id, topic_id=topic_id, source_key=source_key, skip_info=a_skip
                         )
                         if parsed:
+                            if not parsed.get("tagged"):
+                                _queue_log(
+                                    int(parsed.get("msg_id") or msg.id),
+                                    parsed.get("fileName") or fname,
+                                    f"Untagged audio (fallback title='{parsed.get('title')}', artist='{parsed.get('artist')}')",
+                                    category="unmatched",
+                                    mime=parsed.get("mimeType") or fmime,
+                                    sz=int(parsed.get("sizeBytes") or fsz),
+                                )
                             if parsed.get("zip_parts"):
                                 await _m_purge_stale_split_docs(chat_id, parsed["msg_id"], parsed["zip_parts"])
                             batch_upsert.append(_music_strip_internal_fields(parsed))
+                        else:
+                            src["skipped_non_audio"] = int(src.get("skipped_non_audio") or 0) + 1
+                            _queue_log(msg.id, fname, a_skip.get("reason") or "Audio skipped by parser", category="skipped", mime=fmime, sz=fsz)
                     except Exception as parse_err:
                         _music_record_scan_error(src, msg.id, fname, parse_err)
+                        _queue_log(msg.id, fname, f"Audio parse error: {type(parse_err).__name__}: {str(parse_err)[:180]}", category="error", mime=fmime, sz=fsz)
 
             processed_since_save += 1
             if processed_since_save >= 25 or len(batch_upsert) >= 20:
@@ -3633,6 +3841,7 @@ async def _scan_single_source(client, src, mode="resume"):
                     new_since_dav_rebuild += len(batch_upsert)
                     await db.bulk_upsert_music_tracks(batch_upsert)
                     batch_upsert.clear()
+                await _flush_logs()
                 src["resume_offset_id"] = last_seen
                 _music_recalc_source_counts(src)
                 await _music_save_config_safe()
@@ -3646,6 +3855,7 @@ async def _scan_single_source(client, src, mode="resume"):
         if batch_upsert:
             await db.bulk_upsert_music_tracks(batch_upsert)
             batch_upsert.clear()
+        await _flush_logs()
 
         src["resume_offset_id"] = last_seen
         _music_recalc_source_counts(src)
@@ -3661,6 +3871,7 @@ async def _scan_single_source(client, src, mode="resume"):
     except asyncio.CancelledError:
         if batch_upsert:
             await db.bulk_upsert_music_tracks(batch_upsert)
+        await _flush_logs()
         src["resume_offset_id"] = last_seen
         _music_recalc_source_counts(src)
         MUSIC_STATE["current_item"] = ""
@@ -3672,6 +3883,7 @@ async def _scan_single_source(client, src, mode="resume"):
     except Exception as exc:
         if batch_upsert:
             await db.bulk_upsert_music_tracks(batch_upsert)
+        await _flush_logs()
         src["resume_offset_id"] = last_seen
         _music_recalc_source_counts(src)
         MUSIC_STATE["current_item"] = ""
@@ -3756,7 +3968,16 @@ async def run_music_scan_queue(mode="resume", target_source_key=None):
     return {"status": "success", "message": f"Scan started ({mode}) for {len(queue)} source(s)."}
 
 
-async def stop_music_scan(preserve_resume=False):
+async def stop_music_scan(preserve_resume=False, target_source_key=None):
+    cfg = MUSIC_STATE.get("config") or {}
+    if target_source_key and MUSIC_STATE.get("active_source_key") != target_source_key:
+        for src in cfg.get("sources", []):
+            if src.get("key") == target_source_key:
+                src["status"] = "paused"
+                src["completed"] = False
+        await _music_save_config_safe(cfg)
+        return {"status": "success", "message": f"Source paused ({target_source_key})."}
+
     MUSIC_STATE["stop_requested"] = True
     task = MUSIC_STATE.get("scan_task")
     if task and not task.done():
@@ -3766,7 +3987,6 @@ async def stop_music_scan(preserve_resume=False):
         except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
             pass
 
-    cfg = MUSIC_STATE.get("config") or {}
     changed = False
     if not preserve_resume:
         if cfg.get("scan_wanted") or "scan_target_key" in cfg:
@@ -3774,7 +3994,7 @@ async def stop_music_scan(preserve_resume=False):
             cfg.pop("scan_target_key", None)
             changed = True
     for src in cfg.get("sources", []):
-        if src.get("status") == "scanning":
+        if src.get("status") == "scanning" or (target_source_key and src.get("key") == target_source_key):
             src["status"] = "paused"
             src["completed"] = False
             changed = True
@@ -5588,9 +5808,10 @@ async def _api_music_get_config(request):
 
     def _read_music_counts():
         sc = {src["key"]: mstore.count_music(src["key"]) for src in cfg["sources"]}
-        return mstore.count_music(), sc
+        _, log_counts = mstore.list_scan_logs("music", limit=1)
+        return mstore.count_music(), sc, log_counts
 
-    (tot_cnt, tag_cnt, untag_cnt), src_counts = await asyncio.to_thread(_read_music_counts)
+    (tot_cnt, tag_cnt, untag_cnt), src_counts, scan_log_counts = await asyncio.to_thread(_read_music_counts)
     for src in cfg["sources"]:
         if src["key"] in src_counts:
             src["indexed_count"], src["tagged_count"], src["untagged_count"] = src_counts[src["key"]]
@@ -5628,6 +5849,7 @@ async def _api_music_get_config(request):
         "webdav_url": f"{root}/dav/" if has_auth else f"{base}/dav/",
         "subsonic_url": root if has_auth else base,
         "m3u_url": f"{base}/playlist.m3u",
+        "scan_log_counts": scan_log_counts,
     })
 
 async def _api_music_save_settings(request):
@@ -5812,6 +6034,7 @@ async def _api_music_remove_source(request):
         MUSIC_TAG_SLICE_CACHE.clear()
         MUSIC_ARTWORK_CACHE.clear()
         await db.delete_music_tracks_by_source(key)
+        await asyncio.to_thread(_music_store(uid).clear_scan_logs, "music", key)
 
     return web.json_response({"status": "success", "message": f"Source removed ({key})."})
 
@@ -5827,12 +6050,11 @@ async def _api_music_scan_control(request):
     MUSIC_STATE["owner_user_id"] = int(uid)
 
     if action == "stop":
-        res = await stop_music_scan()
+        res = await stop_music_scan(target_source_key=source_key)
         return web.json_response(res)
-    if action in ("resume", "catchup", "full"):
-        # Full Rescan or switching to a different single source stops the active scan cleanly first
+    if action in ("resume", "catchup", "full", "wipe"):
         if MUSIC_STATE.get("scanning") and (
-            action == "full"
+            action in ("full", "wipe")
             or (source_key and MUSIC_STATE.get("active_source_key") != source_key)
         ):
             await stop_music_scan()
@@ -5841,6 +6063,50 @@ async def _api_music_scan_control(request):
         return web.json_response(res, status=status_code)
     return web.json_response({"status": "error", "message": f"Unknown scan action: {action}"}, status=400)
 
+
+async def _api_music_scan_logs(request):
+    uid = request["authenticated_user_id"]
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
+    source_key = (request.query.get("source_key") or "").strip()
+    category = (request.query.get("category") or "all").strip().lower()
+    try:
+        limit = int(request.query.get("limit") or 400)
+    except ValueError:
+        limit = 400
+    items, counts = await asyncio.to_thread(_music_store(uid).list_scan_logs, "music", source_key, category, limit)
+    return web.json_response({"status": "success", "items": items, "counts": counts})
+
+
+async def _api_music_scan_logs_download(request):
+    uid = request["authenticated_user_id"]
+    if not await db.has_permission(uid, "allow_music"):
+        return web.Response(status=403, text="Forbidden")
+    await ensure_music_tenant_loaded(uid)
+    source_key = (request.query.get("source_key") or "").strip()
+    category = (request.query.get("category") or "all").strip().lower()
+    txt = await asyncio.to_thread(_music_store(uid).export_scan_logs_text, "music", source_key, category)
+    if request.query.get("inline") == "1":
+        return web.Response(text=txt, content_type="text/plain", charset="utf-8")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    return web.Response(
+        text=txt,
+        content_type="text/plain",
+        charset="utf-8",
+        headers={"Content-Disposition": f'attachment; filename="music_scan_log_{stamp}.txt"'},
+    )
+
+
+async def _api_music_scan_logs_clear(request):
+    uid = request["authenticated_user_id"]
+    if not await db.has_permission(uid, "allow_music"):
+        return web.json_response({"status": "error", "message": "Music server is restricted on your account."}, status=403)
+    await ensure_music_tenant_loaded(uid)
+    data = await _music_read_json(request)
+    source_key = (data.get("source_key") or "").strip() or None
+    removed = await asyncio.to_thread(_music_store(uid).clear_scan_logs, "music", source_key)
+    return web.json_response({"status": "success", "removed": removed, "message": f"Cleared {removed} scan log entry(s)."})
 
 async def _api_music_deduplicate(request):
     uid = request["authenticated_user_id"]
@@ -6048,6 +6314,9 @@ def register_music_addon_routes(app_web):
     app_web.router.add_post("/api/music/sources/add", _api_music_add_source)
     app_web.router.add_post("/api/music/sources/remove", _api_music_remove_source)
     app_web.router.add_post("/api/music/scan", _api_music_scan_control)
+    app_web.router.add_get("/api/music/scan_logs", _api_music_scan_logs)
+    app_web.router.add_get("/api/music/scan_logs/download", _api_music_scan_logs_download)
+    app_web.router.add_post("/api/music/scan_logs/clear", _api_music_scan_logs_clear)
     app_web.router.add_post("/api/music/deduplicate", _api_music_deduplicate)
     app_web.router.add_get("/api/music/backup", _api_music_backup_download)
     app_web.router.add_post("/api/music/restore", _api_music_backup_restore)
