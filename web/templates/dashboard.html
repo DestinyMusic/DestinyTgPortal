@@ -5070,7 +5070,6 @@
             }, 100);
 
             fetchStats();
-            setInterval(fetchStats, 5000);
             restoreActiveEditorTasks(); // 🟢 Restores ongoing media tasks on load/refresh
             
             // 🟢 Render initial static Glass Dropdowns (Aspect Ratio, Size, Speed)
@@ -6364,15 +6363,25 @@
                 document.getElementById('adm-cnt-watchers').innerText = `📡 ${ws.length} Watchers`;
 
                 const rows = [];
-                act.forEach(t => rows.push(`
-                    <div class="task-row" style="margin-bottom: 0;">
-                        <div style="min-width: 0; flex: 1;">
-                            <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">📥 ${_escHtml(t.name)} <span class="srv-chip info">${(t.percent || 0).toFixed(0)}%</span></div>
-                            <div style="font-size: 11px; color: var(--subtext); margin-top: 2px;">👤 ${_escHtml(t.user_name)} (<code>${t.user_id}</code>) ➔ ${_escHtml(t.dest)}</div>
+                act.forEach(t => {
+                    const ph = t.phase || 'Running';
+                    const spd = t.speed > 0 ? ` • ${formatBytesSos(t.speed)}/s` : '';
+                    const curF = t.current_file ? ` • 📄 ${_escHtml(t.current_file)}` : '';
+                    rows.push(`
+                        <div class="task-row" style="margin-bottom: 0;">
+                            <div style="min-width: 0; flex: 1;">
+                                <div style="font-size: 12.5px; font-weight: 700; color: var(--text);">
+                                    ${t.is_watcher ? '📡' : '📥'} ${_escHtml(t.name)}
+                                    <span class="srv-chip info">${_escHtml(ph)} ${(t.percent || 0).toFixed(0)}%${spd}</span>
+                                </div>
+                                <div style="font-size: 11px; color: var(--subtext); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                                    👤 ${_escHtml(t.user_name)} (<code>${t.user_id}</code>) ➔ ${_escHtml(t.dest)}${curF}
+                                </div>
+                            </div>
+                            <button type="button" class="task-kill" onclick="adminCancelAnyTask(${t.user_id}, '${_escHtml(t.task_id)}', 'dl')">Cancel DL</button>
                         </div>
-                        <button type="button" class="task-kill" onclick="adminCancelAnyTask(${t.user_id}, '${_escHtml(t.task_id)}', 'dl')">Cancel DL</button>
-                    </div>
-                `));
+                    `);
+                });
                 qd.forEach(q => rows.push(`
                     <div class="task-row" style="margin-bottom: 0; border-left-color: #f59e0b;">
                         <div style="min-width: 0; flex: 1;">
@@ -6991,10 +7000,26 @@
             }
         }
 
-        async function fetchStats() {
+        let _statsPollTimer = null;
+        let _statsInFlight = false;
+
+        function _scheduleStatsPoll(hasActiveWork) {
+            if (_statsPollTimer) clearTimeout(_statsPollTimer);
             if (!currentUser) return;
+            const intervalMs = (!document.hidden && hasActiveWork) ? 2000 : 5000;
+            _statsPollTimer = setTimeout(() => fetchStats(), intervalMs);
+        }
+
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && currentUser) fetchStats();
+        });
+
+        async function fetchStats() {
+            if (!currentUser || _statsInFlight) return;
+            _statsInFlight = true;
+            let hasActiveWork = false;
             try {
-                const res = await fetch(`/api/stats?user_id=${currentUser}`);
+                const res = await fetch(`/api/stats?user_id=${currentUser}`, { cache: 'no-store' });
                 const data = await res.json();
                 
                 if (!res.ok || data.status === 'error') {
@@ -7121,50 +7146,88 @@
                     return badges;
                 };
 
-                data.tasks.forEach(t => {
-                    let speedStr = t.speed > 0 ? formatBytesTask(t.speed) + '/s' : '';
-                    let etaStr = t.eta > 0 ? 'ETA: ' + formatTimeTask(t.eta) : '';
-                    let fileProgStr = t.file_total > 0 ? `${formatBytesTask(t.file_current)} / ${formatBytesTask(t.file_total)}` : '';
-                    let batchBadge = t.batch_total > 0 ? `<div style="font-size: 11px; color: #fbbf24; font-weight: 800; margin-top: 2px;">📦 Item ${t.batch_current} of ${t.batch_total}</div>` : '';
-                    
-                    let rightStatus = `${speedStr} ${etaStr ? '| ' + etaStr : ''}`.trim();
-                    if (t.phase.includes('Finalizing')) {
-                        rightStatus = `<span style="color: #38bdf8; font-weight: bold;">⏳ Finalizing on Telegram...</span>`;
+                const phaseStyle = (phaseStr) => {
+                    const p = String(phaseStr || '').toLowerCase();
+                    if (p.includes('upload')) return { color: '#10b981', bar: 'linear-gradient(90deg, #10b981, #34d399)', icon: '☁️' };
+                    if (p.includes('download')) return { color: '#38bdf8', bar: 'linear-gradient(90deg, var(--accent), #38bdf8)', icon: '⬇️' };
+                    if (p.includes('copy')) return { color: '#a78bfa', bar: 'linear-gradient(90deg, #8b5cf6, #a78bfa)', icon: '⚡' };
+                    if (p.includes('split') || p.includes('metadata') || p.includes('preparing')) return { color: '#f59e0b', bar: 'linear-gradient(90deg, #f59e0b, #fbbf24)', icon: '⚙️' };
+                    if (p.includes('flood') || p.includes('queued')) return { color: '#fb7185', bar: 'linear-gradient(90deg, #ef4444, #f59e0b)', icon: '⏳' };
+                    if (p.includes('finaliz')) return { color: '#38bdf8', bar: 'linear-gradient(90deg, #10b981, #38bdf8)', icon: '✨' };
+                    if (p.includes('delay') || p.includes('wait')) return { color: '#fbbf24', bar: 'linear-gradient(90deg, #f59e0b, var(--accent))', icon: '⏱' };
+                    return { color: 'var(--accent)', bar: 'linear-gradient(90deg, var(--accent), #38bdf8)', icon: '🔄' };
+                };
+
+                if (Array.isArray(data.tasks) && data.tasks.length > 0) hasActiveWork = true;
+
+                (data.tasks || []).forEach(t => {
+                    const phase = t.phase || 'Processing';
+                    const detail = t.phase_detail || '';
+                    const pct = Math.max(0, Math.min(100, Number(t.percent || 0)));
+                    const ps = phaseStyle(phase);
+                    const speedStr = t.speed > 0 ? formatBytesTask(t.speed) + '/s' : '';
+                    const etaStr = t.eta > 0 ? 'ETA: ' + formatTimeTask(t.eta) : '';
+                    const hasBytes = Number(t.file_total || 0) > 0;
+
+                    const leftStatus = hasBytes
+                        ? `${formatBytesTask(t.file_current)} / ${formatBytesTask(t.file_total)} (${pct.toFixed(1)}%)`
+                        : _escHtml(detail || phase);
+
+                    let rightStatus = [speedStr, etaStr].filter(Boolean).join(' | ');
+                    if (phase.includes('Finalizing')) {
+                        rightStatus = `<span style="color: #38bdf8; font-weight: bold;">⏳ ${_escHtml(phase)}...</span>`;
+                    } else if (!rightStatus) {
+                        if (hasBytes && Number(t.file_current || 0) === 0) {
+                            rightStatus = `<span style="color: ${ps.color};">${_escHtml(detail || 'Starting...')}</span>`;
+                        } else if (!hasBytes && t.batch_total > 0) {
+                            rightStatus = `${Number(t.batch_percent || pct).toFixed(0)}% batch`;
+                        }
                     }
-                    
-                    let bottomRow = `<span>${fileProgStr || (t.phase === 'Processing' ? 'Scanning items...' : '')}</span><span>${rightStatus}</span>`;
-                    
-                    let fileNameStr = t.current_file ? `<div style="font-size: 11px; color: #38bdf8; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">📄 <b>${t.current_file}</b></div>` : '';
-                    
-                    let clientsRow = `<div style="display: flex; gap: 12px; margin-top: 4px; font-size: 10px; color: #94a3b8; font-weight: 600;">
-                        <span>📥 In: <span style="color: #a78bfa;">${t.fetcher}</span></span>
-                        <span>📤 Out: <span style="color: #34d399;">${t.uploader}</span></span>
+
+                    const watcherTag = t.is_watcher
+                        ? `<span style="background: rgba(56,189,248,0.16); color: #38bdf8; border: 1px solid rgba(56,189,248,0.35); padding: 2px 7px; border-radius: 6px; font-size: 10px; font-weight: 800; margin-left: 6px;">📡 WATCHER</span>`
+                        : '';
+                    const partBadge = (t.part_index && t.part_total)
+                        ? ` <span style="color: #f472b6;">• Part ${t.part_index}/${t.part_total}</span>`
+                        : '';
+                    const batchBadge = t.batch_total > 0
+                        ? `<div style="font-size: 11px; color: #fbbf24; font-weight: 800; margin-top: 2px;">📦 Item ${t.batch_current} of ${t.batch_total}${partBadge}</div>`
+                        : (partBadge ? `<div style="font-size: 11px; color: #f472b6; font-weight: 800; margin-top: 2px;">✂️ Part ${t.part_index} of ${t.part_total}</div>` : '');
+
+                    const fileNameStr = t.current_file
+                        ? `<div data-no-i18n="1" style="font-size: 11px; color: #38bdf8; margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">📄 <b>${_escHtml(t.current_file)}</b></div>`
+                        : '';
+
+                    const clientsRow = `<div data-no-i18n="1" style="display: flex; gap: 12px; margin-top: 4px; font-size: 10px; color: #94a3b8; font-weight: 600;">
+                        <span>📥 In: <span style="color: #a78bfa;">${_escHtml(t.fetcher)}</span></span>
+                        <span>📤 Out: <span style="color: #34d399;">${_escHtml(t.uploader)}</span></span>
                     </div>`;
 
-                    let statsRow = `<div style="display: flex; gap: 12px; margin-top: 8px; font-size: 11px; font-weight: 700; color: var(--subtext);">
+                    const statsRow = `<div style="display: flex; gap: 12px; margin-top: 8px; font-size: 11px; font-weight: 700; color: var(--subtext);">
                         <span style="color: #10b981;">✅ Success: ${t.success || 0}</span>
                         <span style="color: #f59e0b;">⏭ Skipped: ${t.skipped || 0}</span>
                         <span style="color: #ef4444;">❌ Failed: ${t.failed || 0}</span>
                     </div>`;
 
                     newDlHtml += `
-                        <div class="task-row" style="flex-direction: column; align-items: stretch; gap: 8px; padding: 18px;">
-                            <div style="display: flex; justify-content: space-between; align-items: center;">
-                                <div style="font-weight: 700; color: #fff; font-size: 14px; word-break: break-all;">${t.name}</div>
-                                <button class="task-kill" onclick="cancelTask('${t.id}')">CANCEL</button>
+                        <div class="task-row" style="flex-direction: column; align-items: stretch; gap: 8px; padding: 18px; border-left-color: ${ps.color};">
+                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+                                <div style="font-weight: 700; color: #fff; font-size: 14px; word-break: break-all;">${_escHtml(t.name)}${watcherTag}</div>
+                                <button class="task-kill" onclick="cancelTask('${_escHtml(t.id)}')">CANCEL</button>
                             </div>
-                            <div style="font-size: 11px; color: var(--accent);">
-                                ${t.phase} ➔ ${t.dest}
+                            <div style="font-size: 11.5px; font-weight: 700; color: ${ps.color};">
+                                ${ps.icon} ${_escHtml(phase)} ➔ <span style="color: var(--subtext); font-weight: 600;">${_escHtml(t.dest)}</span>
                             </div>
                             ${clientsRow}
                             ${buildSettingsBadges(t)}
                             ${batchBadge}
                             ${fileNameStr}
                             <div style="background: rgba(255,255,255,0.1); border-radius: 8px; width: 100%; height: 16px; overflow: hidden; position: relative; margin-top: 4px;">
-                                <div style="background: linear-gradient(90deg, var(--accent), #38bdf8); height: 100%; width: ${t.percent || 0}%; transition: width 0.5s ease;"></div>
+                                <div style="background: ${ps.bar}; height: 100%; width: ${pct}%; transition: width 0.4s ease;"></div>
                             </div>
-                            <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--subtext); font-family: monospace;">
-                                ${bottomRow}
+                            <div data-no-i18n="1" style="display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--subtext); font-family: monospace;">
+                                <span>${leftStatus}</span>
+                                <span>${rightStatus}</span>
                             </div>
                             ${statsRow}
                         </div>
@@ -7192,21 +7255,57 @@
                 }
 
                 const wList = document.getElementById('watchers-list');
-                let newWListHtml = data.watchers.length ? '' : '<div style="color: #64748b;">No active watchers.</div>';
-                data.watchers.forEach(w => {
-                    // 🟢 Inject dynamic Fetcher/Uploader labels here for Watchers
-                    let clientsRow = `<div style="display: flex; gap: 12px; margin-top: 4px; margin-bottom: 4px; font-size: 10px; color: #94a3b8; font-weight: 600;">
-                        <span>📥 In: <span style="color: #a78bfa;">${w.fetcher}</span></span>
-                        <span>📤 Out: <span style="color: #34d399;">${w.uploader}</span></span>
+                let newWListHtml = (data.watchers && data.watchers.length) ? '' : '<div style="color: #64748b;">No active watchers.</div>';
+                (data.watchers || []).forEach(w => {
+                    if (w.live) hasActiveWork = true;
+
+                    const clientsRow = `<div data-no-i18n="1" style="display: flex; gap: 12px; margin-top: 4px; margin-bottom: 4px; font-size: 10px; color: #94a3b8; font-weight: 600;">
+                        <span>📥 In: <span style="color: #a78bfa;">${_escHtml(w.fetcher)}</span></span>
+                        <span>📤 Out: <span style="color: #34d399;">${_escHtml(w.uploader)}</span></span>
                     </div>`;
+
+                    let liveBlock = '';
+                    if (w.live) {
+                        const wl = w.live;
+                        const wps = phaseStyle(wl.phase);
+                        const wpct = Math.max(0, Math.min(100, Number(wl.percent || 0)));
+                        const wHasBytes = Number(wl.file_total || 0) > 0;
+                        const wLeft = wHasBytes
+                            ? `${formatBytesTask(wl.file_current)} / ${formatBytesTask(wl.file_total)} (${wpct.toFixed(1)}%)`
+                            : _escHtml(wl.detail || wl.phase);
+                        const wRight = [
+                            wl.speed > 0 ? formatBytesTask(wl.speed) + '/s' : '',
+                            wl.eta > 0 ? 'ETA: ' + formatTimeTask(wl.eta) : '',
+                            w.queue_size > 0 ? `Queue: ${w.queue_size}` : ''
+                        ].filter(Boolean).join(' | ');
+                        const wFile = wl.current_file
+                            ? `<div data-no-i18n="1" style="font-size: 10.5px; color: #38bdf8; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">📄 ${_escHtml(wl.current_file)}</div>`
+                            : '';
+                        const wBar = wHasBytes
+                            ? `<div style="background: rgba(255,255,255,0.1); border-radius: 6px; width: 100%; height: 10px; overflow: hidden; margin-top: 5px;"><div style="background: ${wps.bar}; height: 100%; width: ${wpct}%; transition: width 0.4s ease;"></div></div>`
+                            : '';
+                        liveBlock = `
+                            <div style="margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);">
+                                <div style="font-size: 11px; font-weight: 700; color: ${wps.color};">${wps.icon} ${_escHtml(wl.phase)}</div>
+                                ${wFile}
+                                ${wBar}
+                                <div data-no-i18n="1" style="display: flex; justify-content: space-between; font-size: 10.5px; color: var(--subtext); font-family: monospace; margin-top: 4px;">
+                                    <span>${wLeft}</span><span>${wRight}</span>
+                                </div>
+                            </div>
+                        `;
+                    } else if (w.queue_size > 0) {
+                        liveBlock = `<div style="margin-top: 6px; font-size: 11px; color: #fbbf24; font-weight: 700;">⏳ ${w.queue_size} item(s) queued</div>`;
+                    }
 
                     newWListHtml += `
                         <div class="task-row">
-                            <div style="flex: 1; padding-right: 15px;">
-                                <div style="font-weight: 700; color: #fff; font-size: 14px; word-break: break-word;">📡 ${w.source}</div>
-                                <div style="font-size: 11px; color: var(--accent); margin-top: 4px;">Destination: ${w.dest}</div>
+                            <div style="flex: 1; min-width: 0; padding-right: 15px;">
+                                <div style="font-weight: 700; color: #fff; font-size: 14px; word-break: break-word;">📡 ${_escHtml(w.source)}</div>
+                                <div style="font-size: 11px; color: var(--accent); margin-top: 4px;">Destination: ${_escHtml(w.dest)}</div>
                                 ${clientsRow}
                                 ${buildSettingsBadges(w)}
+                                ${liveBlock}
                                 <div style="display: flex; gap: 12px; margin-top: 8px; font-size: 11px; font-weight: 700; color: var(--subtext);">
                                     <span style="color: #38bdf8;">📡 Detected: ${w.detected}</span>
                                     <span style="color: #10b981;">✅ Forwarded: ${w.success}</span>
@@ -7214,7 +7313,7 @@
                                     <span style="color: #ef4444;">❌ Failed: ${w.failed || 0}</span>
                                 </div>
                             </div>
-                            <button class="task-kill" onclick="cancelWatcher('${w.id}')">REMOVE</button>
+                            <button class="task-kill" onclick="cancelWatcher('${_escHtml(w.id)}')">REMOVE</button>
                         </div>
                     `;
                 });
@@ -7223,6 +7322,10 @@
                     wList.innerHTML = newWListHtml;
                 }
             } catch(e) {}
+            finally {
+                _statsInFlight = false;
+                _scheduleStatsPoll(hasActiveWork);
+            }
         }
 
         async function tgSendCode() {
