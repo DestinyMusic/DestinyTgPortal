@@ -11,6 +11,10 @@ try {
   console.error("[aes_ige] SIMD WASM init failed, falling back to JS:", err);
 }
 
+export function getCryptoStatus(): { wasmReady: boolean; simd: boolean } {
+  return { wasmReady, simd: Boolean(SIMD_AVAILABLE) };
+}
+
 // Fast zero-allocation 32-bit T-table AES-256-IGE for MTProto 2.0
 
 const SBOX = new Uint8Array([
