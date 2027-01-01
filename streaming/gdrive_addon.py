@@ -1415,53 +1415,92 @@ async def gdrive_build_stream_entries(
     acc_lbl = acc.get("label") or "GDrive"
     loc_path = str(item.get("gdrive_folder_path") or "").strip()
     loc_line = f"📂 {loc_path}\n" if loc_path else ""
-    if has_virtual and fallback_url:
-        v_desc = f"📀 Google Drive Unwrapped ({acc_lbl})\n{loc_line}{desc}"
-        return [{
-            "name": f"📀 {s_name}",
-            "title": v_desc,
-            "description": v_desc,
-            "url": fallback_url,
-            "behaviorHints": {
-                "bingeGroup": f"gdrive-unwrap-{base_id}-{res}",
-                "filename": fname,
-                "videoSize": sz_bytes,
-                "notWebReady": True,
-            },
-        }]
-
-    drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
-    use_proxy = acc.get("proxied_playback")
-    if use_proxy is None:
-        use_proxy = bool(gd_cfg.get("proxied_playback", False))
-
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
-    worker_ready = bool(wp is not None and getattr(wp, "_cfg", {}).get("enabled", True))
-    worker_only_mode = bool(
-        worker_ready
-        and getattr(wp, "get_stream_mode", lambda: getattr(wp, "_cfg", {}).get("stream_mode", "both"))() == "worker_only"
-    )
 
-    out = []
-
-    # 1. Universal CF Edge stream (0% VPS BW, fresh OAuth token on every play/resume, zero proxyHeaders needed)
-    if worker_ready:
-        cf_entry_url = f"{fallback_url}?cf=1" if fallback_url else None
-        if not cf_entry_url:
+    if has_virtual:
+        # Offload contiguous GDrive .iso / STORED .zip / .001 splits to CF Worker /vmap (0% VPS BW)
+        if (
+            wp is not None
+            and not item.get("iso_slices")
+            and int(item.get("zip_method") or 0) == 0
+            and int(item.get("zip_outer_method") or 0) == 0
+        ):
+            raw_tot = int(item.get("gdrive_raw_size") or (int(item.get("zip_data_offset") or 0) + sz_bytes))
+            raw_parts = item.get("gdrive_parts") or [{"file_id": item["gdrive_file_id"], "size": raw_tot}]
+            vparts = [
+                {
+                    "u": GDRIVE_STREAM_URL.format(file_id=p["file_id"]),
+                    "l": int(p.get("size") or 0),
+                    "h": {"Authorization": f"Bearer {access_token}"},
+                }
+                for p in raw_parts
+            ]
             try:
-                cf_entry_url = wp.build_http_stream_url(
-                    target_url=drive_url,
-                    headers={"Authorization": f"Bearer {access_token}"},
+                cf_vmap = wp.build_virtual_stream_url(
+                    parts=vparts,
+                    total_size=sz_bytes,
+                    inner_offset=int(item.get("zip_data_offset") or 0),
                     filename=fname,
                     mime=item.get("mimeType") or "video/x-matroska",
-                    file_size=sz_bytes,
+                    compression_method=0,
                     feature="stremio",
                     ttl=3300,
                     count_dispatch=False,
                 )
             except Exception:
-                cf_entry_url = None
-        if cf_entry_url:
+                cf_vmap = None
+            if cf_vmap:
+                v_desc = f"⚡ Google Drive CF Unwrapped ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
+                return [{
+                    "name": f"⚡📀 {s_name}",
+                    "title": v_desc,
+                    "description": v_desc,
+                    "url": cf_vmap,
+                    "behaviorHints": {
+                        "bingeGroup": f"gdrive-cf-unwrap-{base_id}-{res}",
+                        "filename": fname,
+                        "videoSize": sz_bytes,
+                        "notWebReady": True,
+                    },
+                }]
+
+        if fallback_url:
+            v_desc = f"📀 Google Drive Unwrapped ({acc_lbl})\n{loc_line}{desc}"
+            return [{
+                "name": f"📀 {s_name}",
+                "title": v_desc,
+                "description": v_desc,
+                "url": fallback_url,
+                "behaviorHints": {
+                    "bingeGroup": f"gdrive-unwrap-{base_id}-{res}",
+                    "filename": fname,
+                    "videoSize": sz_bytes,
+                    "notWebReady": True,
+                },
+            }]
+        return []
+
+    drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
+    out = []
+
+    # 1. Worker Pool ON -> CF Edge stream (0% VPS BW; verified worker availability via cf_probe)
+    if wp is not None:
+        cf_probe = None
+        try:
+            cf_probe = wp.build_http_stream_url(
+                target_url=drive_url,
+                headers={"Authorization": f"Bearer {access_token}"},
+                filename=fname,
+                mime=item.get("mimeType") or "video/x-matroska",
+                file_size=sz_bytes,
+                feature="stremio",
+                ttl=3300,
+                count_dispatch=False,
+            )
+        except Exception:
+            cf_probe = None
+        if cf_probe:
+            cf_entry_url = f"{fallback_url}?cf=1" if fallback_url else cf_probe
             p_desc = f"⚡ Google Drive CF Edge ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
             out.append({
                 "name": f"⚡ {s_name}",
