@@ -112,10 +112,10 @@ _TG_SESS_TIMEOUT_STREAK = {}   # id(sess) -> consecutive timeout count
 
 
 def _tg_sockets_per_dc() -> int:
-    return max(1, int(os.environ.get("TG_SOCKETS_PER_DC", "2") or 2))
+    return max(1, int(os.environ.get("TG_SOCKETS_PER_DC", "4") or 4))
 
 def _tg_per_socket() -> int:
-    return max(1, int(os.environ.get("TG_PER_SOCKET", "2") or 2))
+    return max(1, int(os.environ.get("TG_PER_SOCKET", "3") or 3))
 
 
 def _tg_sess_sem(sess) -> asyncio.Semaphore:
@@ -572,9 +572,43 @@ async def _wzgram_stream_generator(
         return
 
     n_bots = len(working_pool)
-    per_bot_cap = max(1, int(os.environ.get("TG_MAX_WZ_PER_BOT", "2") or 2))
+    env_wz_cap = max(1, int(os.environ.get("TG_MAX_WZ_PER_BOT", "3") or 3))
+    per_bot_cap = max(4, env_wz_cap) if n_bots == 1 else env_wz_cap
     access_err_tokens = ("CHANNEL_PRIVATE", "CHANNEL_INVALID", "PEER_ID_INVALID", "USER_NOT_PARTICIPANT")
     idle_timeout = max(20.0, float(os.environ.get("STREAM_IDLE_TIMEOUT", "60") or 60))
+
+    def _cache_msg_dc(client_id: int, target_mid: int, msg_obj) -> int | None:
+        key = (client_id, chat_id, int(target_mid))
+        hit = _TG_FILE_LOC_CACHE.get(key)
+        if hit is not None:
+            return hit[0]
+        media_obj = (
+            getattr(msg_obj, "document", None)
+            or getattr(msg_obj, "video", None)
+            or getattr(msg_obj, "audio", None)
+            or getattr(msg_obj, "voice", None)
+            or getattr(msg_obj, "animation", None)
+        )
+        fid_str = getattr(media_obj, "file_id", None) if media_obj else None
+        if not fid_str:
+            return None
+        try:
+            decoded = _TgFileId.decode(fid_str)
+            if not decoded:
+                return None
+            loc = _tg_raw.types.InputDocumentFileLocation(
+                id=decoded.media_id,
+                access_hash=decoded.access_hash,
+                file_reference=decoded.file_reference,
+                thumb_size=decoded.thumbnail_size or "",
+            )
+            dc_val = int(decoded.dc_id)
+            _TG_FILE_LOC_CACHE[key] = (dc_val, loc)
+            if len(_TG_FILE_LOC_CACHE) > _TG_FILE_LOC_CACHE_MAX:
+                _TG_FILE_LOC_CACHE.pop(next(iter(_TG_FILE_LOC_CACHE)), None)
+            return dc_val
+        except Exception:
+            return None
 
     def _pick_wz_bot(tried_set, target_msg_id):
         now = time.monotonic()
@@ -586,6 +620,11 @@ async def _wzgram_stream_generator(
             if cached_loc is not None:
                 target_dc = cached_loc[0]
                 break
+            cached_m = CLIENT_MSG_CACHE.get((id(c), chat_id, int(target_msg_id)))
+            if cached_m is not None:
+                target_dc = _cache_msg_dc(id(c), target_msg_id, cached_m)
+                if target_dc is not None:
+                    break
         candidates = [i for i in range(n_bots) if i not in tried_set] or list(range(n_bots))
 
         ul_loads = globals().get("_HYPER_WORK_LOADS") or {}
@@ -641,6 +680,7 @@ async def _wzgram_stream_generator(
                         get_client_msg(client, chat_id, part_msg_id, force_refresh=force_ref),
                         timeout=20.0,
                     )
+                    _cache_msg_dc(cid, part_msg_id, msg)
                     force_ref = False
                     chunk_offset = cur_off // _TG_WZ_CHUNK
                     skip_head = cur_off % _TG_WZ_CHUNK
@@ -1114,30 +1154,48 @@ async def _api_tg_stream_handler(request):
             match = re.search(r'\.(\d{2,3})$', filename)
             if match and int(match.group(1)) == 1:
                 base_stem = filename[:match.start()]
-                expected_part = 1
-                current_id = msg_id
-                while True:
+                first_sz = int(getattr(media, "file_size", 0) or 0)
+                if first_sz > 0:
+                    parts_map.append({"msg_id": msg_id, "start": 0, "end": first_sz, "size": first_sz})
+                    global_offset = first_sz
+                expected_part = 2
+                cursor_id = msg_id + 1
+                while len(parts_map) < 100:
+                    batch_ids = list(range(cursor_id, cursor_id + 16))
                     try:
-                        m = await get_client_msg(primary_client, chat_id, current_id)
-                        doc = m.document or m.video
-                        if not doc:
-                            break
-                        psz = int(doc.file_size or 0)
-                        if psz > 0:
-                            parts_map.append({"msg_id": m.id, "start": global_offset, "end": global_offset + psz, "size": psz})
-                            global_offset += psz
-                        current_id += 1
-                        expected_part += 1
-                        next_m = await get_client_msg(primary_client, chat_id, current_id)
-                        next_doc = next_m.document or next_m.video
-                        if not next_doc:
-                            break
-                        next_fn = str(next_doc.file_name or "").lower()
-                        nm = re.search(r'\.(\d{2,3})$', next_fn)
-                        if not nm or next_fn[:nm.start()] != base_stem or int(nm.group(1)) != expected_part:
-                            break
+                        fetched = await asyncio.wait_for(
+                            primary_client.get_messages(chat_id, batch_ids),
+                            timeout=15.0,
+                        )
                     except Exception:
                         break
+                    if not isinstance(fetched, list):
+                        fetched = [fetched]
+                    by_id = {
+                        int(fm.id): fm
+                        for fm in fetched
+                        if fm is not None and not getattr(fm, "empty", True) and getattr(fm, "id", None)
+                    }
+                    stopped = False
+                    for mid_c in batch_ids:
+                        nm_msg = by_id.get(mid_c)
+                        ndoc = (nm_msg.document or nm_msg.video or nm_msg.audio) if nm_msg else None
+                        if not ndoc:
+                            stopped = True
+                            break
+                        next_fn = str(getattr(ndoc, "file_name", "") or "").lower()
+                        nm = re.search(r'\.(\d{2,3})$', next_fn)
+                        psz = int(getattr(ndoc, "file_size", 0) or 0)
+                        if not nm or next_fn[:nm.start()] != base_stem or int(nm.group(1)) != expected_part or psz <= 0:
+                            stopped = True
+                            break
+                        CLIENT_MSG_CACHE[(id(primary_client), chat_id, mid_c)] = nm_msg
+                        parts_map.append({"msg_id": mid_c, "start": global_offset, "end": global_offset + psz, "size": psz})
+                        global_offset += psz
+                        expected_part += 1
+                    if stopped:
+                        break
+                    cursor_id += 16
             else:
                 part_size = int(getattr(media, "file_size", 0) or 0)
                 if part_size <= 0:
@@ -1281,7 +1339,24 @@ async def _api_tg_stream_handler(request):
             if wp is not None:
                 try:
                     anchor_mid = int(parts_map[0]["msg_id"]) if parts_map else int(msg_id)
-                    feat_order = ("music", "stremio") if str(mime_type or "").startswith("audio/") else ("stremio", "direct_stream")
+                    _audio_exts = globals().get("MUSIC_AUDIO_EXTS") or {
+                        "flac", "alac", "wav", "aiff", "aif", "dsf", "dff", "wv", "ape",
+                        "m4a", "m4b", "mp3", "aac", "ogg", "oga", "opus", "wma", "mka",
+                        "ac3", "eac3", "ec3", "ac4", "dts", "dtshd", "thd", "mlp",
+                    }
+                    _fn_low = str(filename or "").lower()
+                    _fn_clean = re.sub(r"\.\d{2,3}$", "", _fn_low)
+                    _fn_ext = _fn_clean.rsplit(".", 1)[-1] if "." in _fn_clean else ""
+                    is_audio_stream = str(mime_type or "").startswith("audio/") or (_fn_ext in _audio_exts)
+                    feat_order = ("music", "stremio") if is_audio_stream else ("stremio", "direct_stream")
+                    file_dc = None
+                    try:
+                        if getattr(media, "file_id", None):
+                            _dec = _TgFileId.decode(media.file_id)
+                            if _dec and 1 <= int(_dec.dc_id) <= 5:
+                                file_dc = int(_dec.dc_id)
+                    except Exception:
+                        file_dc = None
                     worker_url = None
                     for feat in feat_order:
                         worker_url = wp.build_tg_stream_url(
@@ -1296,6 +1371,7 @@ async def _api_tg_stream_handler(request):
                             inner_offset=virtual_data_offset,
                             compression_method=zip_method,
                             comp_size=zip_comp_size,
+                            dc_id=file_dc,
                         )
                         if worker_url:
                             break
@@ -1470,53 +1546,62 @@ async def _api_subtitles_handler(request):
             "-of", "json",
             actual_url
         ]
-            
-        try:
-            proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            stdout, _ = await proc.communicate()
-            import json
-            
+        async with SUBTITLE_LOCKS[cache_key]:
+            cached = SUBTITLE_CACHE.get(cache_key)
+            if cached and cached[1] > time.time():
+                body = cached[0]
+                return web.Response(body=body, status=200, headers={
+                    "Content-Type": "text/vtt; charset=utf-8",
+                    "Content-Length": str(len(body)),
+                    "Access-Control-Allow-Origin": "*",
+                    "Cache-Control": "public, max-age=3600",
+                })
             try:
-                data = json.loads(stdout.decode('utf-8', errors='ignore') or '{}')
-            except Exception:
-                data = {}
-                
-            raw_text = ""
-            
-            # Combine format tags (Container) and stream tags (Audio Track)
-            tags = data.get("format", {}).get("tags", {})
-            for stream in data.get("streams", []):
-                tags.update(stream.get("tags", {}))
-                
-            # Scan all keys to find standard and non-standard Lyrics identifiers
-            for key, val in tags.items():
-                k_upper = key.upper()
-                if "LYRIC" in k_upper or k_upper in ["SYLT", "USLT", "UNSYNCEDLYRICS"]:
-                    raw_text += str(val) + "\n"
-            
-            # Decode literal string newlines correctly
-            raw_text = raw_text.replace('\\r\\n', '\n').replace('\\n', '\n')
-            body = raw_text.encode('utf-8')
-            
-            if not body.strip():
-                return web.Response(status=404, text="No lyrics found")
-                
-            SUBTITLE_CACHE[cache_key] = (bytes(body), time.time() + SUBTITLE_CACHE_TTL)
-            sub_cap = 32 if globals().get("DESTINY_RAM_TIER") == "low" else 128
-            while len(SUBTITLE_CACHE) > sub_cap:
-                oldest = min(SUBTITLE_CACHE.items(), key=lambda kv: kv[1][1])[0]
-                SUBTITLE_CACHE.pop(oldest, None)
-            return web.Response(body=body, status=200, headers={
-                "Content-Type": "text/vtt; charset=utf-8",
-                "Content-Length": str(len(body)),
-                "Access-Control-Allow-Origin": "*",
-                "Cache-Control": "public, max-age=3600",
-            })
-        except Exception as exc:
-            return web.Response(status=502, text=str(exc))
+                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+                stdout, _ = await proc.communicate()
+                import json
+
+                try:
+                    data = json.loads(stdout.decode('utf-8', errors='ignore') or '{}')
+                except Exception:
+                    data = {}
+
+                raw_text = ""
+
+                # Combine format tags (Container) and stream tags (Audio Track)
+                tags = data.get("format", {}).get("tags", {})
+                for stream in data.get("streams", []):
+                    tags.update(stream.get("tags", {}))
+
+                # Scan all keys to find standard and non-standard Lyrics identifiers
+                for key, val in tags.items():
+                    k_upper = key.upper()
+                    if "LYRIC" in k_upper or k_upper in ["SYLT", "USLT", "UNSYNCEDLYRICS"]:
+                        raw_text += str(val) + "\n"
+
+                # Decode literal string newlines correctly
+                raw_text = raw_text.replace('\\r\\n', '\n').replace('\\n', '\n')
+                body = raw_text.encode('utf-8')
+
+                if not body.strip():
+                    return web.Response(status=404, text="No lyrics found")
+
+                SUBTITLE_CACHE[cache_key] = (bytes(body), time.time() + SUBTITLE_CACHE_TTL)
+                sub_cap = 32 if globals().get("DESTINY_RAM_TIER") == "low" else 128
+                while len(SUBTITLE_CACHE) > sub_cap:
+                    oldest = min(SUBTITLE_CACHE.items(), key=lambda kv: kv[1][1])[0]
+                    SUBTITLE_CACHE.pop(oldest, None)
+                return web.Response(body=body, status=200, headers={
+                    "Content-Type": "text/vtt; charset=utf-8",
+                    "Content-Length": str(len(body)),
+                    "Access-Control-Allow-Origin": "*",
+                    "Cache-Control": "public, max-age=3600",
+                })
+            except Exception as exc:
+                return web.Response(status=502, text=str(exc))
 
     import sys
-    
+
     # 🟢 FIX 1: Set 15MB probesize so files with 40+ tracks (like your 44-stream MKV) are completely indexed
     start_time = request.query.get("start", None)
 
@@ -1561,6 +1646,23 @@ async def _api_subtitles_handler(request):
             except Exception:
                 pass
 
+    should_cache = not bool(start_time)
+    lock_acquired = False
+    if should_cache:
+        await SUBTITLE_LOCKS[cache_key].acquire()
+        lock_acquired = True
+        cached = SUBTITLE_CACHE.get(cache_key)
+        if cached and cached[1] > time.time():
+            SUBTITLE_LOCKS[cache_key].release()
+            lock_acquired = False
+            body = cached[0]
+            return web.Response(body=body, status=200, headers={
+                "Content-Type": "text/vtt; charset=utf-8",
+                "Content-Length": str(len(body)),
+                "Access-Control-Allow-Origin": "*",
+                "Cache-Control": "public, max-age=3600",
+            })
+
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -1580,7 +1682,6 @@ async def _api_subtitles_handler(request):
         await response.prepare(request)
 
         buffer = bytearray()
-        should_cache = not bool(start_time)
         
         try:
             # Feed the Javascript frontend chunks instantly as FFmpeg parses them
