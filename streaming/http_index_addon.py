@@ -1668,16 +1668,20 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
         # 1. Try Cloudflare Worker /http edge first (0% VPS bandwidth)
         wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
         if wp is not None:
-            cf_u = wp.build_http_stream_url(
-                target_url=entry["url"],
-                headers=_hi_http_headers(entry["url"], source=src),
-                filename=fname,
-                mime=mime_t,
-                file_size=sz_bytes,
-                feature="direct_stream",
-                ttl=43200,
-                count_dispatch=False,
-            )
+            cf_u = None
+            for _feat in ("stremio", "direct_stream"):
+                cf_u = wp.build_http_stream_url(
+                    target_url=entry["url"],
+                    headers=_hi_http_headers(entry["url"], source=src),
+                    filename=fname,
+                    mime=mime_t,
+                    file_size=sz_bytes,
+                    feature=_feat,
+                    ttl=43200,
+                    count_dispatch=False,
+                )
+                if cf_u:
+                    break
             if cf_u:
                 card_desc = f"⚡ {src_name} CF Edge Auth • 0 Server BW\n{loc_line}{desc}"
                 return {
@@ -1760,15 +1764,19 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
         wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
         if wp is not None:
             ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else "mkv"
-            cf_u = wp.build_http_stream_url(
-                target_url=final_url,
-                filename=fname,
-                mime=VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
-                file_size=sz_bytes,
-                feature="direct_stream",
-                ttl=43200,
-                count_dispatch=False,
-            )
+            cf_u = None
+            for _feat in ("stremio", "direct_stream"):
+                cf_u = wp.build_http_stream_url(
+                    target_url=final_url,
+                    filename=fname,
+                    mime=VIDEO_EXT_TO_MIME.get(ext, "video/x-matroska"),
+                    file_size=sz_bytes,
+                    feature=_feat,
+                    ttl=43200,
+                    count_dispatch=False,
+                )
+                if cf_u:
+                    break
             if cf_u:
                 final_url = cf_u
                 is_cf = True
