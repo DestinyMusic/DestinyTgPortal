@@ -6791,6 +6791,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
 
         raw_cid = (request.query.get("cid") or "").strip()
         raw_mids = (request.query.get("mids") or "").strip()
+        raw_slot = (request.query.get("slot") or "").strip()
         force = request.query.get("force") == "1"
         excluded = {x.strip() for x in (request.query.get("exclude") or "").split(",") if x.strip()}
 
@@ -6817,9 +6818,9 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         for uc in list(USER_CLIENTS.values()):
             _add_client(uc)
 
-        # Deterministic rotation by first msg_id so multiple files spread across bots
+        # Bind each Cloudflare DO slot to its own distinct bot token for parallel 1DM+/Stremio pulls
         if len(candidates) > 1:
-            rot = mids[0] % len(candidates)
+            rot = (int(raw_slot) if raw_slot.isdigit() else mids[0]) % len(candidates)
             candidates = candidates[rot:] + candidates[:rot]
 
         last_err = "No connected Telegram clients available"
