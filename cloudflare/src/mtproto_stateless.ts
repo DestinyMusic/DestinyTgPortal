@@ -350,7 +350,7 @@ class FramedTcpReader {
 }
 
 export interface WarmSocketPool {
-  borrow(dc: number, botId: string, apiId: number, authKey: Uint8Array): Promise<DcSession>;
+  borrow(dc: number, botId: string, apiId: number, authKey: Uint8Array, ipIdx?: number): Promise<DcSession>;
   release(sess: DcSession): void;
 }
 
@@ -737,13 +737,13 @@ export async function* streamTelegramStateless(
     }
   };
 
-  const acquireSession = async (dc: number): Promise<DcSession> => {
+  const acquireSession = async (dc: number, ipIdx = 0): Promise<DcSession> => {
     const keyB64 = bundle.dcKeys[String(dc)];
     if (!keyB64) throw new Error(`Missing MTProto auth_key for DC ${dc}`);
     if (warmPool) {
-      return await warmPool.borrow(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
+      return await warmPool.borrow(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64), ipIdx);
     }
-    return await openFreshSession(dc);
+    return await openFreshSession(dc, 443, ipIdx);
   };
 
   for (const seg of segments) {
@@ -786,7 +786,7 @@ export async function* streamTelegramStateless(
     }
 
     const workerCount = Math.max(1, Math.min(maxSockets, jobs.length));
-    const MAX_AHEAD = Math.max(4, Math.min(10, workerCount * 2));
+    const MAX_AHEAD = Math.max(6, Math.min(20, workerCount * 4));
 
     const segAbort = new AbortController();
     const activeSockets = new Set<DcSession>();
@@ -864,7 +864,7 @@ export async function* streamTelegramStateless(
 
       try {
         if (workerIdx > 0) {
-          await sleepAbortable(workerIdx * 30, segAbort.signal);
+          await sleepAbortable(workerIdx * 15, segAbort.signal);
         }
 
         while (!fatalErr && !segAbort.signal.aborted) {
@@ -872,7 +872,7 @@ export async function* streamTelegramStateless(
             if (nextJob >= eofIdx && retryQueue.length === 0) break;
             try {
               sess = tcpRetries === 0
-                ? await acquireSession(part.dc)
+                ? await acquireSession(part.dc, workerIdx)
                 : await openFreshSession(part.dc, PORTS[tcpRetries % PORTS.length], workerIdx + tcpRetries);
               if (segAbort.signal.aborted || fatalErr) break;
               activeSockets.add(sess);
@@ -886,7 +886,7 @@ export async function* streamTelegramStateless(
             }
           }
 
-          const pipeCap = sess.hasSalt() ? 2 : 1;
+          const pipeCap = sess.hasSalt() ? 4 : 1;
           let sendFailed = false;
           while (localInflight.length < pipeCap && !fatalErr && !segAbort.signal.aborted) {
             const jobIdx = takeJob();
