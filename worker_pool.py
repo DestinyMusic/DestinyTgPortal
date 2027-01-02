@@ -509,11 +509,17 @@ class WorkerPoolManager:
             return bots
         cursor = self._db.col.find({"$or": [
             {"stream_tokens": {"$exists": True, "$ne": []}},
+            {"music_tokens": {"$exists": True, "$ne": []}},
             {"bot_tokens": {"$exists": True, "$ne": []}},
         ]})
         collected = []
         async for doc in cursor:
-            collected.extend(doc.get("stream_tokens") or doc.get("bot_tokens") or [])
+            s_toks = doc.get("stream_tokens") or []
+            m_toks = doc.get("music_tokens") or []
+            collected.extend(s_toks)
+            collected.extend(m_toks)
+            if not s_toks and not m_toks:
+                collected.extend(doc.get("bot_tokens") or [])
         return _clean_bot_tokens(collected)
 
     async def sync_workers(self, worker_id: Optional[str] = None) -> tuple[int, list[str], dict]:
