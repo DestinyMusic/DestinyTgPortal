@@ -13,7 +13,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from urllib.parse import urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 import aiohttp
 
@@ -857,6 +857,9 @@ class WorkerPoolManager:
             payload["m"] = str(mime)[:80]
 
         tok = sign_worker_token(payload, w["signing_secret"])
+        safe_name = re.sub(r"[\r\n/\\]+", "_", str(filename or "")).strip()[:140]
+        if safe_name:
+            return f"{w['url']}/tg/{quote(safe_name, safe='._-')}?{urlencode({'t': tok})}"
         return f"{w['url']}/tg?{urlencode({'t': tok})}"
 
     # ------------------------------------------------------------------
