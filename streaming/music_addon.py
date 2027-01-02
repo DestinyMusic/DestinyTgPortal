@@ -21,7 +21,7 @@ import zlib
 from collections import OrderedDict
 from contextlib import aclosing
 from datetime import datetime
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlparse
 
 from aiohttp import web
 from mutagen import File as MutagenFile
@@ -285,8 +285,11 @@ def _music_art_key(track: dict) -> str:
         return ""
     if track.get("zip_cover_offset") is not None and int(track.get("zip_cover_size") or 0) > 0:
         return f"z_{str(track['chat_id']).replace('-', 'n')}_{int(track['msg_id'])}_{int(track['zip_cover_offset'])}"
+    alb = str(track.get("album") or "").strip()
+    if alb and alb.lower() not in ("singles", "unknown", "unknown album"):
+        alb_h = hashlib.md5(f"{track.get('chat_id') or 0}:{alb.lower()}".encode("utf-8")).hexdigest()[:16]
+        return f"a_{str(track.get('chat_id') or 0).replace('-', 'n')}_{alb_h}"
     return f"t_{re.sub(r'[^A-Za-z0-9_-]', '_', str(track.get('id') or ''))[:64]}"
-
 
 def _music_art_detect_ext_mime(raw_b: bytes):
     if raw_b[:8] == b"\x89PNG\r\n\x1a\n":
@@ -4670,11 +4673,18 @@ def _music_check_subsonic_auth(request, params=None) -> bool:
 
 
 def _music_root_url(request):
+    fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if fwd_host:
+        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        w_hosts = {urlparse(str(w.get("url") or "")).netloc.lower() for w in ((getattr(wp, "_cfg", None) or {}).get("workers") or [])}
+        if fwd_host.lower() in w_hosts or fwd_host.lower().endswith(".workers.dev"):
+            proto = request.headers.get("X-Forwarded-Proto", "https").split(",")[0].strip() or "https"
+            return f"{proto}://{fwd_host}/music"
     cfg = MUSIC_STATE.get("config") or {}
     pub = (cfg.get("public_url") or os.environ.get("MUSIC_PUBLIC_URL") or "").strip().rstrip("/")
     if not pub:
         proto = request.headers.get("X-Forwarded-Proto", request.scheme or "http").split(",")[0].strip()
-        host = request.headers.get("X-Forwarded-Host") or request.host
+        host = fwd_host or request.host
         pub = f"{proto}://{host}"
     return f"{pub}/music"
 
@@ -4957,7 +4967,7 @@ async def _music_ensure_artwork_file(tid: str):
                     return await _read_raw_range(t_parts, zip_offset + off, want)
 
                 try:
-                    head_len = min(1048576, total_size)
+                    head_len = min(262144, total_size)
                     head = await _read_track_slice(0, head_len)
 
                     # 2a. FLAC native PICTURE block (handles multi-MB 3000x3000 PNGs cleanly)
@@ -4995,7 +5005,7 @@ async def _music_ensure_artwork_file(tid: str):
                                 if len(cand) == sz_i:
                                     raw_img = cand
                         elif total_size > head_len and b"moov" not in head:
-                            tail_len = min(1572864, total_size)
+                            tail_len = min(524288, total_size)
                             tail_off = total_size - tail_len
                             tail_b = await _read_track_slice(tail_off, tail_len)
                             cloc2 = _music_parse_mp4_covr_loc(tail_b, base_offset=tail_off)
@@ -5024,7 +5034,7 @@ async def _music_ensure_artwork_file(tid: str):
                     else:
                         raw_img = (await asyncio.to_thread(_music_parse_ogg_ape_pic_sync, head, fname)) or b""
                         if not raw_img and total_size > head_len and ext in ("wav", "aiff", "aif", "wv", "ape", "mpc"):
-                            t_len = min(1048576, total_size)
+                            t_len = min(262144, total_size)
                             t_buf = await _read_track_slice(total_size - t_len, t_len)
                             ires = await asyncio.to_thread(_music_parse_id3_pic_sync, t_buf)
                             if ires and ires.get("data"):
@@ -5071,6 +5081,33 @@ def _music_art_file_response(request, art_path: str, art_mime: str, etag: str):
         return web.Response(status=200, headers=hdrs)
     return web.FileResponse(art_path, headers=hdrs)
 
+async def _music_zip_cover_worker_url(tid: str):
+    if not _tenant_allows_shared_workers():
+        return None
+    tr_cov = await asyncio.to_thread(_music_store().get_music_track, str(tid))
+    if (
+        not tr_cov
+        or tr_cov.get("zip_cover_offset") is None
+        or int(tr_cov.get("zip_cover_size") or 0) <= 0
+        or int(tr_cov.get("zip_cover_method") or 0) != 0
+    ):
+        return None
+    wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+    if wp is None:
+        return None
+    return wp.build_tg_stream_url(
+        chat_id=int(tr_cov["chat_id"]),
+        message_id=int(tr_cov["msg_id"]),
+        file_size=int(tr_cov["zip_cover_size"]),
+        filename=f"cover_{tid}.jpg",
+        mime=tr_cov.get("zip_cover_mime") or "image/jpeg",
+        feature="music",
+        ttl=172800,
+        count_dispatch=False,
+        parts=tr_cov.get("zip_parts"),
+        inner_offset=int(tr_cov["zip_cover_offset"]),
+        compression_method=0,
+    )
 
 async def _music_artwork_handler(request):
     if not _music_check_secret(request):
@@ -5079,6 +5116,35 @@ async def _music_artwork_handler(request):
     etag = f'"{tid}-art-raw"'
     if request.headers.get("If-None-Match") == etag:
         return web.Response(status=304, headers=_music_cors_headers({"Cache-Control": "public, max-age=604800, immutable", "ETag": etag}))
+    if request.query.get("no_worker") != "1":
+        tr_cov = await asyncio.to_thread(_music_store().get_music_track, tid)
+        if (
+            tr_cov
+            and tr_cov.get("zip_cover_offset") is not None
+            and int(tr_cov.get("zip_cover_size") or 0) > 0
+            and int(tr_cov.get("zip_cover_method") or 0) == 0
+            and _tenant_allows_shared_workers()
+        ):
+            wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+            if wp is not None:
+                cov_url = wp.build_tg_stream_url(
+                    chat_id=int(tr_cov["chat_id"]),
+                    message_id=int(tr_cov["msg_id"]),
+                    file_size=int(tr_cov["zip_cover_size"]),
+                    filename=f"cover_{tid}.jpg",
+                    mime=tr_cov.get("zip_cover_mime") or "image/jpeg",
+                    feature="music",
+                    ttl=172800,
+                    count_dispatch=False,
+                    parts=tr_cov.get("zip_parts"),
+                    inner_offset=int(tr_cov["zip_cover_offset"]),
+                    compression_method=0,
+                )
+                if cov_url:
+                    return web.Response(
+                        status=302,
+                        headers=_music_cors_headers({"Location": cov_url, "Cache-Control": "public, max-age=86400"}),
+                    )
     try:
         art_path, art_mime = await _music_ensure_artwork_file(tid)
         if not art_path:
@@ -5170,7 +5236,16 @@ async def _music_stream_audio(track_id, request):
     if request.method == "HEAD":
         return web.Response(status=206 if is_range else 200, headers=resp_headers)
 
-    # 1. Instant RAM cache hits FIRST (avoids cold Worker handshakes on tag/tail probes)
+    # 1. Offload ALL Telegram audio (including tag/tail probes, splits, STORED & DEFLATE ZIPs) to Cloudflare Edge FIRST (0% VPS BW)
+    if request.query.get("no_worker") != "1":
+        worker_url = _music_direct_worker_url(track, count_dispatch=(not is_range or start == 0))
+        if worker_url:
+            return web.Response(
+                status=302,
+                headers=_music_cors_headers({"Location": worker_url, "Cache-Control": "no-store"}),
+            )
+
+    # 2. VPS RAM cache hits (used ONLY when Cloudflare Worker Pool is OFF or ?no_worker=1)
     tag_buf = MUSIC_TAG_SLICE_CACHE.get(tid)
     if tag_buf and start + bytes_needed <= len(tag_buf):
         return web.Response(status=206 if is_range else 200, body=tag_buf[start:start + bytes_needed], headers=resp_headers)
@@ -5185,15 +5260,6 @@ async def _music_stream_audio(track_id, request):
     preamble = MUSIC_FAST_START_CACHE.get(tid)
     if preamble and start < len(preamble) and (start + bytes_needed) <= len(preamble):
         return web.Response(status=206 if is_range else 200, body=preamble[start:start + bytes_needed], headers=resp_headers)
-
-    # 2. Offload Telegram audio (single, .001 splits, STORED & DEFLATE .zip/.zip.001) to Cloudflare MTProto
-    if request.query.get("no_worker") != "1":
-        worker_url = _music_direct_worker_url(track, count_dispatch=(not is_range or start == 0))
-        if worker_url:
-            return web.Response(
-                status=302,
-                headers=_music_cors_headers({"Location": worker_url, "Cache-Control": "no-store"}),
-            )
 
     # Only cancel background prewarm when the real playback stream takes over the front of the file
     if start < MUSIC_FAST_START_BYTES and bytes_needed > MUSIC_TAG_SLICE_BYTES:
@@ -5496,6 +5562,10 @@ async def _music_webdav_handler(request):
             art_etag = f'"{eff_cov}-art-raw"'
             if request.headers.get("If-None-Match") == art_etag:
                 return web.Response(status=304, headers=_music_cors_headers({"Cache-Control": "public, max-age=604800, immutable", "ETag": art_etag}))
+            if method == "GET" and request.query.get("no_worker") != "1":
+                cov_u = await _music_zip_cover_worker_url(eff_cov)
+                if cov_u:
+                    return web.Response(status=302, headers=_music_cors_headers({"Location": cov_u, "Cache-Control": "public, max-age=86400"}))
             art_path, art_mime = await _music_ensure_artwork_file(eff_cov)
             if not art_path:
                 return web.Response(status=404, text="No artwork", headers=_music_cors_headers())
@@ -5695,6 +5765,10 @@ async def _music_subsonic_handler(request):
             art_etag = f'"{tid}-art-raw"'
             if request.headers.get("If-None-Match") == art_etag:
                 return web.Response(status=304, headers=_music_cors_headers({"Cache-Control": "public, max-age=604800, immutable", "ETag": art_etag}))
+            if request.method.upper() == "GET" and request.query.get("no_worker") != "1":
+                cov_u = await _music_zip_cover_worker_url(tid)
+                if cov_u:
+                    return web.Response(status=302, headers=_music_cors_headers({"Location": cov_u, "Cache-Control": "public, max-age=86400"}))
             try:
                 art_path, art_mime = await _music_ensure_artwork_file(tid)
                 if art_path:
