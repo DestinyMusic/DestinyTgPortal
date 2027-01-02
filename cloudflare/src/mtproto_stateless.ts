@@ -18,12 +18,12 @@ export interface ResolvedMediaBundle {
   parts: Record<string, ResolvedPart>; // msg_id -> ResolvedPart
 }
 
-const DC_IPS: Record<number, string> = {
-  1: "149.154.175.53",
-  2: "149.154.167.51",
-  3: "149.154.175.100",
-  4: "149.154.167.91",
-  5: "91.108.56.130",
+const DC_IPS: Record<number, string[]> = {
+  1: ["149.154.175.53", "149.154.175.50"],
+  2: ["149.154.167.51", "149.154.167.50"],
+  3: ["149.154.175.100", "149.154.175.101"],
+  4: ["149.154.167.91", "149.154.167.92"],
+  5: ["91.108.56.130", "91.108.56.149", "91.108.56.100"],
 };
 
 const TL_LAYER = 233;
@@ -397,11 +397,15 @@ export class DcSession {
     return seq;
   }
 
-  async open(): Promise<void> {
-    const host = DC_IPS[this.dc];
-    if (!host) throw new Error(`Unsupported Telegram DC: ${this.dc}`);
+  async open(port = 443, ipIdx = 0): Promise<void> {
+    const ips = DC_IPS[this.dc];
+    if (!ips || ips.length === 0) throw new Error(`Unsupported Telegram DC: ${this.dc}`);
+    const host = ips[ipIdx % ips.length];
     this.authKeyId = await getAuthKeyId(this.saltKey, this.authKey);
-    this.socket = connect({ hostname: host, port: 443 }, { secureTransport: "off" });
+    this.socket = connect({ hostname: host, port }, { secureTransport: "off" });
+    if (this.socket.opened) {
+      await this.socket.opened;
+    }
     this.writer = this.socket.writable.getWriter();
     this.reader = new FramedTcpReader(this.socket.readable);
     await this.writer.write(INTERMEDIATE_INIT);
@@ -693,12 +697,17 @@ export async function* streamTelegramStateless(
       localSignal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
     });
 
-  const openFreshSession = async (dc: number): Promise<DcSession> => {
+  const openFreshSession = async (dc: number, port = 443, ipIdx = 0): Promise<DcSession> => {
     const keyB64 = bundle.dcKeys[String(dc)];
     if (!keyB64) throw new Error(`Missing MTProto auth_key for DC ${dc}`);
     const sess = new DcSession(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
-    await sess.open();
-    return sess;
+    try {
+      await sess.open(port, ipIdx);
+      return sess;
+    } catch (err: any) {
+      sess.close();
+      throw new Error(`[open:${dc}:${port}:${ipIdx}] ${err?.message || err}`);
+    }
   };
 
   const acquireSession = async (dc: number): Promise<DcSession> => {
@@ -750,7 +759,7 @@ export async function* streamTelegramStateless(
     }
 
     const workerCount = Math.max(1, Math.min(maxSockets, jobs.length));
-    const MAX_AHEAD = Math.max(2, Math.min(6, workerCount + 2));
+    const MAX_AHEAD = Math.max(4, Math.min(10, workerCount * 2));
 
     const segAbort = new AbortController();
     const activeSockets = new Set<DcSession>();
@@ -776,11 +785,14 @@ export async function* streamTelegramStateless(
     }
     signal?.addEventListener("abort", onOuterAbort, { once: true });
 
+    const PORTS = [443, 80, 443, 80];
     let nextJob = 0;
     let nextYield = 0;
     let eofIdx = jobs.length;
     let fatalErr: any = null;
+    let lastWorkerErr: any = null;
     let workersDone = 0;
+    const retryQueue: number[] = [];
     const ready = new Map<number, Uint8Array>();
 
     const waitSignal = () =>
@@ -789,33 +801,99 @@ export async function* streamTelegramStateless(
         waiters.push(resolve);
       });
 
-    const runWorker = async () => {
+    const takeJob = (): number | undefined => {
+      while (retryQueue.length > 0) {
+        const j = retryQueue.shift()!;
+        if (j < eofIdx && !ready.has(j)) return j;
+      }
+      if (nextJob < eofIdx && nextJob < nextYield + MAX_AHEAD) {
+        return nextJob++;
+      }
+      return undefined;
+    };
+
+    const runWorker = async (workerIdx: number) => {
       let sess: DcSession | null = null;
       const localInflight: Array<{ jobIdx: number; offset: number; limit: number; msgId: bigint }> = [];
       let tcpRetries = 0;
 
+      const dropSocketAndRequeue = (extraJobIdx?: number) => {
+        if (sess) {
+          activeSockets.delete(sess);
+          sess.close();
+          sess = null;
+        }
+        const toRequeue: number[] = [];
+        if (extraJobIdx !== undefined && extraJobIdx < eofIdx) toRequeue.push(extraJobIdx);
+        while (localInflight.length > 0) {
+          const item = localInflight.shift()!;
+          if (item.jobIdx < eofIdx) toRequeue.push(item.jobIdx);
+        }
+        if (toRequeue.length > 0) {
+          retryQueue.unshift(...toRequeue);
+          wakeAll();
+        }
+      };
+
       try {
-        sess = await acquireSession(part.dc);
-        if (segAbort.signal.aborted || fatalErr) return;
-        activeSockets.add(sess);
+        if (workerIdx > 0) {
+          await sleepAbortable(workerIdx * 30, segAbort.signal);
+        }
 
         while (!fatalErr && !segAbort.signal.aborted) {
+          if (!sess) {
+            if (nextJob >= eofIdx && retryQueue.length === 0) break;
+            try {
+              sess = tcpRetries === 0
+                ? await acquireSession(part.dc)
+                : await openFreshSession(part.dc, PORTS[tcpRetries % PORTS.length], workerIdx + tcpRetries);
+              if (segAbort.signal.aborted || fatalErr) break;
+              activeSockets.add(sess);
+            } catch (openErr: any) {
+              if (segAbort.signal.aborted || fatalErr) break;
+              lastWorkerErr = openErr;
+              tcpRetries += 1;
+              if (tcpRetries > 4) break;
+              await sleepAbortable(100 * tcpRetries, segAbort.signal);
+              continue;
+            }
+          }
+
           const pipeCap = sess.hasSalt() ? 2 : 1;
-          while (
-            localInflight.length < pipeCap &&
-            nextJob < eofIdx &&
-            nextJob < nextYield + MAX_AHEAD &&
-            !fatalErr &&
-            !segAbort.signal.aborted
-          ) {
-            const jobIdx = nextJob++;
+          let sendFailed = false;
+          while (localInflight.length < pipeCap && !fatalErr && !segAbort.signal.aborted) {
+            const jobIdx = takeJob();
+            if (jobIdx === undefined) break;
             const { offset, limit } = jobs[jobIdx];
-            const mid = await sess.sendGetFile(part, offset, limit);
-            localInflight.push({ jobIdx, offset, limit, msgId: mid });
+            try {
+              const mid = await sess.sendGetFile(part, offset, limit);
+              localInflight.push({ jobIdx, offset, limit, msgId: mid });
+            } catch (sendErr: any) {
+              sendFailed = true;
+              dropSocketAndRequeue(jobIdx);
+              if (segAbort.signal.aborted || fatalErr) break;
+              if (sendErr instanceof MtprotoRpcError) {
+                fatalErr = sendErr;
+                segAbort.abort();
+                wakeAll();
+                break;
+              }
+              lastWorkerErr = new Error(`[send:${part.dc}] ${sendErr?.message || sendErr}`);
+              tcpRetries += 1;
+              if (tcpRetries <= 4) {
+                await sleepAbortable(120 * tcpRetries, segAbort.signal);
+              }
+              break;
+            }
+          }
+
+          if (sendFailed) {
+            if (tcpRetries > 4 || fatalErr) break;
+            continue;
           }
 
           if (localInflight.length === 0) {
-            if (nextJob >= eofIdx) break;
+            if (nextJob >= eofIdx && retryQueue.length === 0) break;
             await waitSignal();
             continue;
           }
@@ -827,43 +905,36 @@ export async function* streamTelegramStateless(
               sess!.sendGetFile(part, cur.offset, cur.limit)
             );
           } catch (err: any) {
-            if (segAbort.signal.aborted || fatalErr) break;
+            if (segAbort.signal.aborted || fatalErr) {
+              dropSocketAndRequeue(cur.jobIdx);
+              break;
+            }
 
             if (err instanceof MtprotoRpcError && err.code === 420) {
               const m = /FLOOD_WAIT_(\d+)/i.exec(err.rpcMessage);
               const waitSec = m ? Number(m[1]) : 0;
               if (waitSec > 0 && waitSec <= 15 && tcpRetries < 3) {
                 tcpRetries += 1;
+                retryQueue.unshift(cur.jobIdx);
                 await sleepAbortable((waitSec + 1) * 1000, segAbort.signal);
-                if (segAbort.signal.aborted || fatalErr) break;
-                const retryMid = await sess.sendGetFile(part, cur.offset, cur.limit);
-                localInflight.unshift({ ...cur, msgId: retryMid });
                 continue;
               }
             }
 
-            const isRpc = err instanceof MtprotoRpcError;
-            if (!isRpc && tcpRetries < 3) {
-              tcpRetries += 1;
-              activeSockets.delete(sess);
-              sess.close();
-              sess = await openFreshSession(part.dc);
-              if (segAbort.signal.aborted || fatalErr) break;
-              activeSockets.add(sess);
-
-              const retryMid = await sess.sendGetFile(part, cur.offset, cur.limit);
-              localInflight.unshift({ ...cur, msgId: retryMid });
-              for (let i = 1; i < localInflight.length; i++) {
-                const pending = localInflight[i];
-                pending.msgId = await sess.sendGetFile(part, pending.offset, pending.limit);
-              }
-              continue;
+            if (err instanceof MtprotoRpcError) {
+              dropSocketAndRequeue(cur.jobIdx);
+              fatalErr = err;
+              segAbort.abort();
+              wakeAll();
+              break;
             }
 
-            fatalErr = err;
-            segAbort.abort();
-            wakeAll();
-            break;
+            dropSocketAndRequeue(cur.jobIdx);
+            lastWorkerErr = new Error(`[read:${part.dc}] ${err?.message || err}`);
+            tcpRetries += 1;
+            if (tcpRetries > 4) break;
+            await sleepAbortable(120 * tcpRetries, segAbort.signal);
+            continue;
           }
 
           tcpRetries = 0;
@@ -877,10 +948,9 @@ export async function* streamTelegramStateless(
           wakeAll();
         }
       } catch (err: any) {
+        dropSocketAndRequeue();
         if (!segAbort.signal.aborted && !fatalErr) {
-          fatalErr = err;
-          segAbort.abort();
-          wakeAll();
+          lastWorkerErr = err;
         }
       } finally {
         if (sess) {
@@ -904,7 +974,7 @@ export async function* streamTelegramStateless(
       }
     };
 
-    const workerPromises = Array.from({ length: workerCount }, () => runWorker());
+    const workerPromises = Array.from({ length: workerCount }, (_, idx) => runWorker(idx));
 
     try {
       while (nextYield < eofIdx && remaining > 0 && !signal?.aborted) {
@@ -912,8 +982,7 @@ export async function* streamTelegramStateless(
         const chunk = ready.get(nextYield);
         if (chunk === undefined) {
           if (workersDone >= workerCount) {
-            if (fatalErr) throw fatalErr;
-            break;
+            throw fatalErr || lastWorkerErr || new Error("Telegram stream ended before EOF.");
           }
           await waitSignal();
           continue;
