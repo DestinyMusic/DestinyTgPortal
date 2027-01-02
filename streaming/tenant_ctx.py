@@ -45,12 +45,24 @@ def create_tenant_task(uid: int, coro):
     return asyncio.create_task(coro, context=ctx)
 
 
+def _admin_uid_set() -> set:
+    import builtins
+    raw = globals().get("ADMINS") or getattr(builtins, "ADMINS", None) or []
+    out = set()
+    for a in raw:
+        try:
+            out.add(int(a))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def _active_uid() -> int:
     uid = _TENANT_UID.get()
     if uid is not None:
         return int(uid)
-    admins = globals().get("ADMINS") or []
-    return int(admins[0]) if admins else 0
+    admins = _admin_uid_set()
+    return min(admins) if admins else 0
 
 
 def set_tenant_shared_workers_flag(uid: int, allowed: bool):
@@ -59,7 +71,7 @@ def set_tenant_shared_workers_flag(uid: int, allowed: bool):
 
 def _tenant_allows_shared_workers(uid: Optional[int] = None) -> bool:
     eff = int(uid) if uid is not None else _active_uid()
-    if eff in (globals().get("ADMINS") or []):
+    if eff in _admin_uid_set():
         return True
     return bool(_TENANT_SHARED_WORKERS.get(eff, False))
 
@@ -76,11 +88,14 @@ def register_tenant_route_keys(kind: str, uid: int, url_secret: str = "", auth_u
 
     sec = str(url_secret or "").strip()
     if sec:
-        sec_map[sec] = uid
+        owner = sec_map.get(sec)
+        if owner is None or owner == uid:
+            sec_map[sec] = uid
     uname = str(auth_username or "").strip().lower()
     if uname:
-        usr_map[uname] = uid
-
+        owner = usr_map.get(uname)
+        if owner is None or owner == uid:
+            usr_map[uname] = uid
 
 def unregister_tenant_route_keys(kind: str, uid: int):
     register_tenant_route_keys(kind, uid, "", "")
@@ -238,7 +253,9 @@ class TenantLockProxy:
         return lk
 
     def _drop_tenant(self, uid: int):
-        self._stores.pop(int(uid), None)
+        lk = self._stores.get(int(uid))
+        if lk is not None and not lk.locked():
+            self._stores.pop(int(uid), None)
 
     async def __aenter__(self): return await self._cur().__aenter__()
     async def __aexit__(self, *args): return await self._cur().__aexit__(*args)
