@@ -6343,8 +6343,7 @@ def _video_root_url(request):
         wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
         w_hosts = {urlparse(str(w.get("url") or "")).netloc.lower() for w in ((getattr(wp, "_cfg", None) or {}).get("workers") or [])}
         if fwd_host.lower() in w_hosts or fwd_host.lower().endswith(".workers.dev"):
-            proto = request.headers.get("X-Forwarded-Proto", "https").split(",")[0].strip() or "https"
-            return f"{proto}://{fwd_host}/stremio"
+            return f"https://{fwd_host}/stremio"
     cfg = VIDEO_STATE.get("config") or {}
     pub = (cfg.get("public_url") or os.environ.get("VIDEO_PUBLIC_URL") or "").strip().rstrip("/")
     if not pub:
