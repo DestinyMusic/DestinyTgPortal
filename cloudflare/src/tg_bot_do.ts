@@ -382,10 +382,12 @@ export class TgBotDO extends DurableObject<Env> {
     }
 
     const warmPool = this.createWarmPool();
+    const conc = this.activeStreams + 1;
+    const maxSockets = conc <= 1 ? 4 : conc <= 3 ? 2 : 1;
     let firstChunk!: Uint8Array;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      gen = streamTelegramStateless(bundle, segments, physStart, physLen, chunkSize, streamAbort.signal, warmPool);
+      gen = streamTelegramStateless(bundle, segments, physStart, physLen, chunkSize, streamAbort.signal, warmPool, maxSockets);
       try {
         const first = await gen.next();
         if (first.done || !first.value) {
