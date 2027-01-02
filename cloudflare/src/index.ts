@@ -7,18 +7,19 @@ export interface Env {
   PORTAL_URL?: string;
   MAX_WINDOW_MB?: string;
   TG_CHUNK_KB?: string;
-  DO_LOCATION_HINT?: string;
   TG_BOT_DO: DurableObjectNamespace;
 }
 
 type TgPartTuple = [number, number];
+type PoolKind = "stream" | "music";
+type DcHint = "enam" | "weur" | "apac-se";
 
-const WORKER_VERSION = 6;
+const WORKER_VERSION = 7;
 const DEFAULT_WINDOW_MB = 0; // 0 = unlimited unclamped streaming inside SQLite Durable Object
-const EDGE_CACHE_MAX_BYTES = 1024 * 1024;
 const SYNC_MAX_AGE_SEC = 300;
 const PROXY_REDIRECT_TTL_MS = 5 * 60 * 1000;
 const PROXY_REDIRECT_MAX = 200;
+const FILE_DC_CACHE_MAX = 500;
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
@@ -28,7 +29,11 @@ let _cachedSecret = "";
 let _cachedHmacKey: CryptoKey | null = null;
 let _syncedPortalUrl = "";
 let _syncedBotCount = 0;
+let _syncedStreamBots = 0;
+let _syncedMusicBots = 0;
 
+const _slotCursors: Record<PoolKind, number> = { stream: 0, music: 0 };
+const _fileDcCache = new Map<string, number>();
 const _proxyRedirectCache = new Map<string, { kind: string; payload: any; expiresAt: number }>();
 
 function utcDayNow(): string {
@@ -50,7 +55,7 @@ function corsHeaders(extra: Record<string, string> = {}): Record<string, string>
     "Access-Control-Allow-Methods": "GET, HEAD, POST, PROPFIND, OPTIONS",
     "Access-Control-Allow-Headers": "Range, If-Range, Authorization, Depth, Content-Type, Accept, Origin",
     "Access-Control-Expose-Headers":
-      "Content-Range, Content-Length, Accept-Ranges, Content-Type, Content-Disposition, X-Destiny-Worker, X-Destiny-Cache",
+      "Content-Range, Content-Length, Accept-Ranges, Content-Type, Content-Disposition, X-Destiny-Worker, X-Destiny-DC",
     "Access-Control-Max-Age": "86400",
     "X-Destiny-Worker": `v${WORKER_VERSION}-mtproto-do`,
     ...extra,
@@ -185,7 +190,7 @@ function clampWindowBytes(requested: any, env: Env): number {
 }
 
 function getChunkBytes(env: Env): number {
-  return Number(env.TG_CHUNK_KB || 512) === 1024 ? 1024 * 1024 : 512 * 1024;
+  return Number(env.TG_CHUNK_KB || 1024) === 512 ? 512 * 1024 : 1024 * 1024;
 }
 
 function alignClampedEnd(
@@ -272,23 +277,23 @@ function parseTgParts(rawParts: any): TgPartTuple[] | undefined {
   return out;
 }
 
-const DO_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
-type DoLocationHint = (typeof DO_LOCATION_HINTS)[number];
-let _tgSlotCursor = 0;
-
-function getDoLocationHint(env: Env): DoLocationHint {
-  const raw = String(env.DO_LOCATION_HINT || "apac").trim().toLowerCase();
-  return (DO_LOCATION_HINTS as readonly string[]).includes(raw) ? (raw as DoLocationHint) : "apac";
+function dcToLocationHint(dc?: number): DcHint {
+  if (dc === 1 || dc === 3) return "enam";
+  if (dc === 2 || dc === 4) return "weur";
+  return "apac-se";
 }
 
 function getConfigStub(env: Env) {
-  const hint = getDoLocationHint(env);
-  return env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`${hint}:config`), { locationHint: hint });
+  return env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName("apac-se:config"), {
+    locationHint: "apac-se" as unknown as DurableObjectLocationHint,
+  });
 }
 
-function getSlotStub(env: Env, slotIdx: number) {
-  const hint = getDoLocationHint(env);
-  return env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`${hint}:slot:${slotIdx}`), { locationHint: hint });
+function getSlotStub(env: Env, pool: PoolKind, dc: number, slotIdx: number) {
+  const hint = dcToLocationHint(dc);
+  return env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`${pool}:${hint}:slot:${slotIdx}`), {
+    locationHint: hint as unknown as DurableObjectLocationHint,
+  });
 }
 
 function resolveRouteKind(path: string): string | undefined {
@@ -299,10 +304,20 @@ function resolveRouteKind(path: string): string | undefined {
   return undefined;
 }
 
-async function loadPersistedConfig(env: Env): Promise<{ portalUrl: string; botCount: number }> {
+async function loadPersistedConfig(env: Env): Promise<{
+  portalUrl: string;
+  botCount: number;
+  streamBots: number;
+  musicBots: number;
+}> {
   const localPortal = getPortalOrigin(env);
   if (localPortal && _syncedBotCount > 0) {
-    return { portalUrl: localPortal, botCount: _syncedBotCount };
+    return {
+      portalUrl: localPortal,
+      botCount: _syncedBotCount,
+      streamBots: Math.max(1, _syncedStreamBots || _syncedBotCount),
+      musicBots: Math.max(1, _syncedMusicBots || _syncedBotCount),
+    };
   }
   try {
     const cfgStub = getConfigStub(env);
@@ -311,9 +326,17 @@ async function loadPersistedConfig(env: Env): Promise<{ portalUrl: string; botCo
       const data = (await resp.json()) as any;
       if (data?.portal_url) _syncedPortalUrl = normalizePortalOrigin(data.portal_url);
       if (Number(data?.bot_count) > 0) _syncedBotCount = Number(data.bot_count);
+      if (Number(data?.stream_bot_count) > 0) _syncedStreamBots = Number(data.stream_bot_count);
+      if (Number(data?.music_bot_count) > 0) _syncedMusicBots = Number(data.music_bot_count);
     }
   } catch {}
-  return { portalUrl: getPortalOrigin(env), botCount: Math.max(1, _syncedBotCount) };
+  const bc = Math.max(1, _syncedBotCount);
+  return {
+    portalUrl: getPortalOrigin(env),
+    botCount: bc,
+    streamBots: Math.max(1, _syncedStreamBots || bc),
+    musicBots: Math.max(1, _syncedMusicBots || bc),
+  };
 }
 
 async function handleApiSync(request: Request, env: Env): Promise<Response> {
@@ -321,7 +344,7 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
   if (!secret) {
     return new Response(JSON.stringify({ ok: false, error: "STREAM_SECRET missing" }), {
       status: 500,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
     });
   }
   const bodyStr = await request.text();
@@ -336,32 +359,40 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
   if (!valid) {
     return new Response(JSON.stringify({ ok: false, error: "Invalid signature" }), {
       status: 401,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
     });
   }
 
   try {
     const parsed = JSON.parse(bodyStr || "{}");
-    const prevSlots = Math.max(1, _syncedBotCount);
+    const prevStream = Math.max(1, _syncedStreamBots || _syncedBotCount);
+    const prevMusic = Math.max(1, _syncedMusicBots || _syncedBotCount);
     const rawPortal = String(parsed.portal_url ?? parsed.portalUrl ?? "").trim().replace(/\/+$/, "");
     if (rawPortal) _syncedPortalUrl = normalizePortalOrigin(rawPortal);
-    const botCount = Array.isArray(parsed.bots) ? parsed.bots.length : _syncedBotCount;
-    if (botCount > 0) _syncedBotCount = botCount;
-    _proxyRedirectCache.clear();
 
-    const portal = getPortalOrigin(env);
-    // Persist portal origin & bot slot count in SQLite DO so isolate cold starts never lose sync
     const cleanBots = Array.isArray(parsed.bots)
       ? parsed.bots.map((b: any) => String(b || "").trim()).filter(Boolean)
       : [];
-    const newSlots = Math.max(1, cleanBots.length || _syncedBotCount);
+    const newTotal = Math.max(1, cleanBots.length || _syncedBotCount);
+    const newStream = Math.max(1, Number(parsed.stream_bot_count || 0) || newTotal);
+    const newMusic = Math.max(1, Number(parsed.music_bot_count || 0) || newTotal);
+
+    _syncedBotCount = newTotal;
+    _syncedStreamBots = newStream;
+    _syncedMusicBots = newMusic;
+    _proxyRedirectCache.clear();
+    _fileDcCache.clear();
+
+    const portal = getPortalOrigin(env);
     const cfgStub = getConfigStub(env);
     await cfgStub.fetch("https://do.internal/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         portal_url: portal,
-        bot_count: newSlots,
+        bot_count: newTotal,
+        stream_bot_count: newStream,
+        music_bot_count: newMusic,
         api_id: Number(parsed.api_id || 0),
         api_hash: String(parsed.api_hash || ""),
         bots: cleanBots,
@@ -369,29 +400,34 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
       }),
     });
 
-    // Clear stale resolve/flood caches on all active streaming slot DOs too
-    const clearSlots = Math.max(prevSlots, newSlots);
-    await Promise.allSettled(
-      Array.from({ length: clearSlots }, (_, i) =>
-        getSlotStub(env, i).fetch("https://do.internal/clear", { method: "POST" })
-      )
-    );
+    const clearCalls: Promise<any>[] = [];
+    for (const dc of [1, 2, 5]) {
+      for (let i = 0; i < Math.max(prevStream, newStream); i++) {
+        clearCalls.push(getSlotStub(env, "stream", dc, i).fetch("https://do.internal/clear", { method: "POST" }));
+      }
+      for (let i = 0; i < Math.max(prevMusic, newMusic); i++) {
+        clearCalls.push(getSlotStub(env, "music", dc, i).fetch("https://do.internal/clear", { method: "POST" }));
+      }
+    }
+    await Promise.allSettled(clearCalls);
 
     return new Response(
       JSON.stringify({
         ok: true,
         source: "mtproto-do",
         durable_objects: true,
-        bot_slots: Math.max(1, _syncedBotCount),
+        bot_slots: newTotal,
+        stream_bot_slots: newStream,
+        music_bot_slots: newMusic,
         has_mtproto: Boolean(portal),
         has_portal_proxy: Boolean(portal),
       }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
+      { status: 200, headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" } }
     );
   } catch (err: any) {
     return new Response(JSON.stringify({ ok: false, error: String(err?.message || err) }), {
       status: 400,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "Cache-Control": "private, no-store" },
     });
   }
 }
@@ -438,11 +474,14 @@ async function handleTgViaDO(
       headers: corsHeaders({ "Accept-Ranges": "none", "Content-Range": `bytes */${totalSize}` }),
     });
   }
+  const poolKind: PoolKind =
+    payload.pool === "music" || String(payload.m || "").toLowerCase().startsWith("audio/") ? "music" : "stream";
+
   const baseHeaders: Record<string, string> = {
     "Content-Type": payload.m || "application/octet-stream",
     "Accept-Ranges": isLargeDeflate ? "none" : "bytes",
     "Content-Length": String(expectedLen),
-    "Cache-Control": "private, max-age=3600",
+    "Cache-Control": "private, no-store",
   };
   if (status === 206) {
     baseHeaders["Content-Range"] = `bytes ${start}-${end}/${totalSize}`;
@@ -454,34 +493,21 @@ async function handleTgViaDO(
     return new Response(null, { status, headers: corsHeaders(baseHeaders) });
   }
 
-  // 1. Edge Cache for small header/tail probes (<= 1 MB, 0 DO wake on HIT)
-  const isCacheableProbe = compMethod === 0 && expectedLen <= EDGE_CACHE_MAX_BYTES;
-  const cache = (caches as any).default as Cache | undefined;
-  let cacheKey: Request | null = null;
-  if (isCacheableProbe && cache) {
-    const keyUrl = `https://edge-cache.destiny.internal/tg6/${encodeURIComponent(String(chatId))}/${messageId}/${innerOffset}/${start}-${end}`;
-    cacheKey = new Request(keyUrl, { method: "GET" });
-    const hit = await cache.match(cacheKey);
-    if (hit) {
-      return new Response(hit.body, {
-        status,
-        headers: corsHeaders({ ...baseHeaders, "X-Destiny-Cache": "HIT" }),
-      });
-    }
-  }
-
-  // 2. Ensure portal origin & bot slot count are available (survives cold starts)
-  const { portalUrl, botCount } = await loadPersistedConfig(env);
+  // Ensure portal origin & per-pool bot slot counts are available (survives cold starts)
+  const { portalUrl, streamBots, musicBots } = await loadPersistedConfig(env);
   if (!portalUrl) {
     return new Response("PORTAL_URL secret is not configured on Worker.", {
       status: 503,
-      headers: corsHeaders(),
+      headers: corsHeaders({ "Cache-Control": "private, no-store" }),
     });
   }
 
-  // 3. Spread parallel Range connections (1DM+ / Stremio) across all regional bot slot DOs
-  const slotIdx = (_tgSlotCursor++) % Math.max(1, botCount);
-  const stub = getSlotStub(env, slotIdx);
+  // Route by (pool, DC region, slot) so Stream & Music bots never collide and DOs sit next to Telegram's DC
+  const fileKey = `${chatId}:${messageId}`;
+  const knownDc = Number(payload.dc || 0) || _fileDcCache.get(fileKey) || 5;
+  const poolCap = Math.max(1, poolKind === "music" ? musicBots : streamBots);
+  const slotIdx = (_slotCursors[poolKind]++) % poolCap;
+  const stub = getSlotStub(env, poolKind, knownDc, slotIdx);
 
   const doPayload = {
     cid: chatId,
@@ -495,6 +521,7 @@ async function handleTgViaDO(
     end,
     chunkSize,
     portalUrl,
+    pool: poolKind,
     slot: slotIdx,
   };
 
@@ -512,20 +539,26 @@ async function handleTgViaDO(
 
   if (!doResp.ok || !doResp.body) {
     const errTxt = await doResp.text().catch(() => "Durable Object stream error.");
-    return new Response(errTxt, { status: doResp.status || 502, headers: corsHeaders() });
-  }
-
-  if (isCacheableProbe && cache && cacheKey) {
-    const [forClient, forCache] = doResp.body.tee();
-    const cacheHdrs = corsHeaders({ ...baseHeaders, "Cache-Control": "public, max-age=86400" });
-    ctx.waitUntil(cache.put(cacheKey, new Response(forCache, { status: 200, headers: cacheHdrs })));
-    return new Response(forClient, {
-      status,
-      headers: corsHeaders({ ...baseHeaders, "X-Destiny-Cache": "MISS" }),
+    return new Response(errTxt, {
+      status: doResp.status || 502,
+      headers: corsHeaders({ "Cache-Control": "private, no-store" }),
     });
   }
 
-  return new Response(doResp.body, { status, headers: corsHeaders(baseHeaders) });
+  const respDc = Number(doResp.headers.get("X-Destiny-DC") || 0);
+  if (respDc >= 1 && respDc <= 5) {
+    if (_fileDcCache.size >= FILE_DC_CACHE_MAX) {
+      const oldest = _fileDcCache.keys().next().value;
+      if (oldest) _fileDcCache.delete(oldest);
+    }
+    _fileDcCache.set(fileKey, respDc);
+    baseHeaders["X-Destiny-DC"] = String(respDc);
+  }
+
+  // FixedLengthStream preserves exact Content-Length instead of chunked transfer encoding
+  const fls = new FixedLengthStream(expectedLen);
+  ctx.waitUntil(doResp.body.pipeTo(fls.writable).catch(() => {}));
+  return new Response(fls.readable, { status, headers: corsHeaders(baseHeaders) });
 }
 
 async function handleImg(request: Request, payload: any): Promise<Response> {
@@ -538,7 +571,7 @@ async function handleImg(request: Request, payload: any): Promise<Response> {
     status: upstream.status,
     headers: corsHeaders({
       "Content-Type": upstream.headers.get("Content-Type") || "image/jpeg",
-      "Cache-Control": "public, max-age=86400, immutable",
+      "Cache-Control": upstream.status === 200 ? "public, max-age=604800, immutable" : "private, no-store",
     }),
   });
 }
@@ -593,7 +626,46 @@ async function handleHttp(request: Request, payload: any, env: Env): Promise<Res
     return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: out });
   }
 
-  // Parse requested range for Google Drive bounded-window streaming
+  // Healthy Google Drive fast path: full-range pass-through with 0 artificial 16 MB clamp
+  const plainUrl = targetUrl.replace(/&acknowledgeAbuse=true/gi, "");
+  let activeUrl = targetUrl;
+  let directUp = await fetchSlice(activeUrl, incomingRange);
+  let errBody = "";
+
+  if (directUp.status === 403) {
+    errBody = await directUp.text().catch(() => "");
+    if (!errBody.includes("downloadQuotaExceeded") && activeUrl !== plainUrl) {
+      activeUrl = plainUrl;
+      directUp = await fetchSlice(activeUrl, incomingRange);
+      if (directUp.status === 403) {
+        errBody = await directUp.text().catch(() => "");
+      }
+    }
+  }
+
+  if (directUp.status === 200 || directUp.status === 206) {
+    const out = corsHeaders({
+      "Accept-Ranges": "bytes",
+      "Content-Type": payload.m || directUp.headers.get("Content-Type") || "application/octet-stream",
+      "Cache-Control": "private, no-store",
+    });
+    for (const k of ["Content-Length", "Content-Range"]) {
+      const v = directUp.headers.get(k);
+      if (v) out[k] = v;
+    }
+    const cd = contentDispositionHeader(payload.n || "");
+    if (cd) out["Content-Disposition"] = cd;
+    return new Response(request.method === "HEAD" ? null : directUp.body, { status: directUp.status, headers: out });
+  }
+
+  if (directUp.status !== 403 || !errBody.includes("downloadQuotaExceeded")) {
+    return new Response(errBody || directUp.body, {
+      status: directUp.status,
+      headers: corsHeaders({ "Cache-Control": "private, no-store" }),
+    });
+  }
+
+  // Quota-limited Google Drive fallback: bounded 4 MB -> 1 MB slices only on downloadQuotaExceeded
   let reqStart = 0;
   let reqEnd = totalKnown > 0 ? totalKnown - 1 : -1;
   let hasRange = false;
@@ -614,17 +686,13 @@ async function handleHttp(request: Request, payload: any, env: Env): Promise<Res
     }
   }
 
-  const maxWin = Math.min(Math.max(Number(payload.w) || 16 * 1024 * 1024, 1024 * 1024), 16 * 1024 * 1024);
-  const plainUrl = targetUrl.replace(/&acknowledgeAbuse=true/gi, "");
-  let activeUrl = targetUrl;
-
-  const isOpenOrLarge = reqEnd < 0 || (reqEnd - reqStart + 1) > maxWin;
-  let stepSize = isOpenOrLarge ? maxWin : Math.max(1, reqEnd - reqStart + 1);
+  const isOpenOrLarge = reqEnd < 0 || (reqEnd - reqStart + 1) > 4 * 1024 * 1024;
+  let stepSize = 4 * 1024 * 1024;
   let sliceEnd = reqEnd >= 0 ? Math.min(reqEnd, reqStart + stepSize - 1) : (reqStart + stepSize - 1);
 
   let up: Response | null = null;
-  let lastErrBody = "";
-  for (let attempt = 0; attempt < 4; attempt++) {
+  let lastErrBody = errBody;
+  for (let attempt = 0; attempt < 3; attempt++) {
     const resp = await fetchSlice(activeUrl, `bytes=${reqStart}-${sliceEnd}`);
     if (resp.status === 200 || resp.status === 206) {
       up = resp;
@@ -633,17 +701,19 @@ async function handleHttp(request: Request, payload: any, env: Env): Promise<Res
     if (resp.status === 403) {
       lastErrBody = await resp.text().catch(() => "");
       if (lastErrBody.includes("downloadQuotaExceeded") && stepSize > 1024 * 1024) {
-        stepSize = stepSize > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : 1024 * 1024;
+        stepSize = 1024 * 1024;
         sliceEnd = reqEnd >= 0 ? Math.min(reqEnd, reqStart + stepSize - 1) : (reqStart + stepSize - 1);
         continue;
       }
-      if (!lastErrBody.includes("downloadQuotaExceeded") && activeUrl !== plainUrl) {
-        activeUrl = plainUrl;
-        continue;
-      }
-      return new Response(lastErrBody || "Google Drive 403 Forbidden", { status: 403, headers: corsHeaders() });
+      return new Response(lastErrBody || "Google Drive 403 Forbidden", {
+        status: 403,
+        headers: corsHeaders({ "Cache-Control": "private, no-store" }),
+      });
     }
-    return new Response(resp.body, { status: resp.status, headers: corsHeaders() });
+    return new Response(resp.body, {
+      status: resp.status,
+      headers: corsHeaders({ "Cache-Control": "private, no-store" }),
+    });
   }
 
   if (!up) {
@@ -734,12 +804,12 @@ async function handleHttp(request: Request, payload: any, env: Env): Promise<Res
   return new Response(stream, { status: outStatus, headers: out });
 }
 
-async function handleVmap(request: Request, payload: any, env: Env): Promise<Response> {
+async function handleVmap(request: Request, payload: any, env: Env, ctx: ExecutionContext): Promise<Response> {
   const totalSize = Number(payload.s || 0);
   const innerOffset = Math.max(0, Math.floor(Number(payload.o || 0)));
   const rawParts = Array.isArray(payload.p) ? payload.p : [];
   if (totalSize <= 0 || rawParts.length === 0) {
-    return new Response("Invalid vmap payload.", { status: 400, headers: corsHeaders() });
+    return new Response("Invalid vmap payload.", { status: 400, headers: corsHeaders({ "Cache-Control": "private, no-store" }) });
   }
 
   let cursor = 0;
@@ -750,18 +820,13 @@ async function handleVmap(request: Request, payload: any, env: Env): Promise<Res
     return seg;
   });
   if (cursor < innerOffset + totalSize) {
-    return new Response("vmap parts smaller than requested range.", { status: 400, headers: corsHeaders() });
+    return new Response("vmap parts smaller than requested range.", { status: 400, headers: corsHeaders({ "Cache-Control": "private, no-store" }) });
   }
 
-  // /vmap uses native HTTPS fetch (0 AES CPU): never choke by MTProto MAX_WINDOW_MB
-  const hasGdrivePart = segments.some((s: any) => s.url.includes("googleapis.com/drive/v3/files/"));
-  const vmapWin = hasGdrivePart ? 16 * 1024 * 1024 : 0;
   const rangeHdr = request.headers.get("Range") || "";
-  const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, vmapWin) : null;
+  const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, 0) : null;
   const start = parsed ? parsed.start : 0;
-  const end = parsed
-    ? parsed.end
-    : (vmapWin > 0 ? Math.min(totalSize - 1, vmapWin - 1) : totalSize - 1);
+  const end = parsed ? parsed.end : totalSize - 1;
   const expectedLen = end - start + 1;
   const status: 200 | 206 = parsed || end < totalSize - 1 ? 206 : 200;
 
@@ -769,7 +834,7 @@ async function handleVmap(request: Request, payload: any, env: Env): Promise<Res
     "Content-Type": payload.m || "application/octet-stream",
     "Accept-Ranges": "bytes",
     "Content-Length": String(expectedLen),
-    "Cache-Control": "no-store",
+    "Cache-Control": "private, no-store",
   });
   if (status === 206) outHeaders["Content-Range"] = `bytes ${start}-${end}/${totalSize}`;
   const cd = contentDispositionHeader(payload.n || "");
@@ -779,69 +844,81 @@ async function handleVmap(request: Request, payload: any, env: Env): Promise<Res
   const physStart = innerOffset + start;
   const physEndExcl = innerOffset + end + 1;
   const abortCtrl = new AbortController();
+  const onAbort = () => abortCtrl.abort();
+  request.signal.addEventListener("abort", onAbort, { once: true });
 
-  const stream = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      try {
-        for (const seg of segments) {
-          if (abortCtrl.signal.aborted) break;
-          if (seg.end <= physStart || seg.start >= physEndExcl) continue;
-          const pStart = Math.max(physStart, seg.start) - seg.start;
-          const pEndIncl = Math.min(physEndExcl, seg.end) - seg.start - 1;
-          const isGdSeg = seg.url.includes("googleapis.com/drive/v3/files/");
-          let curPos = pStart;
-          let step = pEndIncl - pStart + 1;
+  const fls = new FixedLengthStream(expectedLen);
 
-          while (curPos <= pEndIncl && !abortCtrl.signal.aborted) {
-            const reqEnd = Math.min(pEndIncl, curPos + step - 1);
-            const hdrs = new Headers(seg.headers);
-            hdrs.set("Range", `bytes=${curPos}-${reqEnd}`);
-            const up = await fetch(seg.url, { headers: hdrs, redirect: "follow", signal: abortCtrl.signal });
-            if (up.status === 403 && isGdSeg && step > 1024 * 1024) {
-              const errTxt = await up.text().catch(() => "");
-              if (errTxt.includes("downloadQuotaExceeded")) {
-                step = step > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : 1024 * 1024;
-                continue;
-              }
-              throw new Error("Upstream HTTP 403");
+  const pump = (async () => {
+    try {
+      for (const seg of segments) {
+        if (abortCtrl.signal.aborted) break;
+        if (seg.end <= physStart || seg.start >= physEndExcl) continue;
+        const pStart = Math.max(physStart, seg.start) - seg.start;
+        const pEndIncl = Math.min(physEndExcl, seg.end) - seg.start - 1;
+        const isGdSeg = seg.url.includes("googleapis.com/drive/v3/files/");
+        let curPos = pStart;
+        let step = pEndIncl - pStart + 1;
+
+        while (curPos <= pEndIncl && !abortCtrl.signal.aborted) {
+          const reqEnd = Math.min(pEndIncl, curPos + step - 1);
+          const hdrs = new Headers(seg.headers);
+          hdrs.set("Range", `bytes=${curPos}-${reqEnd}`);
+          const up = await fetch(seg.url, { headers: hdrs, redirect: "follow", signal: abortCtrl.signal });
+          if (up.status === 403 && isGdSeg && step > 1024 * 1024) {
+            const errTxt = await up.text().catch(() => "");
+            if (errTxt.includes("downloadQuotaExceeded")) {
+              step = step > 4 * 1024 * 1024 ? 4 * 1024 * 1024 : 1024 * 1024;
+              continue;
             }
-            if (!up.ok && up.status !== 206) throw new Error(`Upstream HTTP ${up.status}`);
-            if (!up.body) break;
+            throw new Error("Upstream HTTP 403");
+          }
+          if (!up.ok && up.status !== 206) throw new Error(`Upstream HTTP ${up.status}`);
+          if (!up.body) break;
+
+          const want = reqEnd - curPos + 1;
+          const upLen = Number(up.headers.get("Content-Length") || 0);
+          if (upLen === want) {
+            await up.body.pipeTo(fls.writable, { preventClose: true, signal: abortCtrl.signal });
+            curPos += want;
+          } else {
+            const writer = fls.writable.getWriter();
             const reader = up.body.getReader();
-            let want = reqEnd - curPos + 1;
+            let left = want;
             let got = 0;
             try {
-              while (want > 0) {
+              while (left > 0 && !abortCtrl.signal.aborted) {
                 const { done, value } = await reader.read();
-                if (done || abortCtrl.signal.aborted) break;
+                if (done) break;
                 if (value && value.byteLength > 0) {
-                  const slice = value.byteLength > want ? value.subarray(0, want) : value;
-                  controller.enqueue(slice);
+                  const slice = value.byteLength > left ? value.subarray(0, left) : value;
+                  await writer.write(slice);
                   got += slice.byteLength;
-                  want -= slice.byteLength;
+                  left -= slice.byteLength;
                 }
               }
-              if (want <= 0) {
-                try { await reader.cancel(); } catch {}
-              }
+              if (left <= 0) await reader.cancel().catch(() => {});
             } finally {
               reader.releaseLock();
+              writer.releaseLock();
             }
             if (got <= 0) break;
             curPos += got;
           }
         }
-        if (!abortCtrl.signal.aborted) controller.close();
-      } catch (err) {
-        if (!abortCtrl.signal.aborted) controller.error(err);
       }
-    },
-    cancel() {
-      abortCtrl.abort();
-    },
-  });
+      if (!abortCtrl.signal.aborted) {
+        await fls.writable.close().catch(() => {});
+      }
+    } catch (err) {
+      await fls.writable.abort(err).catch(() => {});
+    } finally {
+      request.signal.removeEventListener("abort", onAbort);
+    }
+  })();
 
-  return new Response(stream, { status, headers: outHeaders });
+  ctx.waitUntil(pump.catch(() => {}));
+  return new Response(fls.readable, { status, headers: outHeaders });
 }
 
 function isEdgeCacheableAddonAsset(pathname: string, searchParams: URLSearchParams): boolean {
@@ -869,23 +946,6 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
   const authSig = request.headers.get("Authorization") || "";
   const redirectKey = isRead ? `${inUrl.pathname}${inUrl.search}|${authSig}` : "";
 
-  // 0. Edge Cache for posters, Nuvio art, album covers, icons & subtitles (0 VPS BW on HIT)
-  const cache = (caches as any).default as Cache | undefined;
-  const canEdgeCache = isRead && isEdgeCacheableAddonAsset(inUrl.pathname, inUrl.searchParams);
-  let assetCacheKey: Request | null = null;
-  if (canEdgeCache && cache) {
-    const authTag = authSig ? bytesToHex(await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(authSig))).slice(0, 16) : "pub";
-    const keyUrl = `https://edge-cache.destiny.internal/addon-v1/${authTag}${inUrl.pathname}${inUrl.search}`;
-    assetCacheKey = new Request(keyUrl, { method: "GET" });
-    const hit = await cache.match(assetCacheKey);
-    if (hit) {
-      const h = new Headers(hit.headers);
-      h.set("Access-Control-Allow-Origin", "*");
-      h.set("X-Destiny-Cache", "HIT");
-      return new Response(request.method === "HEAD" ? null : hit.body, { status: hit.status, headers: h });
-    }
-  }
-
   // Fast path: skip VPS completely for windows #2..#N on already-resolved stream URLs
   if (redirectKey) {
     const cached = _proxyRedirectCache.get(redirectKey);
@@ -893,7 +953,7 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
       if (Date.now() < cached.expiresAt) {
         if (cached.kind === "tg") return await handleTgViaDO(request, cached.payload, env, ctx);
         if (cached.kind === "http") return await handleHttp(request, cached.payload, env);
-        if (cached.kind === "vmap") return await handleVmap(request, cached.payload, env);
+        if (cached.kind === "vmap") return await handleVmap(request, cached.payload, env, ctx);
         if (cached.kind === "img") return await handleImg(request, cached.payload);
       } else {
         _proxyRedirectCache.delete(redirectKey);
@@ -941,7 +1001,7 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
           up.body?.cancel().catch(() => {});
           if (kind === "tg") return await handleTgViaDO(request, payload, env, ctx);
           if (kind === "http") return await handleHttp(request, payload, env);
-          if (kind === "vmap") return await handleVmap(request, payload, env);
+          if (kind === "vmap") return await handleVmap(request, payload, env, ctx);
           if (kind === "img") return await handleImg(request, payload);
         }
       } catch {}
@@ -951,13 +1011,19 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
   const outHeaders = new Headers(up.headers);
   outHeaders.set("Access-Control-Allow-Origin", "*");
 
-  if (canEdgeCache && cache && assetCacheKey && up.status === 200 && request.method === "GET" && up.body) {
-    const [forClient, forCache] = up.body.tee();
-    const cacheHdrs = new Headers(outHeaders);
-    cacheHdrs.set("Cache-Control", "public, max-age=604800");
-    ctx.waitUntil(cache.put(assetCacheKey, new Response(forCache, { status: 200, headers: cacheHdrs })));
-    outHeaders.set("X-Destiny-Cache", "MISS");
-    return new Response(forClient, { status: 200, headers: outHeaders });
+  // Clean RFC 9111 Cache-Control headers for native Workers Cache ([cache] enabled = true)
+  if (isRead && up.status === 200 && isEdgeCacheableAddonAsset(inUrl.pathname, inUrl.searchParams)) {
+    outHeaders.set("Cache-Control", "public, max-age=604800");
+    if (authSig) outHeaders.set("Vary", "Authorization");
+  } else if (
+    isRead &&
+    up.status === 200 &&
+    !authSig &&
+    (inUrl.pathname.endsWith("/manifest.json") || inUrl.pathname.includes("/catalog/") || inUrl.pathname.includes("/meta/"))
+  ) {
+    outHeaders.set("Cache-Control", "public, max-age=120");
+  } else {
+    outHeaders.set("Cache-Control", "private, no-store");
   }
 
   return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: outHeaders });
@@ -995,7 +1061,7 @@ export default {
         _isolateUtcDay = today;
         _isolateReqCount = 0;
       }
-      const { portalUrl: portal, botCount } = await loadPersistedConfig(env);
+      const { portalUrl: portal, botCount, streamBots, musicBots } = await loadPersistedConfig(env);
       const cryptoSt = getCryptoStatus();
       const envMaxMb = env.MAX_WINDOW_MB !== undefined ? Number(env.MAX_WINDOW_MB) : DEFAULT_WINDOW_MB;
       return new Response(
@@ -1008,6 +1074,8 @@ export default {
           supports_zip_split: true,
           supports_deflate_zip: true,
           parallel_bots: botCount,
+          stream_bot_slots: streamBots,
+          music_bot_slots: musicBots,
           wasm_ready: cryptoSt.wasmReady,
           wasm_simd: cryptoSt.simd,
           max_window_mb: Number.isFinite(envMaxMb) && envMaxMb > 0 ? Math.floor(envMaxMb) : 0,
@@ -1019,39 +1087,50 @@ export default {
           bot_slots: botCount,
           quota_exceeded: false,
         }),
-        { status: 200, headers: corsHeaders({ "Content-Type": "application/json" }) }
+        { status: 200, headers: corsHeaders({ "Content-Type": "application/json", "Cache-Control": "private, no-store" }) }
       );
     }
 
     if (path === "/admin/stats") {
       const key = url.searchParams.get("key") || request.headers.get("X-Stream-Secret") || "";
       if (!env.STREAM_SECRET || key !== env.STREAM_SECRET) {
-        return new Response("Unauthorized", { status: 401, headers: corsHeaders() });
+        return new Response("Unauthorized", { status: 401, headers: corsHeaders({ "Cache-Control": "private, no-store" }) });
       }
-      const { portalUrl, botCount } = await loadPersistedConfig(env);
+      const { portalUrl, streamBots, musicBots } = await loadPersistedConfig(env);
+      const poolParam: PoolKind = url.searchParams.get("pool") === "music" ? "music" : "stream";
+      const dcParam = Number(url.searchParams.get("dc") || 5);
+      const slotCount = Math.max(1, poolParam === "music" ? musicBots : streamBots);
       const slots = await Promise.all(
-        Array.from({ length: Math.max(1, botCount) }, async (_, i) => {
-          const stub = getSlotStub(env, i);
+        Array.from({ length: slotCount }, async (_, i) => {
+          const stub = getSlotStub(env, poolParam, dcParam, i);
           const r = await stub.fetch("https://do.internal/stats");
           return await r.json().catch(() => ({ slot: i, error: "unreachable" }));
         })
       );
       return new Response(
-        JSON.stringify({ ok: true, mode: "mtproto-do", location_hint: getDoLocationHint(env), portal_url: portalUrl, slots }, null, 2),
-        { status: 200, headers: corsHeaders({ "Content-Type": "application/json" }) }
+        JSON.stringify({
+          ok: true,
+          mode: "mtproto-do",
+          pool: poolParam,
+          dc: dcParam,
+          location_hint: dcToLocationHint(dcParam),
+          portal_url: portalUrl,
+          slots,
+        }, null, 2),
+        { status: 200, headers: corsHeaders({ "Content-Type": "application/json", "Cache-Control": "private, no-store" }) }
       );
     }
 
     bumpCounter();
     const kind = resolveRouteKind(path);
-    if (!kind) return new Response("Not found.", { status: 404, headers: corsHeaders() });
+    if (!kind) return new Response("Not found.", { status: 404, headers: corsHeaders({ "Cache-Control": "private, no-store" }) });
 
     try {
       const token = url.searchParams.get("t") || "";
       const payload = await verifyToken(token, String(env.STREAM_SECRET || ""), kind);
       if (kind === "img") return await handleImg(request, payload);
       if (kind === "http") return await handleHttp(request, payload, env);
-      if (kind === "vmap") return await handleVmap(request, payload, env);
+      if (kind === "vmap") return await handleVmap(request, payload, env, ctx);
       if (kind === "tg") return await handleTgViaDO(request, payload, env, ctx);
       return new Response("Not found.", { status: 404, headers: corsHeaders() });
     } catch (err: any) {
