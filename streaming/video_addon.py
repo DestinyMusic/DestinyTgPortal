@@ -27,7 +27,7 @@ except Exception:
     _v_rfuzz = None
 from datetime import datetime as _v_dt, timezone as _v_tz
 from email.utils import formatdate as _v_http_date
-from urllib.parse import quote, unquote, parse_qs
+from urllib.parse import quote, unquote, parse_qs, urlparse
 
 import aiohttp
 from aiohttp import web
@@ -304,7 +304,7 @@ def _v_is_system_busy_for_live() -> bool:
     if VIDEO_STATE.get("scanning"):
         return True
     ms = globals().get("MUSIC_STATE")
-    if isinstance(ms, dict) and ms.get("scanning"):
+    if ms is not None and ms.get("scanning"):
         return True
     for gname in ("ACTIVE_TASK_OBJECTS", "EDITOR_ACTIVE_TASKS"):
         d = globals().get(gname)
@@ -6338,11 +6338,18 @@ def _video_check_webdav_auth(request) -> bool:
 
 
 def _video_root_url(request):
+    fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    if fwd_host:
+        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+        w_hosts = {urlparse(str(w.get("url") or "")).netloc.lower() for w in ((getattr(wp, "_cfg", None) or {}).get("workers") or [])}
+        if fwd_host.lower() in w_hosts or fwd_host.lower().endswith(".workers.dev"):
+            proto = request.headers.get("X-Forwarded-Proto", "https").split(",")[0].strip() or "https"
+            return f"{proto}://{fwd_host}/stremio"
     cfg = VIDEO_STATE.get("config") or {}
     pub = (cfg.get("public_url") or os.environ.get("VIDEO_PUBLIC_URL") or "").strip().rstrip("/")
     if not pub:
         proto = request.headers.get("X-Forwarded-Proto", request.scheme or "http").split(",")[0].strip()
-        host = request.headers.get("X-Forwarded-Host") or request.host
+        host = fwd_host or request.host
         pub = f"{proto}://{host}"
     return f"{pub}/stremio"
 
