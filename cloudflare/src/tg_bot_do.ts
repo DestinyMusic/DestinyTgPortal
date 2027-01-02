@@ -104,8 +104,13 @@ export class TgBotDO extends DurableObject<Env> {
           entry.sess.close();
         }
         const sess = new DcSession(dc, botId, apiId, authKey);
-        await sess.open();
-        return sess;
+        try {
+          await sess.open(443, 0);
+          return sess;
+        } catch (err: any) {
+          sess.close();
+          throw new Error(`[open:${dc}:443:0] ${err?.message || err}`);
+        }
       },
       release: (sess: DcSession): void => {
         if (!sess.isReusable()) {
@@ -424,6 +429,17 @@ export class TgBotDO extends DurableObject<Env> {
           } catch (reErr: any) {
             return failResponse(reErr);
           }
+        }
+        if (
+          attempt < 2 &&
+          (msg.includes("NETWORK CONNECTION LOST") ||
+            msg.includes("TCP") ||
+            msg.includes("[OPEN:") ||
+            msg.includes("[SEND:") ||
+            msg.includes("[READ:"))
+        ) {
+          this.clearAllWarmSockets();
+          continue;
         }
         return failResponse(err);
       }
