@@ -648,7 +648,7 @@ class TenantSQLiteStore:
             return _cache_return([self._decorate_music_doc(r["doc_json"], r) for r in rows])
 
     def iter_music_tracks_ordered(self, batch_size: int = 1000):
-        rconn = sqlite3.connect(str(self.path), timeout=30.0)
+        rconn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         rconn.row_factory = sqlite3.Row
         try:
             rconn.execute("PRAGMA query_only=ON;")
@@ -1820,7 +1820,7 @@ class TenantSQLiteStore:
                 yield self._decorate_video_doc(r["doc_json"], r)
 
     def iter_video_items_m3u(self, batch_size: int = 1000):
-        rconn = sqlite3.connect(str(self.path), timeout=30.0)
+        rconn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=30.0)
         rconn.row_factory = sqlite3.Row
         try:
             rconn.execute("PRAGMA query_only=ON;")
