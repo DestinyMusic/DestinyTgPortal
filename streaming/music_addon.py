@@ -2901,15 +2901,22 @@ def _music_direct_worker_url(track, count_dispatch: bool = False, ttl: int = 172
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
     if wp is None:
         return None
-    # Avoid 206 mid-track cutoffs on lossless FLAC/ALAC/Atmos when stateless Free Worker clamps each response
     sz_b = int(track.get("sizeBytes") or 0)
     try:
-        cand = wp.pick_worker(feature="music", est_bytes=sz_b, count_dispatch=False, require_mtproto=True)
-        if cand:
-            rt = wp._get_rt(cand["id"]) if hasattr(wp, "_get_rt") else {}
-            if rt.get("mode") == "mtproto-stateless":
-                w_cap_mb = int(rt.get("max_window_mb") or 8)
-                if sz_b > (w_cap_mb * 1024 * 1024):
+        # Only gate >8MB lossless tracks if NO unclamped mtproto-do worker is eligible
+        eligible = [
+            w for w in (wp._cfg.get("workers") or [])
+            if wp._is_worker_eligible(w) and wp._get_rt(w["id"]).get("has_mtproto") is not False
+        ] if hasattr(wp, "_is_worker_eligible") else []
+        if eligible:
+            has_do = any(
+                wp._get_rt(w["id"]).get("mode") == "mtproto-do"
+                or wp._get_rt(w["id"]).get("max_window_mb") == 0
+                for w in eligible
+            )
+            if not has_do:
+                max_cap = max(int(wp._get_rt(w["id"]).get("max_window_mb") or 8) for w in eligible)
+                if sz_b > (max_cap * 1024 * 1024):
                     return None
     except Exception:
         pass
@@ -2935,9 +2942,9 @@ def _music_direct_worker_url(track, count_dispatch: bool = False, ttl: int = 172
             compression_method=int(track.get("zip_method") or 0),
             comp_size=int(track.get("zip_comp_size") or 0),
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug(f"[MusicAddon] CF Worker URL skipped for {track.get('id')}: {exc}")
         return None
-
 
 def _music_format_track_for_client(t, base_url):
     is_atmos = bool(t.get("isAtmos"))
@@ -5145,6 +5152,11 @@ async def _music_stream_audio(track_id, request):
     zip_comp_size = int(track.get("zip_comp_size") or 0)
     # Signal Accept-Ranges: none on large DEFLATE ZIP entries (>8 MB) so players skip 30-60s tail probes
     is_large_deflate = (zip_method == 8 and total_size > 8 * 1024 * 1024)
+    if is_large_deflate and is_range and start > 16 * 1024 * 1024:
+        return web.Response(
+            status=416,
+            headers=_music_cors_headers({"Accept-Ranges": "none", "Content-Range": f"bytes */{total_size}"}),
+        )
     resp_headers = _music_cors_headers({
         "Content-Type": content_type,
         "Accept-Ranges": "none" if is_large_deflate else "bytes",
