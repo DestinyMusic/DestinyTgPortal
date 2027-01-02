@@ -147,6 +147,8 @@ class WorkerPoolManager:
             "has_secret": None,
             "has_mtproto": None,
             "bot_slots": 0,
+            "stream_bot_slots": 0,
+            "music_bot_slots": 0,
             "parallel_bots": 1,
             "max_window_mb": 16,
             "has_portal_proxy": False,
@@ -317,6 +319,10 @@ class WorkerPoolManager:
                                 rt["has_mtproto"] = bool(body["has_mtproto"])
                             if isinstance(body.get("bot_slots"), int):
                                 rt["bot_slots"] = max(0, int(body["bot_slots"]))
+                            if isinstance(body.get("stream_bot_slots"), int):
+                                rt["stream_bot_slots"] = max(0, int(body["stream_bot_slots"]))
+                            if isinstance(body.get("music_bot_slots"), int):
+                                rt["music_bot_slots"] = max(0, int(body["music_bot_slots"]))
                             if isinstance(body.get("parallel_bots"), int):
                                 rt["parallel_bots"] = max(1, int(body["parallel_bots"]))
                             if isinstance(body.get("max_window_mb"), int):
@@ -426,9 +432,12 @@ class WorkerPoolManager:
                     if not rt.get("has_mtproto"):
                         to_sync.append(w["id"])
                     continue
-                expected_bots = await self.resolve_worker_bots(w)
-                if not rt.get("has_mtproto") or (
-                    expected_bots and int(rt.get("bot_slots") or 0) != len(expected_bots)
+                expected_bots, exp_stream, exp_music = await self.resolve_worker_bot_pools(w)
+                if (
+                    not rt.get("has_mtproto")
+                    or (expected_bots and int(rt.get("bot_slots") or 0) != len(expected_bots))
+                    or (exp_stream and int(rt.get("stream_bot_slots") or 0) != len(exp_stream))
+                    or (exp_music and int(rt.get("music_bot_slots") or 0) != len(exp_music))
                 ):
                     to_sync.append(w["id"])
             for wid in to_sync:
@@ -503,27 +512,34 @@ class WorkerPoolManager:
                 return w
         return None
 
-    async def resolve_worker_bots(self, worker: dict) -> list[str]:
-        bots = _clean_bot_tokens(worker.get("bot_tokens") or [])
-        if bots or self._db is None:
-            return bots
+    async def resolve_worker_bot_pools(self, worker: dict) -> tuple[list[str], list[str], list[str]]:
+        dedicated = _clean_bot_tokens(worker.get("bot_tokens") or [])
+        if dedicated or self._db is None:
+            return dedicated, dedicated, dedicated
         cursor = self._db.col.find({"$or": [
             {"stream_tokens": {"$exists": True, "$ne": []}},
             {"music_tokens": {"$exists": True, "$ne": []}},
             {"bot_tokens": {"$exists": True, "$ne": []}},
         ]})
-        collected = []
+        stream_raw, music_raw, fallback_raw = [], [], []
         async for doc in cursor:
             s_toks = doc.get("stream_tokens") or []
             m_toks = doc.get("music_tokens") or []
-            collected.extend(s_toks)
-            collected.extend(m_toks)
+            stream_raw.extend(s_toks)
+            music_raw.extend(m_toks)
             if not s_toks and not m_toks:
-                collected.extend(doc.get("bot_tokens") or [])
-        return _clean_bot_tokens(collected)
+                fallback_raw.extend(doc.get("bot_tokens") or [])
+        stream_bots = _clean_bot_tokens(stream_raw or fallback_raw)
+        music_bots = _clean_bot_tokens(music_raw or stream_bots or fallback_raw)
+        all_bots = _clean_bot_tokens(stream_bots + music_bots + fallback_raw)
+        return all_bots, stream_bots, music_bots
+
+    async def resolve_worker_bots(self, worker: dict) -> list[str]:
+        all_bots, _, _ = await self.resolve_worker_bot_pools(worker)
+        return all_bots
 
     async def sync_workers(self, worker_id: Optional[str] = None) -> tuple[int, list[str], dict]:
-        """Pushes signed api_id, api_hash, and bot_tokens (or stream_tokens fallback) via POST /api/sync."""
+        """Pushes signed api_id, api_hash, and per-pool bot counts via POST /api/sync."""
         api_id, api_hash = 0, ""
         for mod_name in ("config", "core.config"):
             if api_id and api_hash:
@@ -548,12 +564,14 @@ class WorkerPoolManager:
             for w in targets:
                 if not w.get("enabled") and not worker_id:
                     continue
-                bots = await self.resolve_worker_bots(w)
+                bots, stream_bots, music_bots = await self.resolve_worker_bot_pools(w)
                 body_str = json.dumps(
                     {
                         "api_id": api_id,
                         "api_hash": api_hash,
                         "bots": bots,
+                        "stream_bot_count": max(1, len(stream_bots)),
+                        "music_bot_count": max(1, len(music_bots)),
                         "portal_url": self.get_portal_url(),
                     },
                     separators=(",", ":"),
@@ -780,6 +798,7 @@ class WorkerPoolManager:
         inner_offset: int = 0,
         compression_method: int = 0,
         comp_size: int = 0,
+        dc_id: Optional[int] = None,
     ) -> Optional[str]:
         """
         Signed MTProto v3 stream URL for Telegram files of ANY size:
@@ -835,15 +854,19 @@ class WorkerPoolManager:
             return None
         is_unclamped_do = (w_rt.get("mode") == "mtproto-do") or (w_rt.get("max_window_mb") == 0)
 
+        pool_tag = "music" if feature == "music" else "stream"
         payload = {
             "v": 3 if (clean_parts or off_i > 0 or comp_m != 0) else 2,
             "k": "tg",
+            "pool": pool_tag,
             "cid": chat_id,
             "mid": int(message_id),
             "s": int(file_size),
             "w": 0 if is_unclamped_do else self._chunk_window_bytes(),
             "exp": int(time.time()) + int(ttl),
         }
+        if dc_id is not None and 1 <= int(dc_id) <= 5:
+            payload["dc"] = int(dc_id)
         if off_i > 0:
             payload["o"] = off_i
         if clean_parts:
