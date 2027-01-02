@@ -6667,6 +6667,58 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
     app_web.router.add_post("/api/admin/workers/select", _api_admin_workers_select)
     _CF_DC_KEY_LOCKS = defaultdict(asyncio.Lock)
     _CF_ISOLATED_DC_KEYS = {}  # (id(client), dc_id) -> base64 isolated 256-byte auth_key (never held open on VPS)
+    _CF_LIVE_DC_IPS_CACHE = {"ts": 0.0, "ips": {}}
+    _CF_LIVE_DC_IPS_LOCK = asyncio.Lock()
+    _CF_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+
+    async def _cf_get_live_dc_ips(client, force: bool = False) -> dict:
+        """Fetches live IPv4 MTProto DC IPs via Telegram help.GetConfig (cached 6h; never fails resolve)."""
+        now_m = time.monotonic()
+        age = now_m - float(_CF_LIVE_DC_IPS_CACHE["ts"] or 0.0)
+        if _CF_LIVE_DC_IPS_CACHE["ips"] and age < (60.0 if force else 21600.0):
+            return _CF_LIVE_DC_IPS_CACHE["ips"]
+        if client is None:
+            return _CF_LIVE_DC_IPS_CACHE["ips"]
+        async with _CF_LIVE_DC_IPS_LOCK:
+            now_m = time.monotonic()
+            age = now_m - float(_CF_LIVE_DC_IPS_CACHE["ts"] or 0.0)
+            if _CF_LIVE_DC_IPS_CACHE["ips"] and age < (60.0 if force else 21600.0):
+                return _CF_LIVE_DC_IPS_CACHE["ips"]
+            try:
+                cfg = await asyncio.wait_for(client.invoke(raw.functions.help.GetConfig()), timeout=5.0)
+                std_by_dc, media_by_dc = {}, {}
+                for opt in (getattr(cfg, "dc_options", None) or []):
+                    dc_id = int(getattr(opt, "id", 0) or 0)
+                    if dc_id < 1 or dc_id > 5:
+                        continue
+                    if (
+                        getattr(opt, "ipv6", False)
+                        or getattr(opt, "cdn", False)
+                        or getattr(opt, "tcpo_only", False)
+                    ):
+                        continue
+                    if int(getattr(opt, "port", 443) or 443) not in (443, 80):
+                        continue
+                    ip = str(getattr(opt, "ip_address", "") or "").strip()
+                    if not _CF_IPV4_RE.match(ip):
+                        continue
+                    bucket = media_by_dc if getattr(opt, "media_only", False) else std_by_dc
+                    arr = bucket.setdefault(str(dc_id), [])
+                    if ip not in arr:
+                        arr.append(ip)
+                merged = {}
+                for dc_s in ("1", "2", "3", "4", "5"):
+                    combined = list(dict.fromkeys(std_by_dc.get(dc_s, []) + media_by_dc.get(dc_s, [])))[:4]
+                    if combined:
+                        merged[dc_s] = combined
+                if merged:
+                    _CF_LIVE_DC_IPS_CACHE["ips"] = merged
+                    _CF_LIVE_DC_IPS_CACHE["ts"] = time.monotonic()
+                    logger.info(f"🌐 [CFResolve] Synced live Telegram DC IPs: {merged}")
+                    return merged
+            except Exception as exc:
+                logger.debug(f"[CFResolve] Live help.GetConfig skipped: {exc}")
+            return _CF_LIVE_DC_IPS_CACHE["ips"]
 
     async def _cf_get_dc_auth_key_b64(client, dc_id: int, force: bool = False) -> str:
         import base64
@@ -6879,11 +6931,13 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                         "size": int(getattr(media, "file_size", 0) or 0),
                         "mime": str(getattr(media, "mime_type", "") or "application/octet-stream"),
                     }
+                dc_ips = await _cf_get_live_dc_ips(client, force=force)
                 return web.json_response({
                     "ok": True,
                     "bot_id": bot_id,
                     "api_id": int(API_ID),
                     "dc_keys": dc_keys,
+                    "dc_ips": dc_ips,
                     "parts": parts_out,
                 })
             except Exception as exc:
