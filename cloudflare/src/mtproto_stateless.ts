@@ -627,11 +627,13 @@ export async function* streamTelegramStateless(
   signal?: AbortSignal
 ): AsyncGenerator<Uint8Array> {
   const physEndExcl = physStart + physLen;
-  const openSessions = new Map<number, EphemeralDcSession>();
+  const openPools = new Map<number, EphemeralDcSession[]>();
 
   const onAbort = () => {
-    for (const s of openSessions.values()) {
-      try { s.close(); } catch {}
+    for (const pool of openPools.values()) {
+      for (const s of pool) {
+        try { s.close(); } catch {}
+      }
     }
   };
   signal?.addEventListener("abort", onAbort, { once: true });
@@ -643,15 +645,33 @@ export async function* streamTelegramStateless(
       signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
     });
 
-  const getSession = async (dc: number): Promise<EphemeralDcSession> => {
-    let sess = openSessions.get(dc);
-    if (sess) return sess;
+  const openOneSession = async (dc: number): Promise<EphemeralDcSession> => {
     const keyB64 = bundle.dcKeys[String(dc)];
     if (!keyB64) throw new Error(`Missing MTProto auth_key for DC ${dc}`);
-    sess = new EphemeralDcSession(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
+    const sess = new EphemeralDcSession(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
     await sess.open();
-    openSessions.set(dc, sess);
     return sess;
+  };
+
+  const getPool = async (dc: number, wantCount: number): Promise<EphemeralDcSession[]> => {
+    let pool = openPools.get(dc);
+    if (!pool) {
+      pool = [];
+      openPools.set(dc, pool);
+    }
+    const missing = wantCount - pool.length;
+    if (missing > 0) {
+      const opened = await Promise.allSettled(
+        Array.from({ length: missing }, () => openOneSession(dc))
+      );
+      let firstErr: any = null;
+      for (const res of opened) {
+        if (res.status === "fulfilled") pool.push(res.value);
+        else if (!firstErr) firstErr = res.reason;
+      }
+      if (pool.length === 0 && firstErr) throw firstErr;
+    }
+    return pool;
   };
 
   try {
@@ -682,36 +702,51 @@ export async function* streamTelegramStateless(
       const totalToRead = toSkip + remaining;
       const numChunks = Math.ceil(totalToRead / effChunkSize);
 
-      let sess = await getSession(part.dc);
+      // Stripe large ranges across 4 parallel Telegram TCP sockets (bypasses ~1.1 MB/s per-socket throttle)
+      const wantSocks = numChunks >= 4 ? 4 : numChunks >= 2 ? 2 : 1;
+      const pool = await getPool(part.dc, wantSocks);
+      const sockCount = Math.min(wantSocks, pool.length);
+      const activePool = pool.slice(0, sockCount);
+      const PER_SOCK_PIPE = 2;
 
-      const reconnectSession = async () => {
-        try { sess.close(); } catch {}
-        openSessions.delete(part.dc);
-        sess = await getSession(part.dc);
-      };
+      const sendChunkOn = (sockIdx: number, idx: number) =>
+        activePool[sockIdx].sendGetFile(part, alignedStart + idx * effChunkSize, effChunkSize);
 
-      const sendChunk = (idx: number) =>
-        sess.sendGetFile(part, alignedStart + idx * effChunkSize, effChunkSize);
-      const inflight: Array<{ idx: number; msgId: bigint }> = [];
+      const inflight: Array<{ idx: number; sockIdx: number; msgId: bigint }> = [];
+      const perSockInflight = new Array<number>(sockCount).fill(0);
       let nextToSend = 0;
       let tcpRetries = 0;
-      const PIPELINE = Math.min(6, numChunks);
 
-      const fillPipeline = async (cap = PIPELINE) => {
-        while (nextToSend < numChunks && inflight.length < cap && !signal?.aborted) {
+      const fillPipeline = async () => {
+        while (nextToSend < numChunks && !signal?.aborted) {
+          const sockIdx = nextToSend % sockCount;
+          const cap = activePool[sockIdx].hasSalt() ? PER_SOCK_PIPE : 1;
+          if (perSockInflight[sockIdx] >= cap) break;
           const idx = nextToSend++;
-          const mid = await sendChunk(idx);
-          inflight.push({ idx, msgId: mid });
+          const mid = await sendChunkOn(sockIdx, idx);
+          perSockInflight[sockIdx] += 1;
+          inflight.push({ idx, sockIdx, msgId: mid });
         }
       };
 
-      await fillPipeline(sess.hasSalt() ? PIPELINE : 1);
+      const reconnectSocket = async (sockIdx: number) => {
+        try { activePool[sockIdx].close(); } catch {}
+        const fresh = await openOneSession(part.dc);
+        activePool[sockIdx] = fresh;
+        pool[sockIdx] = fresh;
+      };
+
+      await fillPipeline();
 
       while (inflight.length > 0 && remaining > 0 && !signal?.aborted) {
         const cur = inflight.shift()!;
+        perSockInflight[cur.sockIdx] = Math.max(0, perSockInflight[cur.sockIdx] - 1);
+
         let body: Uint8Array;
         try {
-          body = await sess.awaitResult(cur.msgId, () => sendChunk(cur.idx));
+          body = await activePool[cur.sockIdx].awaitResult(cur.msgId, () =>
+            sendChunkOn(cur.sockIdx, cur.idx)
+          );
         } catch (err: any) {
           if (signal?.aborted) break;
           if (err instanceof MtprotoRpcError && err.code === 420) {
@@ -721,24 +756,31 @@ export async function* streamTelegramStateless(
               tcpRetries += 1;
               await sleepAbortable((waitSec + 1) * 1000);
               if (signal?.aborted) break;
-              const retryMid = await sendChunk(cur.idx);
-              inflight.unshift({ idx: cur.idx, msgId: retryMid });
+              const retryMid = await sendChunkOn(cur.sockIdx, cur.idx);
+              perSockInflight[cur.sockIdx] += 1;
+              inflight.unshift({ idx: cur.idx, sockIdx: cur.sockIdx, msgId: retryMid });
               continue;
             }
           }
           const isRpc = err instanceof MtprotoRpcError;
           if (!isRpc && tcpRetries < 3) {
             tcpRetries += 1;
-            inflight.length = 0;
-            nextToSend = cur.idx;
-            await reconnectSession();
-            await fillPipeline(sess.hasSalt() ? PIPELINE : 1);
+            await reconnectSocket(cur.sockIdx);
+            const retryMid = await sendChunkOn(cur.sockIdx, cur.idx);
+            perSockInflight[cur.sockIdx] += 1;
+            inflight.unshift({ idx: cur.idx, sockIdx: cur.sockIdx, msgId: retryMid });
+            for (let i = 1; i < inflight.length; i++) {
+              if (inflight[i].sockIdx === cur.sockIdx) {
+                inflight[i].msgId = await sendChunkOn(cur.sockIdx, inflight[i].idx);
+              }
+            }
             continue;
           }
           throw err;
         }
+
         tcpRetries = 0;
-        await fillPipeline(PIPELINE);
+        await fillPipeline();
         let bytes = parseUploadFileBytes(body);
         if (bytes.byteLength === 0) break;
         if (toSkip > 0) {
@@ -756,9 +798,11 @@ export async function* streamTelegramStateless(
     }
   } finally {
     signal?.removeEventListener("abort", onAbort);
-    for (const s of openSessions.values()) {
-      s.close();
+    for (const pool of openPools.values()) {
+      for (const s of pool) {
+        s.close();
+      }
     }
-    openSessions.clear();
+    openPools.clear();
   }
 }
