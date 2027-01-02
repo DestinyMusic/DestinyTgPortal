@@ -27,7 +27,7 @@ except Exception:
     _v_rfuzz = None
 from datetime import datetime as _v_dt, timezone as _v_tz
 from email.utils import formatdate as _v_http_date
-from urllib.parse import quote, unquote, parse_qs, urlparse
+from urllib.parse import quote, unquote, parse_qs
 
 import aiohttp
 from aiohttp import web
@@ -350,6 +350,7 @@ def _v_cancel_live_queue(source_key: str = None):
     VIDEO_STATE["live_flush_task"] = None
 _VIDEO_DEFAULT_ICON_BYTES = None
 _VIDEO_HTTP_SESSION = None
+_VIDEO_STREAM_HTTP_SESSION = None
 _VIDEO_META_INFLIGHT = {}
 
 
@@ -357,11 +358,22 @@ async def _video_http():
     global _VIDEO_HTTP_SESSION
     if _VIDEO_HTTP_SESSION is None or _VIDEO_HTTP_SESSION.closed:
         _VIDEO_HTTP_SESSION = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=40, limit_per_host=12, ttl_dns_cache=300),
             timeout=aiohttp.ClientTimeout(total=12),
             headers={"User-Agent": "DestinyTG-Cinema/1.0"},
         )
     return _VIDEO_HTTP_SESSION
 
+
+async def _video_stream_http():
+    global _VIDEO_STREAM_HTTP_SESSION
+    if _VIDEO_STREAM_HTTP_SESSION is None or _VIDEO_STREAM_HTTP_SESSION.closed:
+        _VIDEO_STREAM_HTTP_SESSION = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(limit=64, limit_per_host=16, ttl_dns_cache=300),
+            timeout=aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60),
+            headers={"User-Agent": "DestinyTG-Cinema/1.0"},
+        )
+    return _VIDEO_STREAM_HTTP_SESSION
 
 async def _video_save_config_safe(cfg=None):
     async with _VIDEO_CFG_LOCK:
@@ -3551,9 +3563,11 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0, diag
                 base_f = name.split("/")[-1].split("\\")[-1]
                 if not base_f or base_f.startswith("._"):
                     continue
-                ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
+                ext = _v_safe_ext(base_f)
                 if ext in VIDEO_FILE_EXTS or (ext == "zip" and depth < 2):
                     cd_candidates.append((method, comp, uncomp, loc_off, name, base_f, ext, phys_sz))
+                elif uncomp >= 50 * 1024 * 1024 and ext not in VIDEO_AUDIO_ONLY_EXTS and ext not in _V_NON_VIDEO_EXTS:
+                    cd_candidates.append((method, comp, uncomp, loc_off, name, f"{base_f}.mkv", "mkv", phys_sz))
 
             if diag is not None:
                 diag.update({
@@ -3607,12 +3621,14 @@ async def _v_resolve_zip64_entries(zip_read, zip_size: int, depth: int = 0, diag
             if phys_sz > 0 and lh["data_offset"] + phys_sz <= zip_size:
                 base_f = lh["name"].split("/")[-1].split("\\")[-1]
                 if not base_f.startswith("._"):
-                    ext = base_f.rsplit(".", 1)[-1].lower() if "." in base_f else ""
-                    if ext in VIDEO_FILE_EXTS:
+                    ext = _v_safe_ext(base_f)
+                    if ext in VIDEO_FILE_EXTS or (lh["size"] >= 50 * 1024 * 1024 and ext != "zip" and ext not in VIDEO_AUDIO_ONLY_EXTS and ext not in _V_NON_VIDEO_EXTS):
+                        use_ext = ext if ext in VIDEO_FILE_EXTS else "mkv"
+                        use_base = base_f if ext in VIDEO_FILE_EXTS else f"{base_f}.mkv"
                         entries.append({
                             "name": lh["name"],
-                            "base": base_f,
-                            "ext": ext,
+                            "base": use_base,
+                            "ext": use_ext,
                             "data_offset": lh["data_offset"],
                             "size": lh["size"],
                             "method": lh["method"],
@@ -4877,6 +4893,21 @@ async def _v_parse_zip_message(msg, fallback_client, chat_id: int, topic_id=None
             "added_at": int(time.time()),
         }
         _v_refine_media_type(item, eff_cat)
+        if item.get("media_type") == "anime" and not item.get("is_anime_movie"):
+            abs_ep = item.get("abs_episode")
+            if abs_ep and item.get("imdb_id"):
+                m_s, m_e = await _v_map_abs_episode_via_cinemeta(item["imdb_id"], abs_ep)
+                if m_s is not None and m_e is not None:
+                    item["season"], item["episode"] = m_s, m_e
+            elif meta.get("fribb_season") is not None and int(meta["fribb_season"]) > 1 and int(item.get("season") or 1) == 1 and not abs_ep:
+                item["season"] = int(meta["fribb_season"])
+                if int(meta.get("fribb_ep_offset") or 0) > 0 and item.get("episode"):
+                    item["episode"] = int(item["episode"]) + int(meta["fribb_ep_offset"])
+        if item.get("media_type") in ("series", "anime", "asian_drama") and not item.get("is_anime_movie") and not item.get("is_asian_movie"):
+            if item.get("season") is None:
+                item["season"] = 1
+            if item.get("episode") is None:
+                item["episode"] = 1
         results.append({k: v for k, v in item.items() if v is not None})
     return results
 
@@ -5449,8 +5480,7 @@ async def _v_scan_single_source(client, src: dict, mode: str = "resume"):
         src["skipped_existing"] = 0
         src["error_count"] = 0
         await asyncio.to_thread(store.clear_scan_logs, "video", source_key)
-        if topic_id is None:
-            store.clear_video_msg_refs_for_chat(chat_id)
+        store.clear_video_msg_refs_for_chat(chat_id)
 
     src["status"] = "scanning"
     src["last_error"] = ""
@@ -6338,10 +6368,15 @@ def _video_check_webdav_auth(request) -> bool:
 
 
 def _video_root_url(request):
-    fwd_host = (request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    fwd_host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
     if fwd_host:
         wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
-        w_hosts = {urlparse(str(w.get("url") or "")).netloc.lower() for w in ((getattr(wp, "_cfg", None) or {}).get("workers") or [])}
+        w_hosts = set()
+        if wp is not None:
+            for w in (getattr(wp, "_cfg", {}).get("workers") or []):
+                u = str(w.get("url") or "")
+                if "://" in u:
+                    w_hosts.add(u.split("://", 1)[1].split("/", 1)[0].lower())
         if fwd_host.lower() in w_hosts or fwd_host.lower().endswith(".workers.dev"):
             return f"https://{fwd_host}/stremio"
     cfg = VIDEO_STATE.get("config") or {}
@@ -6629,7 +6664,7 @@ async def _v_manifest_handler(request):
         "logo": logo_url,
         "resources": [
             "catalog",
-            {"name": "meta", "types": ["other", "movie", "series"], "idPrefixes": ["destiny_", "anilist:", "kitsu:", "tmdb:", "tt", "httpidx_"]},
+            {"name": "meta", "types": ["other", "movie", "series"], "idPrefixes": ["destiny_", "anilist:", "kitsu:", "tmdb:", "httpidx_"]},
             {"name": "stream", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:", "httpidx_"]},
             {"name": "subtitles", "types": ["movie", "series"], "idPrefixes": ["tt", "tmdb:", "kitsu:", "destiny_", "anilist:"]},
         ],
@@ -7306,67 +7341,7 @@ async def _v_fetch_multi_ratings(
         except Exception:
             pass
 
-    # 1b. Zero-key public JSON API (whatson-api: IMDb + Letterboxd + Rotten Tomatoes + Metacritic + TMDB)
     wo_hit = False
-    if not mdblist_key and ((imdb_id and imdb_id.startswith("tt")) or tmdb_id):
-        wo_params = {"item_type": "movie" if is_movie else "tvshow"}
-        if imdb_id and imdb_id.startswith("tt"):
-            wo_params["imdbId"] = imdb_id
-        else:
-            wo_params["tmdbId"] = str(tmdb_id)
-        try:
-            async with sess.get(
-                "https://whatson-api.onrender.com/",
-                params=wo_params,
-                timeout=aiohttp.ClientTimeout(total=8),
-            ) as resp:
-                if resp.status == 200:
-                    wdata = await resp.json()
-                    wres = (wdata.get("results") or [None])[0]
-                    if isinstance(wres, dict):
-                        wo_hit = True
-
-                        def _wo_num(obj, *keys):
-                            if not isinstance(obj, dict):
-                                return None
-                            for k in keys:
-                                v = obj.get(k)
-                                if v is not None:
-                                    try:
-                                        fv = float(v)
-                                        if fv > 0:
-                                            return fv
-                                    except Exception:
-                                        pass
-                            return None
-
-                        im_v = _wo_num(wres.get("imdb"), "users_rating")
-                        if im_v and im_v <= 10:
-                            scores["imdb"] = f"{im_v:.1f}"
-
-                        lb_v = _wo_num(wres.get("letterboxd"), "users_rating")
-                        if lb_v and lb_v <= 5.0:
-                            scores["letterboxd"] = f"{lb_v:.1f}"
-
-                        rt_v = _wo_num(wres.get("rotten_tomatoes"), "critics_rating", "users_rating")
-                        if rt_v:
-                            pct = int(round(rt_v))
-                            if 1 <= pct <= 100:
-                                scores["rt"] = f"{pct}%"
-
-                        mc_v = _wo_num(wres.get("metacritic"), "critics_rating")
-                        if mc_v:
-                            mci = int(round(mc_v))
-                            if 1 <= mci <= 100:
-                                scores["metacritic"] = str(mci)
-
-                        tm_v = _wo_num(wres.get("tmdb"), "users_rating")
-                        if tm_v:
-                            tmi = int(round(tm_v * 10 if tm_v <= 10 else tm_v))
-                            if 1 <= tmi <= 100:
-                                scores["tmdb"] = f"{tmi}%"
-        except Exception:
-            pass
 
     # 2. Zero-key parallel public fetchers
     tasks = {}
@@ -7982,7 +7957,7 @@ async def _v_catalog_handler(request):
         return web.json_response({"metas": hub_metas}, headers=_v_cors_headers({"Cache-Control": "public, max-age=300"}))
 
     base = _video_base_url(request)
-    raw_posters = request.query.get("raw_posters") == "1"
+    raw_posters = (request.query.get("raw_posters") == "1") or bool((VIDEO_STATE.get("config") or {}).get("raw_posters", False))
 
     if cat_id in ("httpidx_movies", "httpidx_series") and "http_index_catalog_metas_async" in globals():
         req_t = "movie" if cat_id == "httpidx_movies" else "series"
@@ -8072,7 +8047,8 @@ async def _v_meta_handler(request):
     base = _video_base_url(request)
     first = next((i for i in items if i.get("poster")), items[0])
     imdb_l = str(first.get("imdb_id") or "").lower()
-    badged_poster = f"{base}/poster/{quote(str(lookup_id), safe='')}.jpg?t={req_type}" if first.get("poster") else None
+    use_raw_p = (request.query.get("raw_posters") == "1") or bool((VIDEO_STATE.get("config") or {}).get("raw_posters", False))
+    badged_poster = (first.get("poster") if use_raw_p else f"{base}/poster/{quote(str(lookup_id), safe='')}.jpg?t={req_type}") if first.get("poster") else None
     meta_obj = {
         "id": raw_id,
         "type": req_type,
@@ -8368,7 +8344,7 @@ async def _v_stream_handler(request):
                     preset=preset,
                     base_url=base,
                 ),
-                timeout=float(os.environ.get("HTTP_INDEX_STREAM_TIMEOUT", "5.0") or 5.0),
+                timeout=float(os.environ.get("HTTP_INDEX_STREAM_TIMEOUT", "3.5") or 3.5),
             )
             if hi_streams:
                 streams.extend(hi_streams)
@@ -8841,34 +8817,66 @@ async def _v_m3u_handler(request):
             "Content-Disposition": 'inline; filename="destiny_cinema.m3u"',
         }),
     )
+    import threading
     await resp.prepare(request)
     await resp.write(b"#EXTM3U\n")
-    it = store.iter_video_items_m3u(batch_size=1000)
 
-    def _next_chunk():
-        lines = []
-        for _ in range(300):
-            v = next(it, None)
-            if v is None:
-                break
-            grp = f"{v.get('sourceFolder') or 'Cinema'} / {(v.get('media_type') or 'movie').title()}"
-            logo = f' tvg-logo="{v["poster"]}"' if v.get("poster") else ""
-            ep_tag = f" S{int(v['season']):02d}E{int(v['episode']):02d}" if (v.get("season") and v.get("episode")) else ""
-            part_tag = f" - Part {int(v['segment_part'])}" if v.get("segment_part") else ""
-            label = f"{v.get('title') or v.get('clean_title')}{ep_tag}{part_tag} [{v.get('resolution') or 'HD'}]"
-            safe_fn = quote(v.get("_dav_filename") or v.get("fileName") or f"{v['id']}.mkv", safe="-_.~(),'!+;=@")
-            lines.append(f'#EXTINF:-1{logo} group-title="{grp}",{label}\n{base}/video/{v["id"]}/{safe_fn}\n')
-        return "".join(lines).encode("utf-8") if lines else b""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue(maxsize=4)
+    stop_ev = threading.Event()
 
+    def _put_safe(item):
+        fut = asyncio.run_coroutine_threadsafe(q.put(item), loop)
+        while not stop_ev.is_set():
+            try:
+                fut.result(timeout=0.5)
+                return
+            except Exception:
+                if fut.done():
+                    return
+
+    def _producer():
+        it = store.iter_video_items_m3u(batch_size=1000)
+        try:
+            lines = []
+            for v in it:
+                if stop_ev.is_set():
+                    break
+                grp = f"{v.get('sourceFolder') or 'Cinema'} / {(v.get('media_type') or 'movie').title()}"
+                logo = f' tvg-logo="{v["poster"]}"' if v.get("poster") else ""
+                ep_tag = f" S{int(v['season']):02d}E{int(v['episode']):02d}" if (v.get("season") and v.get("episode")) else ""
+                part_tag = f" - Part {int(v['segment_part'])}" if v.get("segment_part") else ""
+                label = f"{v.get('title') or v.get('clean_title')}{ep_tag}{part_tag} [{v.get('resolution') or 'HD'}]"
+                safe_fn = quote(v.get("_dav_filename") or v.get("fileName") or f"{v['id']}.mkv", safe="-_.~(),'!+;=@")
+                lines.append(f'#EXTINF:-1{logo} group-title="{grp}",{label}\n{base}/video/{v["id"]}/{safe_fn}\n')
+                if len(lines) >= 300:
+                    _put_safe("".join(lines).encode("utf-8"))
+                    lines.clear()
+            if lines and not stop_ev.is_set():
+                _put_safe("".join(lines).encode("utf-8"))
+        finally:
+            it.close()
+            try:
+                asyncio.run_coroutine_threadsafe(q.put(None), loop)
+            except Exception:
+                pass
+
+    prod_task = asyncio.create_task(asyncio.to_thread(_producer))
     try:
         while True:
-            payload = await asyncio.to_thread(_next_chunk)
-            if not payload:
+            payload = await q.get()
+            if payload is None:
                 break
             await resp.write(payload)
         await resp.write_eof()
     finally:
-        it.close()
+        stop_ev.set()
+        while not q.empty():
+            try:
+                q.get_nowait()
+            except Exception:
+                break
+        await asyncio.gather(prod_task, return_exceptions=True)
     return resp
 
 # ------------------------------------------------------------------------------
@@ -8977,7 +8985,13 @@ def _v_build_dav_catalog_index():
         fl = f_entry["fname"].lower()
         if fl not in node["file_seen"]:
             node["file_seen"].add(fl)
-            node["files"].append((f_entry, mtime_override or f_entry["added_at"]))
+            slim = {
+                "id": f_entry["id"],
+                "fname": f_entry["fname"],
+                "sizeBytes": f_entry["sizeBytes"],
+                "mimeType": f_entry["mimeType"],
+            }
+            node["files"].append((slim, mtime_override or f_entry["added_at"]))
 
     def _add_series_show(root_tuple: tuple, rec: dict, mtime_override: int = 0):
         show_tuple = root_tuple + (rec["title_dir"],)
@@ -9583,6 +9597,89 @@ async def _api_video_save_settings(request):
     return web.json_response({"status": "success", "message": "Cinema / Stremio settings saved!"})
 
 
+async def _v_resolve_source(raw_input: str):
+    parse_fn = globals().get("_music_parse_source_input")
+    if callable(parse_fn):
+        chat_ref, topic_id = parse_fn(raw_input)
+    else:
+        t = str(raw_input or "").strip()
+        chat_ref, topic_id = (int(t) if t.lstrip("-").isdigit() else t), None
+    if chat_ref is None:
+        return None, "Invalid channel/group/topic format."
+
+    uclient = await _v_get_history_client()
+    client = uclient or app
+    cid, peer_kind = await resolve_and_cache_peer(client, chat_ref)
+    title, chat_type = None, "chat"
+
+    async def _try_get_chat(c_obj, target_id):
+        ch = await c_obj.get_chat(target_id)
+        return ch.id, (ch.title or getattr(ch, "first_name", None) or str(ch.id)), str(getattr(ch, "type", "chat")).replace("ChatType.", "").lower()
+
+    try:
+        cid, title, chat_type = await _try_get_chat(client, cid)
+    except Exception:
+        candidates = [cid]
+        if isinstance(cid, int) and cid > 0 and peer_kind not in ("user", "bot"):
+            candidates.append(int(f"-100{cid}"))
+        warm_fn = globals().get("_music_warm_peer_from_dialogs")
+        if uclient and callable(warm_fn):
+            for cand in candidates:
+                if isinstance(cand, int):
+                    ft, fct = await warm_fn(uclient, cand)
+                    if ft:
+                        cid, title, chat_type = cand, ft, fct
+                        try:
+                            cid, title, chat_type = await _try_get_chat(uclient, cand)
+                        except Exception:
+                            pass
+                        break
+        if not title:
+            owner_id = int(VIDEO_STATE.get("owner_user_id") or 0)
+            for bot_c in [app] + list(USER_STREAM_BOTS.get(owner_id, [])):
+                for cand in candidates:
+                    try:
+                        cid, title, chat_type = await _try_get_chat(bot_c, cand)
+                        break
+                    except Exception:
+                        continue
+                if title:
+                    break
+
+    if not title or not isinstance(cid, int):
+        return None, f"Could not resolve '{raw_input}'. Make sure your Telegram session is connected and a member of that channel/group."
+
+    if topic_id is not None:
+        try:
+            topic_suffix = await get_topic_title(client, cid, topic_id)
+            if topic_suffix:
+                title += topic_suffix
+        except Exception:
+            title += f" (Topic {topic_id})"
+
+    return {
+        "key": _v_make_source_key(cid, topic_id),
+        "chat_id": int(cid),
+        "topic_id": int(topic_id) if topic_id is not None else None,
+        "title": title,
+        "chat_type": chat_type,
+        "raw_input": str(raw_input).strip(),
+        "enabled": True,
+        "resume_offset_id": 0,
+        "highest_msg_id": 0,
+        "completed": False,
+        "scanned_count": 0,
+        "indexed_count": 0,
+        "matched_count": 0,
+        "unmatched_count": 0,
+        "skipped_non_video": 0,
+        "skipped_existing": 0,
+        "error_count": 0,
+        "status": "idle",
+        "last_error": "",
+    }, None
+
+
 async def _api_video_add_source(request):
     uid = request["authenticated_user_id"]
     if not await db.has_permission(uid, "allow_stremio"):
@@ -9606,7 +9703,7 @@ async def _api_video_add_source(request):
     existing_keys = {s["key"] for s in cfg["sources"]}
 
     for item in raw_items:
-        src, err = await _music_resolve_source(item)
+        src, err = await _v_resolve_source(item)
         if err:
             errors.append(err)
             continue
