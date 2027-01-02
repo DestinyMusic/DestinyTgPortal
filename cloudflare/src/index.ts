@@ -1,26 +1,21 @@
-import {
-  MtprotoRpcError,
-  PhysicalSegment,
-  ResolvedMediaBundle,
-  streamTelegramStateless,
-} from "./mtproto_stateless";
+import { MtprotoRpcError } from "./mtproto_stateless";
 import { getCryptoStatus } from "./aes_ige";
+export { TgBotDO } from "./tg_bot_do";
 
 export interface Env {
   STREAM_SECRET: string;
   PORTAL_URL?: string;
   MAX_WINDOW_MB?: string;
   TG_CHUNK_KB?: string;
+  TG_BOT_DO: DurableObjectNamespace;
 }
 
 type TgPartTuple = [number, number];
 
-const WORKER_VERSION = 5;
-const DEFAULT_WINDOW_MB = 3; // Aligned 3x1MB chunks stay safely under Free-tier 10ms CPU
+const WORKER_VERSION = 6;
+const DEFAULT_WINDOW_MB = 0; // 0 = unlimited unclamped streaming inside SQLite Durable Object
 const EDGE_CACHE_MAX_BYTES = 1024 * 1024;
 const SYNC_MAX_AGE_SEC = 300;
-const RESOLVE_CACHE_TTL_MS = 25 * 60 * 1000;
-const RESOLVE_CACHE_MAX = 200;
 const PROXY_REDIRECT_TTL_MS = 5 * 60 * 1000;
 const PROXY_REDIRECT_MAX = 200;
 const TEXT_ENCODER = new TextEncoder();
@@ -33,9 +28,7 @@ let _cachedHmacKey: CryptoKey | null = null;
 let _syncedPortalUrl = "";
 let _syncedBotCount = 0;
 
-const _resolveCache = new Map<string, { bundle: ResolvedMediaBundle; expiresAt: number }>();
 const _proxyRedirectCache = new Map<string, { kind: string; payload: any; expiresAt: number }>();
-const _botFloodUntil = new Map<string, number>();
 
 function utcDayNow(): string {
   return new Date().toISOString().slice(0, 10);
@@ -58,9 +51,15 @@ function corsHeaders(extra: Record<string, string> = {}): Record<string, string>
     "Access-Control-Expose-Headers":
       "Content-Range, Content-Length, Accept-Ranges, Content-Type, Content-Disposition, X-Destiny-Worker, X-Destiny-Cache",
     "Access-Control-Max-Age": "86400",
-    "X-Destiny-Worker": `v${WORKER_VERSION}-mtproto-stateless`,
+    "X-Destiny-Worker": `v${WORKER_VERSION}-mtproto-do`,
     ...extra,
   };
+}
+
+function bytesToB64(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
 }
 
 function contentDispositionHeader(filename: string): string | null {
@@ -104,7 +103,7 @@ async function getHmacKey(secret: string): Promise<CryptoKey> {
   return _cachedHmacKey;
 }
 
-async function signPortalHeaders(secret: string, method: string, path: string, bodyStr = ""): Promise<Record<string, string>> {
+export async function signPortalHeaders(secret: string, method: string, path: string, bodyStr = ""): Promise<Record<string, string>> {
   const ts = String(Math.floor(Date.now() / 1000));
   const key = await getHmacKey(secret);
   const sigBuf = await crypto.subtle.sign(
@@ -172,7 +171,12 @@ function getPortalOrigin(env: Env): string {
 }
 
 function clampWindowBytes(requested: any, env: Env): number {
-  const maxMb = Math.max(1, Math.min(64, Number(env.MAX_WINDOW_MB || DEFAULT_WINDOW_MB)));
+  const envRaw = env.MAX_WINDOW_MB !== undefined ? Number(env.MAX_WINDOW_MB) : DEFAULT_WINDOW_MB;
+  // 0 = truly unlimited unclamped streaming inside TgBotDO (ignores legacy payload.w caps)
+  if (!Number.isFinite(envRaw) || envRaw <= 0) {
+    return 0;
+  }
+  const maxMb = Math.max(1, Math.min(512, envRaw));
   const maxBytes = maxMb * 1024 * 1024;
   const req = Number(requested || maxBytes);
   if (!Number.isFinite(req) || req <= 0) return maxBytes;
@@ -267,73 +271,21 @@ function parseTgParts(rawParts: any): TgPartTuple[] | undefined {
   return out;
 }
 
-function activeExcludedBots(): string[] {
-  const now = Date.now();
-  const out: string[] = [];
-  for (const [bid, until] of _botFloodUntil.entries()) {
-    if (until > now) out.push(bid);
-    else _botFloodUntil.delete(bid);
+async function loadPersistedConfig(env: Env): Promise<{ portalUrl: string; botCount: number }> {
+  const localPortal = getPortalOrigin(env);
+  if (localPortal && _syncedBotCount > 0) {
+    return { portalUrl: localPortal, botCount: _syncedBotCount };
   }
-  return out;
-}
-
-async function resolveViaPortal(
-  env: Env,
-  chatId: string | number,
-  msgIds: number[],
-  forceRefresh = false,
-  extraExclude: string[] = []
-): Promise<ResolvedMediaBundle> {
-  const portal = getPortalOrigin(env);
-  if (!portal) {
-    throw { status: 503, msg: "PORTAL_URL secret is not configured on Worker." };
-  }
-
-  const uniqueMids = Array.from(new Set(msgIds)).sort((a, b) => a - b);
-  const cacheKey = `${chatId}:${uniqueMids.join(",")}`;
-  const now = Date.now();
-  const excluded = new Set([...activeExcludedBots(), ...extraExclude]);
-
-  if (!forceRefresh) {
-    const hit = _resolveCache.get(cacheKey);
-    if (hit && now < hit.expiresAt && !excluded.has(hit.bundle.botId)) {
-      return hit.bundle;
+  try {
+    const cfgStub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName("config"));
+    const resp = await cfgStub.fetch("https://do.internal/config", { method: "GET" });
+    if (resp.ok) {
+      const data = (await resp.json()) as any;
+      if (data?.portal_url) _syncedPortalUrl = normalizePortalOrigin(data.portal_url);
+      if (Number(data?.bot_count) > 0) _syncedBotCount = Number(data.bot_count);
     }
-  }
-
-  const qs = new URLSearchParams({
-    cid: String(chatId),
-    mids: uniqueMids.join(","),
-  });
-  if (forceRefresh) qs.set("force", "1");
-  if (excluded.size > 0) qs.set("exclude", Array.from(excluded).join(","));
-
-  const path = "/api/cf/resolve";
-  const headers = await signPortalHeaders(String(env.STREAM_SECRET || ""), "GET", path, "");
-  const resp = await fetch(`${portal}${path}?${qs.toString()}`, { method: "GET", headers });
-  if (!resp.ok) {
-    const txt = await resp.text().catch(() => "");
-    throw { status: 502, msg: `Portal resolve failed (HTTP ${resp.status}): ${txt.slice(0, 140)}` };
-  }
-
-  const data = (await resp.json()) as any;
-  if (!data?.ok || !data?.dc_keys || !data?.parts) {
-    throw { status: 502, msg: `Invalid resolve payload: ${data?.error || "empty"}` };
-  }
-
-  const bundle: ResolvedMediaBundle = {
-    botId: String(data.bot_id || "0"),
-    apiId: Number(data.api_id || 0),
-    dcKeys: data.dc_keys,
-    parts: data.parts,
-  };
-
-  if (_resolveCache.size >= RESOLVE_CACHE_MAX) {
-    const oldest = _resolveCache.keys().next().value;
-    if (oldest) _resolveCache.delete(oldest);
-  }
-  _resolveCache.set(cacheKey, { bundle, expiresAt: now + RESOLVE_CACHE_TTL_MS });
-  return bundle;
+  } catch {}
+  return { portalUrl: getPortalOrigin(env), botCount: Math.max(1, _syncedBotCount) };
 }
 
 async function handleApiSync(request: Request, env: Env): Promise<Response> {
@@ -363,16 +315,35 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
   try {
     const parsed = JSON.parse(bodyStr || "{}");
     const rawPortal = String(parsed.portal_url ?? parsed.portalUrl ?? "").trim().replace(/\/+$/, "");
-    if (rawPortal) _syncedPortalUrl = rawPortal;
-    if (Array.isArray(parsed.bots)) _syncedBotCount = parsed.bots.length;
-    _resolveCache.clear();
+    if (rawPortal) _syncedPortalUrl = normalizePortalOrigin(rawPortal);
+    const botCount = Array.isArray(parsed.bots) ? parsed.bots.length : _syncedBotCount;
+    if (botCount > 0) _syncedBotCount = botCount;
     _proxyRedirectCache.clear();
-    _botFloodUntil.clear();
+
     const portal = getPortalOrigin(env);
+    // Persist portal origin & bot slot count in SQLite DO so isolate cold starts never lose sync
+    const cleanBots = Array.isArray(parsed.bots)
+      ? parsed.bots.map((b: any) => String(b || "").trim()).filter(Boolean)
+      : [];
+    const cfgStub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName("config"));
+    await cfgStub.fetch("https://do.internal/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        portal_url: portal,
+        bot_count: Math.max(1, cleanBots.length || _syncedBotCount),
+        api_id: Number(parsed.api_id || 0),
+        api_hash: String(parsed.api_hash || ""),
+        bots: cleanBots,
+        clear_caches: true,
+      }),
+    });
+
     return new Response(
       JSON.stringify({
         ok: true,
-        source: "stateless",
+        source: "mtproto-do",
+        durable_objects: true,
         bot_slots: Math.max(1, _syncedBotCount),
         has_mtproto: Boolean(portal),
         has_portal_proxy: Boolean(portal),
@@ -387,7 +358,7 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
   }
 }
 
-async function handleTgStateless(
+async function handleTgViaDO(
   request: Request,
   payload: any,
   env: Env,
@@ -403,11 +374,8 @@ async function handleTgStateless(
   if (!chatId || !messageId || totalSize <= 0) {
     return new Response("Invalid MTProto token payload.", { status: 400, headers: corsHeaders() });
   }
-  if (compMethod !== 0) {
-    return new Response("DEFLATE ZIPs require server fallback in stateless mode.", {
-      status: 501,
-      headers: corsHeaders(),
-    });
+  if (compMethod !== 0 && compMethod !== 8) {
+    return new Response("Unsupported compression method.", { status: 501, headers: corsHeaders() });
   }
 
   const windowBytes = clampWindowBytes(payload.w, env);
@@ -416,29 +384,25 @@ async function handleTgStateless(
   const parsed = rangeHdr ? parseRange(rangeHdr, totalSize, windowBytes, innerOffset, chunkSize) : null;
   const cd = contentDispositionHeader(payload.n || "");
 
-  // Non-Range HEAD must report the full file size (200 OK), not the clamped window
-  if (request.method === "HEAD" && !parsed) {
-    const headHeaders: Record<string, string> = {
-      "Content-Type": payload.m || "application/octet-stream",
-      "Accept-Ranges": "bytes",
-      "Content-Length": String(totalSize),
-      "Cache-Control": "private, max-age=3600",
-    };
-    if (cd) headHeaders["Content-Disposition"] = cd;
-    return new Response(null, { status: 200, headers: corsHeaders(headHeaders) });
-  }
-
   const start = parsed ? parsed.start : 0;
-  // Clamp even non-Range GET requests to an aligned chunk boundary so Free CPU never overflows
   const end = parsed
     ? parsed.end
-    : alignClampedEnd(0, totalSize - 1, totalSize, windowBytes, innerOffset, chunkSize);
+    : (windowBytes > 0
+        ? alignClampedEnd(0, totalSize - 1, totalSize, windowBytes, innerOffset, chunkSize)
+        : totalSize - 1);
   const expectedLen = end - start + 1;
   const status: 200 | 206 = parsed || end < totalSize - 1 ? 206 : 200;
 
+  const isLargeDeflate = compMethod === 8 && totalSize > 8 * 1024 * 1024;
+  if (isLargeDeflate && parsed && start > 16 * 1024 * 1024) {
+    return new Response("Seek beyond 16 MB unsupported on DEFLATE ZIP.", {
+      status: 416,
+      headers: corsHeaders({ "Accept-Ranges": "none", "Content-Range": `bytes */${totalSize}` }),
+    });
+  }
   const baseHeaders: Record<string, string> = {
     "Content-Type": payload.m || "application/octet-stream",
-    "Accept-Ranges": "bytes",
+    "Accept-Ranges": isLargeDeflate ? "none" : "bytes",
     "Content-Length": String(expectedLen),
     "Cache-Control": "private, max-age=3600",
   };
@@ -447,16 +411,17 @@ async function handleTgStateless(
   }
   if (cd) baseHeaders["Content-Disposition"] = cd;
 
+  // Answer all HEAD requests straight in the isolate (0 DO wake, 0 GB-s burned)
   if (request.method === "HEAD") {
     return new Response(null, { status, headers: corsHeaders(baseHeaders) });
   }
 
-  // 1. Edge Cache for small header/tail probes (<= 1 MB)
-  const isCacheableProbe = expectedLen <= EDGE_CACHE_MAX_BYTES;
+  // 1. Edge Cache for small header/tail probes (<= 1 MB, 0 DO wake on HIT)
+  const isCacheableProbe = compMethod === 0 && expectedLen <= EDGE_CACHE_MAX_BYTES;
   const cache = (caches as any).default as Cache | undefined;
   let cacheKey: Request | null = null;
   if (isCacheableProbe && cache) {
-    const keyUrl = `https://edge-cache.destiny.internal/tg5/${encodeURIComponent(String(chatId))}/${messageId}/${innerOffset}/${start}-${end}`;
+    const keyUrl = `https://edge-cache.destiny.internal/tg6/${encodeURIComponent(String(chatId))}/${messageId}/${innerOffset}/${start}-${end}`;
     cacheKey = new Request(keyUrl, { method: "GET" });
     const hit = await cache.match(cacheKey);
     if (hit) {
@@ -466,94 +431,62 @@ async function handleTgStateless(
     }
   }
 
-  // 2. Build physical byte segments across single file or .001 / ZIP64 split parts
-  let segments: PhysicalSegment[];
-  if (parts && parts.length > 0) {
-    let cursor = 0;
-    segments = parts.map(([mid, sz]) => {
-      const seg: PhysicalSegment = { msgId: mid, start: cursor, end: cursor + sz, size: sz };
-      cursor += sz;
-      return seg;
+  // 2. Ensure portal origin & bot slot count are available (survives cold starts)
+  const { portalUrl, botCount } = await loadPersistedConfig(env);
+  if (!portalUrl) {
+    return new Response("PORTAL_URL secret is not configured on Worker.", {
+      status: 503,
+      headers: corsHeaders(),
     });
-  } else {
-    const singleEnd = Math.max(totalSize, innerOffset + end + 1);
-    segments = [{ msgId: messageId, start: 0, end: singleEnd, size: singleEnd }];
   }
 
-  const physStart = innerOffset + start;
-  const physEndExcl = physStart + expectedLen;
-  const neededMids = segments
-    .filter((s) => s.end > physStart && s.start < physEndExcl)
-    .map((s) => s.msgId);
+  // 3. Deterministic DO slot by messageId: same file hits same warm DO (salt + resolve cache),
+  //    different files spread across parallel bot slots
+  const slotIdx = Math.abs(messageId) % Math.max(1, botCount);
+  const stub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`slot:${slotIdx}`));
 
-  const excludeBots: string[] = [];
+  const doPayload = {
+    cid: chatId,
+    mid: messageId,
+    s: totalSize,
+    o: innerOffset,
+    z: compMethod,
+    cs: Number(payload.cs || 0),
+    p: parts,
+    start,
+    end,
+    chunkSize,
+    portalUrl,
+  };
 
-  // 3. Prime first chunk before sending HTTP headers so FILE_REFERENCE_EXPIRED / FLOOD_WAIT retry cleanly
-  let bundle = await resolveViaPortal(env, chatId, neededMids, false);
-  let gen!: AsyncGenerator<Uint8Array>;
-  let firstChunk!: Uint8Array;
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    gen = streamTelegramStateless(bundle, segments, physStart, expectedLen, chunkSize, request.signal);
-    try {
-      const first = await gen.next();
-      if (first.done || !first.value) {
-        throw new Error("Telegram returned empty stream.");
-      }
-      firstChunk = first.value;
-      break;
-    } catch (err: any) {
-      gen.return(undefined).catch(() => {});
-      const msg = String(err?.rpcMessage || err?.message || "").toUpperCase();
-      if (attempt < 2 && (msg.includes("FILE_REFERENCE") || msg.includes("LOCATION_INVALID") || msg.includes("AUTH_KEY") || msg.includes("TRANSPORT_ERROR_-404"))) {
-        bundle = await resolveViaPortal(env, chatId, neededMids, true, excludeBots);
-        continue;
-      }
-      if (attempt < 2 && msg.includes("FLOOD_WAIT")) {
-        const m = msg.match(/FLOOD_WAIT_(\d+)/);
-        const waitSec = m ? Math.max(15, Math.min(1800, Number(m[1]))) : 60;
-        _botFloodUntil.set(bundle.botId, Date.now() + waitSec * 1000);
-        excludeBots.push(bundle.botId);
-        bundle = await resolveViaPortal(env, chatId, neededMids, true, excludeBots);
-        continue;
-      }
-      throw err;
-    }
-  }
-
-  let pendingFirst: Uint8Array | null = firstChunk;
-  const bodyStream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        if (pendingFirst) {
-          const c = pendingFirst;
-          pendingFirst = null;
-          controller.enqueue(c);
-          return;
-        }
-        const { done, value } = await gen.next();
-        if (done || !value) {
-          controller.close();
-          return;
-        }
-        controller.enqueue(value);
-      } catch (err) {
-        controller.error(err);
-      }
-    },
-    cancel() {
-      gen.return(undefined).catch(() => {});
-    },
+  const doHeaders = new Headers({
+    "X-Destiny-Payload-B64": bytesToB64(TEXT_ENCODER.encode(JSON.stringify(doPayload))),
   });
 
-  if (isCacheableProbe && cache && cacheKey) {
-    const [forClient, forCache] = bodyStream.tee();
-    const cacheHdrs = corsHeaders({ ...baseHeaders, "Cache-Control": "public, max-age=86400" });
-    ctx.waitUntil(cache.put(cacheKey, new Response(forCache, { status: 200, headers: cacheHdrs })));
-    return new Response(forClient, { status, headers: corsHeaders({ ...baseHeaders, "X-Destiny-Cache": "MISS" }) });
+  const doResp = await stub.fetch(
+    new Request("https://do.internal/stream", {
+      method: "GET",
+      headers: doHeaders,
+      signal: request.signal,
+    })
+  );
+
+  if (!doResp.ok || !doResp.body) {
+    const errTxt = await doResp.text().catch(() => "Durable Object stream error.");
+    return new Response(errTxt, { status: doResp.status || 502, headers: corsHeaders() });
   }
 
-  return new Response(bodyStream, { status, headers: corsHeaders(baseHeaders) });
+  if (isCacheableProbe && cache && cacheKey) {
+    const [forClient, forCache] = doResp.body.tee();
+    const cacheHdrs = corsHeaders({ ...baseHeaders, "Cache-Control": "public, max-age=86400" });
+    ctx.waitUntil(cache.put(cacheKey, new Response(forCache, { status: 200, headers: cacheHdrs })));
+    return new Response(forClient, {
+      status,
+      headers: corsHeaders({ ...baseHeaders, "X-Destiny-Cache": "MISS" }),
+    });
+  }
+
+  return new Response(doResp.body, { status, headers: corsHeaders(baseHeaders) });
 }
 
 async function handleImg(request: Request, payload: any): Promise<Response> {
@@ -887,7 +820,7 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
     const cached = _proxyRedirectCache.get(redirectKey);
     if (cached) {
       if (Date.now() < cached.expiresAt) {
-        if (cached.kind === "tg") return await handleTgStateless(request, cached.payload, env, ctx);
+        if (cached.kind === "tg") return await handleTgViaDO(request, cached.payload, env, ctx);
         if (cached.kind === "http") return await handleHttp(request, cached.payload, env);
         if (cached.kind === "vmap") return await handleVmap(request, cached.payload, env);
         if (cached.kind === "img") return await handleImg(request, cached.payload);
@@ -935,7 +868,7 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
               _proxyRedirectCache.set(redirectKey, { kind, payload, expiresAt });
             }
           }
-          if (kind === "tg") return await handleTgStateless(request, payload, env, ctx);
+          if (kind === "tg") return await handleTgViaDO(request, payload, env, ctx);
           if (kind === "http") return await handleHttp(request, payload, env);
           if (kind === "vmap") return await handleVmap(request, payload, env);
           if (kind === "img") return await handleImg(request, payload);
@@ -963,7 +896,8 @@ export default {
 
     if (path.startsWith("/music/") || path === "/music" || path.startsWith("/stremio/") || path === "/stremio") {
       bumpCounter();
-      return await proxyPortalAddon(request, env, ctx, getPortalOrigin(env));
+      const { portalUrl } = await loadPersistedConfig(env);
+      return await proxyPortalAddon(request, env, ctx, portalUrl);
     }
 
     if (path === "/api/sync" && request.method === "POST") {
@@ -980,28 +914,49 @@ export default {
         _isolateUtcDay = today;
         _isolateReqCount = 0;
       }
-      const portal = getPortalOrigin(env);
+      const { portalUrl: portal, botCount } = await loadPersistedConfig(env);
       const cryptoSt = getCryptoStatus();
+      const envMaxMb = env.MAX_WINDOW_MB !== undefined ? Number(env.MAX_WINDOW_MB) : DEFAULT_WINDOW_MB;
       return new Response(
         JSON.stringify({
           ok: true,
           service: "destiny-edge-worker",
-          mode: "mtproto-stateless",
+          mode: "mtproto-do",
           version: WORKER_VERSION,
-          durable_objects: false,
+          durable_objects: true,
           supports_zip_split: true,
-          parallel_bots: 1,
+          supports_deflate_zip: true,
+          parallel_bots: botCount,
           wasm_ready: cryptoSt.wasmReady,
           wasm_simd: cryptoSt.simd,
-          max_window_mb: Math.max(1, Math.min(64, Number(env.MAX_WINDOW_MB || DEFAULT_WINDOW_MB))),
+          max_window_mb: Number.isFinite(envMaxMb) && envMaxMb > 0 ? Math.floor(envMaxMb) : 0,
           utc_day: today,
           requests: _isolateReqCount,
           has_secret: Boolean(env.STREAM_SECRET),
           has_mtproto: Boolean(portal && env.STREAM_SECRET),
           has_portal_proxy: Boolean(portal),
-          bot_slots: Math.max(1, _syncedBotCount),
+          bot_slots: botCount,
           quota_exceeded: false,
         }),
+        { status: 200, headers: corsHeaders({ "Content-Type": "application/json" }) }
+      );
+    }
+
+    if (path === "/admin/stats") {
+      const key = url.searchParams.get("key") || request.headers.get("X-Stream-Secret") || "";
+      if (!env.STREAM_SECRET || key !== env.STREAM_SECRET) {
+        return new Response("Unauthorized", { status: 401, headers: corsHeaders() });
+      }
+      const { portalUrl, botCount } = await loadPersistedConfig(env);
+      const slots = await Promise.all(
+        Array.from({ length: Math.max(1, botCount) }, async (_, i) => {
+          const stub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`slot:${i}`));
+          const r = await stub.fetch("https://do.internal/stats");
+          return await r.json().catch(() => ({ slot: i, error: "unreachable" }));
+        })
+      );
+      return new Response(
+        JSON.stringify({ ok: true, mode: "mtproto-do", portal_url: portalUrl, slots }, null, 2),
         { status: 200, headers: corsHeaders({ "Content-Type": "application/json" }) }
       );
     }
@@ -1017,7 +972,7 @@ export default {
       if (kind === "img") return await handleImg(request, payload);
       if (kind === "http") return await handleHttp(request, payload, env);
       if (kind === "vmap") return await handleVmap(request, payload, env);
-      if (kind === "tg") return await handleTgStateless(request, payload, env, ctx);
+      if (kind === "tg") return await handleTgViaDO(request, payload, env, ctx);
       return new Response("Not found.", { status: 404, headers: corsHeaders() });
     } catch (err: any) {
       const msg = err?.msg || err?.message || "Worker error.";
