@@ -148,6 +148,7 @@ from collections import defaultdict, OrderedDict
 import motor.motor_asyncio
 
 from pyrogram import Client, filters, enums, idle
+from pyrogram.handlers import MessageHandler
 from pyrogram.raw.functions.messages import GetDialogs
 from pyrogram.raw.types import InputPeerEmpty
 
