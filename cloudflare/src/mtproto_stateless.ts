@@ -43,6 +43,8 @@ const CID_RPC_ERROR = 0x2144ca19;
 const CID_BAD_SERVER_SALT = 0xedab447b;
 const CID_BAD_MSG_NOTIF = 0xa7eff811;
 const CID_NEW_SESSION = 0x9ec20908;
+const CID_MSGS_ACK = 0x62d6b459;
+const CID_VECTOR = 0x1cb5c415;
 
 // Isolate-level caches (zero DO cost, survives across requests in warm isolate)
 const TEXT_ENCODER = new TextEncoder();
@@ -325,6 +327,7 @@ class EphemeralDcSession {
   private reader: FramedTcpReader | null = null;
   private pendingResults = new Map<bigint, Uint8Array | MtprotoRpcError>();
   private saltRejected = new Set<bigint>();
+  private pendingAcks: bigint[] = [];
 
   hasSalt(): boolean {
     return this.salt !== 0n;
@@ -353,7 +356,8 @@ class EphemeralDcSession {
     return id;
   }
 
-  private nextSeqNo(): number {
+  private nextSeqNo(contentRelated = true): number {
+    if (!contentRelated) return this.seqCounter * 2;
     const seq = this.seqCounter * 2 + 1;
     this.seqCounter += 1;
     return seq;
@@ -378,10 +382,10 @@ class EphemeralDcSession {
     this.socket = null;
   }
 
-  private async sendEncrypted(body: Uint8Array): Promise<bigint> {
+  private async sendEncrypted(body: Uint8Array, contentRelated = true): Promise<bigint> {
     if (!this.writer) throw new Error("Socket not open.");
     const msgId = this.nextMsgId();
-    const seqNo = this.nextSeqNo();
+    const seqNo = this.nextSeqNo(contentRelated);
 
     const baseLen = 32 + body.byteLength;
     const padLen = 12 + ((16 - ((baseLen + 12) & 15)) & 15);
@@ -415,6 +419,16 @@ class EphemeralDcSession {
     return msgId;
   }
 
+  private async flushAcks(force = false): Promise<void> {
+    if (!this.writer) return;
+    if (!force && this.pendingAcks.length < 16) return;
+    if (this.pendingAcks.length === 0) return;
+    const ids = this.pendingAcks.splice(0, this.pendingAcks.length);
+    const parts: Uint8Array[] = [u32le(CID_MSGS_ACK), u32le(CID_VECTOR), u32le(ids.length)];
+    for (const id of ids) parts.push(i64le(id));
+    await this.sendEncrypted(concatBytes(...parts), false);
+  }
+
   private async processMessage(body: Uint8Array, serverMsgId: bigint): Promise<{ retrySalt?: bigint; retryTime?: boolean }> {
     if (body.byteLength < 4) return {};
     const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
@@ -432,10 +446,12 @@ class EphemeralDcSession {
       let res: { retrySalt?: bigint; retryTime?: boolean } = {};
       for (let i = 0; i < count && off + 16 <= body.byteLength; i++) {
         const innerMsgId = dv.getBigInt64(off, true);
+        const innerSeqNo = dv.getInt32(off + 8, true);
         const innerLen = dv.getInt32(off + 12, true);
         off += 16;
         const innerBody = body.subarray(off, off + innerLen);
         off += innerLen;
+        if ((innerSeqNo & 1) === 1) this.pendingAcks.push(innerMsgId);
         const r = await this.processMessage(innerBody, innerMsgId);
         if (r.retrySalt !== undefined) res.retrySalt = r.retrySalt;
         if (r.retryTime) res.retryTime = true;
@@ -510,12 +526,16 @@ class EphemeralDcSession {
     const plain = aes256IgeDecrypt(enc, aesKey, aesIv);
     const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
     const serverMsgId = dv.getBigInt64(16, true);
+    const serverSeqNo = dv.getInt32(24, true);
     const msgLen = dv.getInt32(28, true);
     if (msgLen < 0 || 32 + msgLen > plain.byteLength) {
       throw new Error(`Corrupt MTProto inner length (${msgLen})`);
     }
+    if ((serverSeqNo & 1) === 1) this.pendingAcks.push(serverMsgId);
     const body = plain.subarray(32, 32 + msgLen);
-    return await this.processMessage(body, serverMsgId);
+    const res = await this.processMessage(body, serverMsgId);
+    await this.flushAcks(false);
+    return res;
   }
 
   async sendGetFile(part: ResolvedPart, offset: number, limit: number): Promise<bigint> {
@@ -631,12 +651,19 @@ export async function* streamTelegramStateless(
       const totalToRead = toSkip + remaining;
       const numChunks = Math.ceil(totalToRead / effChunkSize);
 
-      const sess = await getSession(part.dc);
+      let sess = await getSession(part.dc);
+
+      const reconnectSession = async () => {
+        try { sess.close(); } catch {}
+        openSessions.delete(part.dc);
+        sess = await getSession(part.dc);
+      };
 
       const sendChunk = (idx: number) =>
         sess.sendGetFile(part, alignedStart + idx * effChunkSize, effChunkSize);
       const inflight: Array<{ idx: number; msgId: bigint }> = [];
       let nextToSend = 0;
+      let tcpRetries = 0;
       const PIPELINE = Math.min(6, numChunks);
 
       const fillPipeline = async (cap = PIPELINE) => {
@@ -647,12 +674,26 @@ export async function* streamTelegramStateless(
         }
       };
 
-      // If salt is warm, fire all 4 chunks immediately in 1 parallel burst; if cold, confirm chunk 0 first
       await fillPipeline(sess.hasSalt() ? PIPELINE : 1);
 
       while (inflight.length > 0 && remaining > 0 && !signal?.aborted) {
         const cur = inflight.shift()!;
-        const body = await sess.awaitResult(cur.msgId, () => sendChunk(cur.idx));
+        let body: Uint8Array;
+        try {
+          body = await sess.awaitResult(cur.msgId, () => sendChunk(cur.idx));
+        } catch (err: any) {
+          const isRpc = err instanceof MtprotoRpcError;
+          if (!isRpc && tcpRetries < 3 && !signal?.aborted) {
+            tcpRetries += 1;
+            inflight.length = 0;
+            nextToSend = cur.idx;
+            await reconnectSession();
+            await fillPipeline(sess.hasSalt() ? PIPELINE : 1);
+            continue;
+          }
+          throw err;
+        }
+        tcpRetries = 0;
         await fillPipeline(PIPELINE);
         let bytes = parseUploadFileBytes(body);
         if (bytes.byteLength === 0) break;
