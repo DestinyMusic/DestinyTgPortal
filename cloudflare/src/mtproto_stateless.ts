@@ -681,7 +681,8 @@ export async function* streamTelegramStateless(
   physLen: number,
   chunkSize: number,
   signal?: AbortSignal,
-  warmPool?: WarmSocketPool
+  warmPool?: WarmSocketPool,
+  maxSockets = 4
 ): AsyncGenerator<Uint8Array> {
   const physEndExcl = physStart + physLen;
 
@@ -748,8 +749,8 @@ export async function* streamTelegramStateless(
       }
     }
 
-    const workerCount = Math.min(5, jobs.length);
-    const MAX_AHEAD = Math.max(8, workerCount * 2);
+    const workerCount = Math.max(1, Math.min(maxSockets, jobs.length));
+    const MAX_AHEAD = Math.max(2, Math.min(6, workerCount + 2));
 
     const segAbort = new AbortController();
     const activeSockets = new Set<DcSession>();
