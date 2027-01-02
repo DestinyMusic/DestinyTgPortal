@@ -12,7 +12,7 @@ try {
 }
 
 export function getCryptoStatus(): { wasmReady: boolean; simd: boolean } {
-  return { wasmReady, simd: Boolean(SIMD_AVAILABLE) };
+  return { wasmReady, simd: wasmReady && Boolean(SIMD_AVAILABLE) };
 }
 
 // Fast zero-allocation 32-bit T-table AES-256-IGE for MTProto 2.0
@@ -150,20 +150,22 @@ export function aes256IgeEncrypt(
   key: Uint8Array,
   iv: Uint8Array
 ): Uint8Array<ArrayBuffer> {
-  if (
-    wasmReady &&
-    input.byteLength > 0 &&
-    (input.byteLength & 15) === 0 &&
-    key.byteLength === 32 &&
-    iv.byteLength === 32
-  ) {
-    const res = ige256Encrypt(input, key, iv);
-    return (
-      res.byteOffset === 0 && res.buffer.byteLength === res.byteLength ? res : res.slice()
-    ) as Uint8Array<ArrayBuffer>;
+  const len = input.byteLength;
+  if (len === 0) return new Uint8Array(0);
+  if ((len & 15) !== 0 || key.byteLength !== 32 || iv.byteLength !== 32) {
+    throw new RangeError(`Invalid AES-256-IGE input (len=${len}, key=${key.byteLength}, iv=${iv.byteLength})`);
+  }
+  if (wasmReady) {
+    try {
+      const res = ige256Encrypt(input, key, iv);
+      return (
+        res.byteOffset === 0 && res.buffer.byteLength === res.byteLength ? res : res.slice()
+      ) as Uint8Array<ArrayBuffer>;
+    } catch (err) {
+      console.error("[aes_ige] WASM encrypt failed, falling back to JS:", err);
+    }
   }
   ensureJsTables();
-  const len = input.byteLength;
   const out = new Uint8Array(len);
   const w = expandEncryptKey256(key);
 
@@ -214,25 +216,27 @@ export function aes256IgeEncrypt(
 }
 
 export function aes256IgeDecrypt(
-  input: Uint8Array<ArrayBuffer>,
+  input: Uint8Array,
   key: Uint8Array,
   iv: Uint8Array
 ): Uint8Array<ArrayBuffer> {
-  if (
-    wasmReady &&
-    input.byteLength > 0 &&
-    (input.byteLength & 15) === 0 &&
-    key.byteLength === 32 &&
-    iv.byteLength === 32
-  ) {
-    const res = ige256Decrypt(input, key, iv);
-    return (
-      res.byteOffset === 0 && res.buffer.byteLength === res.byteLength ? res : res.slice()
-    ) as Uint8Array<ArrayBuffer>;
+  const len = input.byteLength;
+  if (len === 0) return new Uint8Array(0);
+  if ((len & 15) !== 0 || key.byteLength !== 32 || iv.byteLength !== 32) {
+    throw new RangeError(`Invalid AES-256-IGE input (len=${len}, key=${key.byteLength}, iv=${iv.byteLength})`);
+  }
+  if (wasmReady) {
+    try {
+      const res = ige256Decrypt(input, key, iv);
+      return (
+        res.byteOffset === 0 && res.buffer.byteLength === res.byteLength ? res : res.slice()
+      ) as Uint8Array<ArrayBuffer>;
+    } catch (err) {
+      console.error("[aes_ige] WASM decrypt failed, falling back to JS:", err);
+    }
   }
   ensureJsTables();
-  const len = input.byteLength;
-  const out = input; // Safe in-place decrypt: input words are read before writing
+  const out = new Uint8Array(len);
   const dk = expandDecryptKey256(key);
 
   let c0 = ((iv[0] << 24) | (iv[1] << 16) | (iv[2] << 8) | iv[3]) >>> 0;
