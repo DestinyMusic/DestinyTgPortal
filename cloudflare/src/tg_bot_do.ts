@@ -204,6 +204,9 @@ export class TgBotDO extends DurableObject<Env> {
     if (!p.cid || !p.mid || totalSize <= 0 || expectedLen <= 0 || !p.portalUrl) {
       return new Response("Invalid stream parameters.", { status: 400 });
     }
+    if (compMethod === 8 && compSize <= 0) {
+      return new Response("Missing compressed size for DEFLATE.", { status: 400 });
+    }
 
     // Build physical byte map across single file, .001 splits, or split ZIP64 archives
     let segments: PhysicalSegment[];
@@ -238,13 +241,46 @@ export class TgBotDO extends DurableObject<Env> {
     this.totalRequests += 1;
     const excludeBots: string[] = [];
 
+    // Local AbortController tears down Telegram TCP sockets in 0ms on cancel, seek, or DEFLATE finish
+    const streamAbort = new AbortController();
+    const onReqAbort = () => streamAbort.abort();
+    if (request.signal.aborted) streamAbort.abort();
+    else request.signal.addEventListener("abort", onReqAbort, { once: true });
+
+    let cleaned = false;
+    let streamCounted = false;
+    const cleanupStream = () => {
+      if (cleaned) return;
+      cleaned = true;
+      request.signal.removeEventListener("abort", onReqAbort);
+      streamAbort.abort();
+      if (streamCounted) {
+        streamCounted = false;
+        this.activeStreams = Math.max(0, this.activeStreams - 1);
+      }
+    };
+
+    const failResponse = (err: any): Response => {
+      cleanupStream();
+      this.totalErrors += 1;
+      this.lastError = { message: String(err?.msg || err?.message || err), at: Date.now() };
+      const status = Number(err?.status) || (err instanceof MtprotoRpcError ? 502 : 500);
+      return new Response(this.lastError.message, { status });
+    };
+
     // Prime first chunk before sending headers so FILE_REFERENCE_EXPIRED / FLOOD_WAIT retry cleanly
-    let bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, false);
+    let bundle: ResolvedMediaBundle;
+    try {
+      bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, false);
+    } catch (err: any) {
+      return failResponse(err);
+    }
+
     let gen!: AsyncGenerator<Uint8Array>;
     let firstChunk!: Uint8Array;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      gen = streamTelegramStateless(bundle, segments, physStart, physLen, chunkSize, request.signal);
+      gen = streamTelegramStateless(bundle, segments, physStart, physLen, chunkSize, streamAbort.signal);
       try {
         const first = await gen.next();
         if (first.done || !first.value) {
@@ -262,32 +298,31 @@ export class TgBotDO extends DurableObject<Env> {
             msg.includes("AUTH_KEY") ||
             msg.includes("TRANSPORT_ERROR_-404"))
         ) {
-          bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots);
-          continue;
+          try {
+            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots);
+            continue;
+          } catch (reErr: any) {
+            return failResponse(reErr);
+          }
         }
         if (attempt < 2 && msg.includes("FLOOD_WAIT")) {
           const m = msg.match(/FLOOD_WAIT_(\d+)/);
           const waitSec = m ? Math.max(15, Math.min(1800, Number(m[1]))) : 60;
           this.botFloodUntil.set(bundle.botId, Date.now() + waitSec * 1000);
           excludeBots.push(bundle.botId);
-          bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots);
-          continue;
+          try {
+            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots);
+            continue;
+          } catch (reErr: any) {
+            return failResponse(reErr);
+          }
         }
-        this.totalErrors += 1;
-        this.lastError = { message: String(err?.msg || err?.message || err), at: Date.now() };
-        const status = Number(err?.status) || (err instanceof MtprotoRpcError ? 502 : 500);
-        return new Response(this.lastError.message, { status });
+        return failResponse(err);
       }
     }
 
     this.activeStreams += 1;
-    let closed = false;
-    const markDone = () => {
-      if (!closed) {
-        closed = true;
-        this.activeStreams = Math.max(0, this.activeStreams - 1);
-      }
-    };
+    streamCounted = true;
 
     let pendingFirst: Uint8Array | null = firstChunk;
     const rawStream = new ReadableStream<Uint8Array>({
@@ -302,21 +337,21 @@ export class TgBotDO extends DurableObject<Env> {
           }
           const { done, value } = await gen.next();
           if (done || !value) {
-            markDone();
+            cleanupStream();
             controller.close();
             return;
           }
           this.totalBytes += value.byteLength;
           controller.enqueue(value);
         } catch (err: any) {
-          markDone();
+          cleanupStream();
           this.totalErrors += 1;
           this.lastError = { message: String(err?.message || err), at: Date.now() };
           controller.error(err);
         }
       },
       cancel: () => {
-        markDone();
+        cleanupStream();
         gen.return(undefined).catch(() => {});
       },
     });
@@ -339,6 +374,7 @@ export class TgBotDO extends DurableObject<Env> {
           while (remaining > 0) {
             const { done, value } = await reader.read();
             if (done || !value) {
+              cleanupStream();
               controller.close();
               return;
             }
@@ -355,18 +391,22 @@ export class TgBotDO extends DurableObject<Env> {
             remaining -= take;
             controller.enqueue(chunk.subarray(0, take));
             if (remaining <= 0) {
+              cleanupStream();
               reader.cancel().catch(() => {});
               controller.close();
             }
             return;
           }
+          cleanupStream();
           controller.close();
         } catch (err) {
+          cleanupStream();
           reader.cancel().catch(() => {});
           controller.error(err);
         }
       },
       cancel: () => {
+        cleanupStream();
         reader.cancel().catch(() => {});
       },
     });
@@ -377,6 +417,11 @@ export class TgBotDO extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path === "/config") return await this.handleConfig(request);
+    if (path === "/clear") {
+      this.resolveCache.clear();
+      this.botFloodUntil.clear();
+      return Response.json({ ok: true });
+    }
     if (path === "/stats") return this.handleStats();
     if (path === "/stream") return await this.handleStream(request);
     return new Response("Not found", { status: 404 });
