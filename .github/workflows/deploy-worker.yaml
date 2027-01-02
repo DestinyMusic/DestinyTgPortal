@@ -1,9 +1,9 @@
-name: Deploy Cloudflare MTProto Worker
+name: Deploy Cloudflare MTProto DO Worker
 
 on:
   workflow_dispatch:
   push:
-    branches: ["refactor", "main"]
+    branches: ["refactor"] # Change to ["main"] once merged
     paths:
       - "cloudflare/**"
       - ".github/workflows/deploy-worker.yaml"
@@ -32,6 +32,16 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Verify Cloudflare secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID in GitHub Actions secrets."
+            exit 1
+          fi
+
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
@@ -46,7 +56,7 @@ jobs:
             npx --no-install tsc --noEmit
           fi
 
-      - name: Deploy Stateless MTProto Worker
+      - name: Deploy MTProto DO v6 Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
