@@ -48,9 +48,36 @@ def _gd_new_state() -> dict:
 GDRIVE_STATE = TenantDictProxy(_gd_new_state, group="stremio")
 _GD_TOKEN_CACHE = TenantDictProxy(dict, group="stremio")
 _GD_TOKEN_LOCKS = TenantDictProxy(dict, group="stremio")
+_GD_ACC_CACHE = TenantDictProxy(dict, group="stremio")  # account_id -> (acc_dict, expires_mono)
 _GD_OAUTH_FLOWS = TenantDictProxy(dict, group="stremio")
 _GD_AUTO_SYNC_TASK = None
 _GD_SYNC_META_SEM = asyncio.Semaphore(4)
+
+
+async def _gd_get_account_cached(account_id: str, force: bool = False):
+    aid = str(account_id or "").strip()
+    if not aid:
+        return None
+    now_m = time.monotonic()
+    if not force:
+        hit = _GD_ACC_CACHE.get(aid)
+        if hit is not None and now_m < hit[1]:
+            return hit[0]
+    acc = await db.get_gdrive_account(aid)
+    _GD_ACC_CACHE[aid] = (acc, now_m + 60.0)
+    return acc
+
+
+def _gd_wants_cf_proxy(acc: dict, wp=None) -> bool:
+    acc_proxy = (acc or {}).get("proxied_playback")
+    if acc_proxy is not None:
+        return bool(acc_proxy)
+    gd_cfg = GDRIVE_STATE.get("config") or {}
+    if bool(gd_cfg.get("proxied_playback", False)):
+        return True
+    if wp is not None and getattr(wp, "get_stream_mode", lambda: "both")() == "worker_only":
+        return True
+    return False
 
 _GD_GENERIC_FOLDERS = {
     "my drive", "shared drives", "root", "movies", "movie", "films", "film",
@@ -1364,7 +1391,7 @@ async def stop_gdrive_sync() -> dict:
 
 async def gdrive_fetch_file_bytes(account_id: str, file_id: str) -> bytes:
     """Used only for tiny subtitle files (.srt/.vtt)."""
-    acc = await db.get_gdrive_account(account_id)
+    acc = await _gd_get_account_cached(account_id)
     if not acc:
         raise RuntimeError("GDrive account not found.")
     tok = await _gd_get_access_token(acc)
@@ -1395,7 +1422,7 @@ async def gdrive_build_stream_entries(
     gd_cfg = GDRIVE_STATE.get("config") or {}
     if not gd_cfg.get("enabled", True):
         return []
-    acc = await db.get_gdrive_account(item.get("gdrive_account_id") or "")
+    acc = await _gd_get_account_cached(item.get("gdrive_account_id") or "")
     if not acc or not acc.get("enabled", True):
         return []
 
@@ -1450,13 +1477,12 @@ async def gdrive_build_stream_entries(
             except Exception:
                 cf_vmap = None
             if cf_vmap:
-                v_entry_url = f"{fallback_url}?cf=1" if fallback_url else cf_vmap
                 v_desc = f"⚡ Google Drive CF Unwrapped ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
                 return [{
                     "name": f"⚡📀 {s_name}",
                     "title": v_desc,
                     "description": v_desc,
-                    "url": v_entry_url,
+                    "url": cf_vmap,
                     "behaviorHints": {
                         "bingeGroup": f"gdrive-cf-unwrap-{base_id}-{res}",
                         "filename": fname,
@@ -1483,10 +1509,9 @@ async def gdrive_build_stream_entries(
 
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
     out = []
-    acc_proxy = acc.get("proxied_playback")
-    want_cf = bool(gd_cfg.get("proxied_playback", True)) if acc_proxy is None else bool(acc_proxy)
+    want_cf = _gd_wants_cf_proxy(acc, wp=wp)
 
-    # 1. Worker Pool ON -> CF Edge stream (0% VPS BW; verified worker availability via cf_probe)
+    # 1. Worker Pool ON -> Direct CF Edge stream (0 VPS hops, 0% VPS BW)
     if wp is not None and want_cf:
         cf_probe = None
         try:
@@ -1503,13 +1528,12 @@ async def gdrive_build_stream_entries(
         except Exception:
             cf_probe = None
         if cf_probe:
-            cf_entry_url = f"{fallback_url}?cf=1" if fallback_url else cf_probe
             p_desc = f"⚡ Google Drive CF Edge ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
             out.append({
                 "name": f"⚡ {s_name}",
                 "title": p_desc,
                 "description": p_desc,
-                "url": cf_entry_url,
+                "url": cf_probe,
                 "behaviorHints": {
                     "bingeGroup": f"gdrive-cf-{base_id}-{res}",
                     "filename": fname,
@@ -1548,7 +1572,7 @@ async def gdrive_handle_video_redirect(item: dict, request):
       - If CF Worker is disabled: streams via VPS with Authorization: Bearer header
         (Google Drive API v3 returns 403 for ?access_token= query params on alt=media).
     """
-    acc = await db.get_gdrive_account(item.get("gdrive_account_id") or "")
+    acc = await _gd_get_account_cached(item.get("gdrive_account_id") or "")
     if not acc or not acc.get("enabled", True):
         return web.Response(status=404, text="GDrive account disabled or missing", headers=_v_cors_headers())
 
@@ -1654,7 +1678,7 @@ async def gdrive_handle_video_redirect(item: dict, request):
         parts_map = gd_parts or [{"file_id": item["gdrive_file_id"], "start": 0, "end": raw_total, "size": raw_total}]
 
         async def _gd_stream_parts(p_off: int, p_len: int):
-            sess_g = await _video_http()
+            sess_g = await (globals().get("_video_stream_http") or _video_http)()
             t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
             p_end = p_off + p_len
             part_chunk_sz = 8 * 1024 * 1024
@@ -1795,7 +1819,8 @@ async def gdrive_handle_video_redirect(item: dict, request):
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
     no_worker = (request.query.get("no_worker") == "1")
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
-    if not no_worker and wp is not None and request.method != "HEAD":
+    want_cf = (request.query.get("cf") == "1") or _gd_wants_cf_proxy(acc, wp=wp)
+    if not no_worker and wp is not None and want_cf:
         try:
             cf_url = wp.build_http_stream_url(
                 target_url=drive_url,
@@ -1805,7 +1830,7 @@ async def gdrive_handle_video_redirect(item: dict, request):
                 file_size=sz,
                 feature="stremio",
                 ttl=3300,
-                count_dispatch=(not request.headers.get("Range") or request.headers.get("Range", "").startswith("bytes=0-")),
+                count_dispatch=True,
             )
             if cf_url:
                 return web.Response(status=302, headers=_v_cors_headers({"Location": cf_url, "Cache-Control": "no-store"}))
@@ -1856,13 +1881,46 @@ async def gdrive_handle_video_redirect(item: dict, request):
             h_out["Content-Range"] = f"bytes {start}-{end}/{sz}"
         return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(h_out))
 
-    sess = await _video_http()
+    sess = await (globals().get("_video_stream_http") or _video_http)()
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
     plain_url = f"https://www.googleapis.com/drive/v3/files/{item['gdrive_file_id']}?alt=media&supportsAllDrives=true"
     cur_url = drive_url
     chunk_sz = 16 * 1024 * 1024  # Bounded chunks bypass GDrive open-range 403 downloadQuotaExceeded
     cur = start
     resp = None
+    prefetch_task = None
+    prefetch_range = None
+
+    async def _close_prefetch():
+        nonlocal prefetch_task, prefetch_range
+        t_pf = prefetch_task
+        prefetch_task = None
+        prefetch_range = None
+        if t_pf is None:
+            return
+        if not t_pf.done():
+            t_pf.cancel()
+            try:
+                r_pf = await t_pf
+                if r_pf is not None:
+                    r_pf.release()
+            except (asyncio.CancelledError, Exception):
+                pass
+        else:
+            try:
+                r_pf = t_pf.result()
+                if r_pf is not None:
+                    r_pf.release()
+            except Exception:
+                pass
+
+    async def _open_chunk(url_s: str, s_off: int, e_off: int, force_tok: bool = False):
+        tok = await _gd_get_access_token(acc, force_refresh=force_tok)
+        return await sess.get(
+            url_s,
+            headers={"Authorization": f"Bearer {tok}", "Range": f"bytes={s_off}-{e_off}"},
+            timeout=timeout,
+        )
 
     try:
         while cur <= end:
@@ -1871,16 +1929,29 @@ async def gdrive_handle_video_redirect(item: dict, request):
 
             chunk_end = min(end, cur + chunk_sz - 1)
             chunk_done = False
+            force_tok = False
 
             for attempt in range(4):
-                tok = access_token if (cur == start and attempt == 0) else await _gd_get_access_token(acc, force_refresh=(attempt > 0))
-                up_headers = {
-                    "Authorization": f"Bearer {tok}",
-                    "Range": f"bytes={cur}-{chunk_end}",
-                }
+                up = None
                 try:
-                    async with sess.get(cur_url, headers=up_headers, timeout=timeout) as up:
+                    if attempt == 0 and prefetch_task is not None and prefetch_range == (cur, chunk_end):
+                        t_use = prefetch_task
+                        prefetch_task = None
+                        prefetch_range = None
+                        try:
+                            up = await t_use
+                        except Exception:
+                            up = None
+                    elif prefetch_task is not None:
+                        await _close_prefetch()
+
+                    if up is None:
+                        up = await _open_chunk(cur_url, cur, chunk_end, force_tok=force_tok)
+                    force_tok = False
+
+                    try:
                         if up.status == 401 and attempt < 3:
+                            force_tok = True
                             continue
                         if up.status == 403:
                             err_txt = await up.text()
@@ -1920,6 +1991,13 @@ async def gdrive_handle_video_redirect(item: dict, request):
                             resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_headers))
                             await resp.prepare(request)
 
+                        # Open next chunk request in background while draining current chunk (0 inter-chunk RTT stall)
+                        next_s = chunk_end + 1
+                        if next_s <= end and prefetch_task is None:
+                            next_e = min(end, next_s + chunk_sz - 1)
+                            prefetch_range = (next_s, next_e)
+                            prefetch_task = asyncio.create_task(_open_chunk(cur_url, next_s, next_e, force_tok=False))
+
                         want_left = chunk_end - cur + 1
                         got_any = False
                         async for data_chunk in up.content.iter_chunked(256 * 1024):
@@ -1943,6 +2021,8 @@ async def gdrive_handle_video_redirect(item: dict, request):
                             break
                         chunk_done = True
                         break
+                    finally:
+                        up.release()
                 except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
                     return resp if resp is not None else web.Response(status=499)
                 except Exception as exc:
@@ -1967,6 +2047,8 @@ async def gdrive_handle_video_redirect(item: dict, request):
             return resp
     except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError):
         return resp if resp is not None else web.Response(status=499)
+    finally:
+        await _close_prefetch()
 
     return web.Response(status=502, text="GDrive stream failed", headers=_v_cors_headers())
 
@@ -2406,10 +2488,10 @@ async def _api_gdrive_update_account(request):
         updates["shared_drive_ids"] = [str(x).strip() for x in data["shared_drive_ids"] if str(x).strip()]
 
     ok = await db.update_gdrive_account(acc_id, updates)
+    _GD_ACC_CACHE.pop(acc_id, None)
     if not ok:
         return web.json_response({"status": "error", "message": "Account not found."}, status=404)
     return web.json_response({"status": "success", "message": "Google Drive account updated."})
-
 
 async def _api_gdrive_delete_account(request):
     uid = request["authenticated_user_id"]
@@ -2421,6 +2503,7 @@ async def _api_gdrive_delete_account(request):
         await stop_gdrive_sync()
     ok = await db.delete_gdrive_account(acc_id)
     _GD_TOKEN_CACHE.pop(acc_id, None)
+    _GD_ACC_CACHE.pop(acc_id, None)
     if "VIDEO_SUB_BYTES_CACHE" in globals():
         VIDEO_SUB_BYTES_CACHE.clear()
     if not ok:
