@@ -4016,6 +4016,7 @@
                     <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px;">
                         <button type="button" class="srv-cmd-btn primary" style="flex: 1; min-width: 155px;" onclick="adminWorkerSelect('', true)">🔀 Switch Worker URL</button>
                         <button type="button" class="srv-cmd-btn rescan" style="flex: 1; min-width: 145px;" onclick="adminWorkerSelect('', false)">♻️ Auto-Rotate Mode</button>
+                        <button type="button" class="srv-cmd-btn accent" style="flex: 1; min-width: 135px;" onclick="adminWorkerSync('')">🔁 Sync All</button>
                     </div>
 
                     <!-- Worker Cards List -->
@@ -4060,8 +4061,8 @@
                                 </div>
                             </div>
                             <div class="input-group" style="margin-top: 10px; margin-bottom: 0;">
-                                <label>Dedicated Worker Bot Tokens (Optional — Legacy DO Workers only; Stateless v5 auto-uses VPS Stream Bots)</label>
-                                <textarea id="wp-add-bots" rows="3" data-no-i18n="1" placeholder="Leave blank for Stateless v5 (resolves via VPS Stream Bots)" style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px;"></textarea>
+                                <label>Dedicated Worker Bot Tokens (Optional — Leave blank to auto-use VPS Stream Bots)</label>
+                                <textarea id="wp-add-bots" rows="3" data-no-i18n="1" placeholder="Leave blank to auto-sync your VPS Stream Bots into TgBotDO" style="font-family: 'JetBrains Mono', monospace; font-size: 11.5px;"></textarea>
                             </div>
                             <button type="button" class="primary-btn" style="margin-top: 12px; background: linear-gradient(135deg, #8b5cf6, #6366f1);" onclick="adminWorkerAdd()">➕ Add Worker & Probe /health</button>
                         </div>
@@ -4088,12 +4089,12 @@
                                     </select>
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
-                                    <label>HTTP Range Window (MB per Worker request — 4 MB for Stateless Free Tier)</label>
-                                    <input type="number" id="wp-chunk-mb" value="4" min="1" max="64">
+                                    <label>HTTP Range Window (MB for GDrive/HTTP — TG DO v6 streams unclamped)</label>
+                                    <input type="number" id="wp-chunk-mb" value="16" min="1" max="64">
                                 </div>
                                 <div class="input-group" style="margin-bottom: 0;">
-                                    <label>Portal Origin URL (Set PORTAL_URL secret on Cloudflare for cold starts)</label>
-                                    <input type="url" id="wp-portal-url" data-no-i18n="1" placeholder="http://your-vps-ip:8080">
+                                    <label>Portal Origin URL (Auto-persisted to TgBotDO on Sync)</label>
+                                    <input type="url" id="wp-portal-url" data-no-i18n="1" placeholder="https://your-portal-domain.com">
                                 </div>
                             </div>
 
@@ -4101,14 +4102,14 @@
                                 <label class="srv-toggle-row">
                                     <div class="srv-toggle-meta">
                                         <div class="srv-toggle-title">🎵 Offload Music Server (BitChord, Subsonic, WebDAV, M3U)</div>
-                                        <div class="srv-toggle-desc">Routes Telegram audio, .001 splits & STORED .zip via Cloudflare (DEFLATE .zip auto-falls back to VPS)</div>
+                                        <div class="srv-toggle-desc">Routes Telegram audio, .001 splits, STORED &amp; DEFLATE .zip via Cloudflare MTProto DO</div>
                                     </div>
                                     <span class="srv-switch"><input type="checkbox" id="wp-feat-music" checked><span class="srv-slider"></span></span>
                                 </label>
                                 <label class="srv-toggle-row">
                                     <div class="srv-toggle-meta">
                                         <div class="srv-toggle-title">🎬 Offload Stremio Server & Media Theater TG Streams</div>
-                                        <div class="srv-toggle-desc">Routes Telegram videos, .001 splits & STORED .zip/.zip.001 through Cloudflare MTProto</div>
+                                        <div class="srv-toggle-desc">Routes Telegram videos, .001 splits, STORED &amp; DEFLATE .zip/.zip.001 via Cloudflare MTProto DO</div>
                                     </div>
                                     <span class="srv-switch"><input type="checkbox" id="wp-feat-stremio" checked><span class="srv-slider"></span></span>
                                 </label>
@@ -4814,32 +4815,6 @@
                     </div>
                 </div>
                 
-                <!-- 🟢 NEW: Liquid Glass Chat Details Modal -->
-                <div class="modal" id="chatDetailsModal" style="z-index: 330;">
-                    <div class="modal-content" style="max-width: 480px; padding: 25px;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-                            <h3 style="margin: 0; color: #fff; font-size: 16px; text-transform: uppercase; letter-spacing: 1px;" id="cd-title">Chat Details</h3>
-                            <button type="button" onclick="closeChatDetails()" style="background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); border-radius: 8px; padding: 6px 12px; font-size: 11px; font-weight: bold; cursor: pointer; transition: 0.2s;">Close ✕</button>
-                        </div>
-                        <div id="cd-loading" style="color: var(--accent); font-weight: bold; text-align: center; padding: 20px;">⏳ Deep Scanning Telegram Servers...</div>
-                        <div id="cd-content" style="display: none;">
-                            <div style="background: rgba(0,0,0,0.3); border: 1px solid color-mix(in srgb, var(--card-border) 50%, transparent); border-radius: 16px; padding: 16px; margin-bottom: 15px; box-shadow: inset 0 0 15px rgba(0,0,0,0.5);">
-                                <div style="font-size: 12px; color: var(--subtext); margin-bottom: 8px; display: flex; justify-content: space-between;"><span>ID:</span> <code id="cd-id" style="color: var(--accent); font-weight: 800;"></code></div>
-                                <div style="font-size: 12px; color: var(--subtext); margin-bottom: 8px; display: flex; justify-content: space-between;"><span>Type:</span> <strong id="cd-type" style="color: #fff;"></strong></div>
-                                <div style="font-size: 12px; color: var(--subtext); margin-bottom: 8px; display: flex; justify-content: space-between;"><span>Members:</span> <strong id="cd-members" style="color: #10b981;"></strong></div>
-                                <div style="font-size: 12px; color: var(--subtext); display: flex; justify-content: space-between;"><span>Total Messages:</span> <strong id="cd-msgs" style="color: #38bdf8;"></strong></div>
-                            </div>
-                            <div id="cd-desc-container" style="background: rgba(0,0,0,0.3); border: 1px solid color-mix(in srgb, var(--card-border) 50%, transparent); border-radius: 14px; padding: 15px; margin-bottom: 15px; font-size: 12px; color: #cbd5e1; max-height: 100px; overflow-y: auto; white-space: pre-wrap; display: none;"></div>
-                            
-                            <div id="cd-topics-container" style="display: none; margin-top: 20px;">
-                                <h4 style="margin: 0 0 12px 0; color: #fff; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid var(--card-border); padding-bottom: 6px;">📂 Active Forum Topics</h4>
-                                <div id="cd-topics-list" style="max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 5px;"></div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-                <!-- 🟢 END OF NEW MODAL -->
-
                 <div class="input-group" id="delay-group">
                     <label>Forward Delay (Seconds)</label>
                     <input type="number" id="t-delay" value="3" min="3">
@@ -4882,6 +4857,31 @@
                     <button type="submit" class="primary-btn" style="flex:1; margin:0;">Launch Task</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- 🟢 Liquid Glass Chat Details Modal (Root Level) -->
+    <div class="modal" id="chatDetailsModal" style="z-index: 330;">
+        <div class="modal-content" style="max-width: 480px; padding: 25px;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+                <h3 style="margin: 0; color: #fff; font-size: 16px; text-transform: uppercase; letter-spacing: 1px;" id="cd-title">Chat Details</h3>
+                <button type="button" onclick="closeChatDetails()" style="background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.3); border-radius: 8px; padding: 6px 12px; font-size: 11px; font-weight: bold; cursor: pointer; transition: 0.2s;">Close ✕</button>
+            </div>
+            <div id="cd-loading" style="color: var(--accent); font-weight: bold; text-align: center; padding: 20px;">⏳ Deep Scanning Telegram Servers...</div>
+            <div id="cd-content" style="display: none;">
+                <div style="background: rgba(0,0,0,0.3); border: 1px solid color-mix(in srgb, var(--card-border) 50%, transparent); border-radius: 16px; padding: 16px; margin-bottom: 15px; box-shadow: inset 0 0 15px rgba(0,0,0,0.5);">
+                    <div style="font-size: 12px; color: var(--subtext); margin-bottom: 8px; display: flex; justify-content: space-between;"><span>ID:</span> <code id="cd-id" style="color: var(--accent); font-weight: 800;"></code></div>
+                    <div style="font-size: 12px; color: var(--subtext); margin-bottom: 8px; display: flex; justify-content: space-between;"><span>Type:</span> <strong id="cd-type" style="color: #fff;"></strong></div>
+                    <div style="font-size: 12px; color: var(--subtext); margin-bottom: 8px; display: flex; justify-content: space-between;"><span>Members:</span> <strong id="cd-members" style="color: #10b981;"></strong></div>
+                    <div style="font-size: 12px; color: var(--subtext); display: flex; justify-content: space-between;"><span>Total Messages:</span> <strong id="cd-msgs" style="color: #38bdf8;"></strong></div>
+                </div>
+                <div id="cd-desc-container" style="background: rgba(0,0,0,0.3); border: 1px solid color-mix(in srgb, var(--card-border) 50%, transparent); border-radius: 14px; padding: 15px; margin-bottom: 15px; font-size: 12px; color: #cbd5e1; max-height: 100px; overflow-y: auto; white-space: pre-wrap; display: none;"></div>
+                
+                <div id="cd-topics-container" style="display: none; margin-top: 20px;">
+                    <h4 style="margin: 0 0 12px 0; color: #fff; font-size: 13px; text-transform: uppercase; letter-spacing: 0.5px; border-bottom: 1px solid var(--card-border); padding-bottom: 6px;">📂 Active Forum Topics</h4>
+                    <div id="cd-topics-list" style="max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 5px;"></div>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -8178,53 +8178,12 @@
             requestAnimationFrame(renderWebGLFrame);
         }
 
-        function getEffectiveVideoSize() {
-            const video = document.getElementById('hidden-video');
-            let w = video?.videoWidth || 16;
-            let h = video?.videoHeight || 9;
-            if (matrix3DIn === 'lr' || matrix3DIn === 'ci') w = Math.round(w / 2);
-            if (matrix3DIn === 'tb' || matrix3DIn === 'ri') h = Math.round(h / 2);
-            return { w, h };
-        }
-
-        function resizePlayerSurface() {
-            const vp = document.getElementById('cinema-viewport');
-            const canvas = document.getElementById('webgl-canvas');
-            if (!vp || !canvas) return;
-
-            const vw = vp.clientWidth;
-            const vh = vp.clientHeight;
-            if (vw <= 0 || vh <= 0) return;
-
-            const { w: sw, h: sh } = getEffectiveVideoSize();
-
-            canvas.style.left = '50%';
-            canvas.style.top = '50%';
-            canvas.style.transform = 'translate(-50%, -50%)';
-
-            if (playerAspectMode === 'stretch') {
-                canvas.style.width = `${vw}px`;
-                canvas.style.height = `${vh}px`;
-                return;
-            }
-
-            const scale = playerAspectMode === 'cover'
-                ? Math.max(vw / sw, vh / sh)
-                : Math.min(vw / sw, vh / sh);
-                
-            const drawW = Math.max(1, Math.round(sw * scale));
-            const drawH = Math.max(1, Math.round(sh * scale));
-
-            canvas.style.width = `${drawW}px`;
-            canvas.style.height = `${drawH}px`;
-        }
-
         // 🟢 NEW: Instantly disable the heavy WebGL engine for normal 2D Videos! (Fixes Audio/Video Sync Lag!)
         function checkWebGLRequirement() {
             const canvas = document.getElementById('webgl-canvas');
             const video = document.getElementById('hidden-video');
             if (!canvas || !video) return;
-            
+
             if (matrix3DIn === 'none') {
                 canvas.style.display = 'none'; // Kill Canvas
                 video.style.opacity = '1';     // Force native video layer
@@ -8234,44 +8193,7 @@
                 video.style.opacity = '0.01';  // Hide native video behind WebGL
                 video.style.zIndex = '1';
             }
-        }
-
-        function renderWebGLFrame() {
-            // 🟢 FAST RETURN: Skip processing entirely if user just wants normal 2D video!
-            if (matrix3DIn === 'none') {
-                requestAnimationFrame(renderWebGLFrame);
-                return;
-            }
-
-            const video = document.getElementById('hidden-video');
-            const canvas = document.getElementById('webgl-canvas');
-            if (gl && glProgram && glTexture && video && video.readyState >= video.HAVE_CURRENT_DATA) {
-                const { w: outW, h: outH } = getEffectiveVideoSize();
-
-                // IMPORTANT: The WebGL buffer must match the 3D-adjusted output size, not the raw input size!
-                // This prevents 3D SBS videos from being rendered squished.
-                if (canvas.width !== outW || canvas.height !== outH) {
-                    canvas.width = outW;
-                    canvas.height = outH;
-                    resizePlayerSurface();
-                }
-
-                gl.viewport(0, 0, canvas.width, canvas.height);
-                gl.bindTexture(gl.TEXTURE_2D, glTexture);
-                try {
-                    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-                } catch (err) {
-                    console.debug('WebGL video texture update failed:', err);
-                }
-
-                const inMap = { none: 0, lr: 1, tb: 2, ci: 3, ri: 4 };
-                const outMap = { rc: 0, gm: 1, ba: 2, vr: 3, '2d': 4 };
-                gl.uniform1i(gl.getUniformLocation(glProgram, 'u_in_mode'), inMap[matrix3DIn] ?? 0);
-                gl.uniform1i(gl.getUniformLocation(glProgram, 'u_out_mode'), outMap[matrix3DOut] ?? 0);
-                gl.uniform1i(gl.getUniformLocation(glProgram, 'u_swap'), isRightFirst ? 1 : 0);
-                gl.drawArrays(gl.TRIANGLES, 0, 6);
-            }
-            requestAnimationFrame(renderWebGLFrame);
+            resizePlayerSurface();
         }
 
         function setMatrix3DIn(val, el) {
@@ -8685,8 +8607,6 @@
             if (video.videoWidth === 0 || video.videoHeight === 0) {
                 canvas.style.display = 'none';
                 return;
-            } else {
-                canvas.style.display = 'block';
             }
 
             const vw = vp.clientWidth;
@@ -8710,20 +8630,37 @@
                 let effW = 1000 * targetAspect;
                 let effH = 1000;
 
-                const scale = (playerAspectMode === 'cover') 
-                    ? Math.max(vw / effW, vh / effH) 
+                const scale = (playerAspectMode === 'cover')
+                    ? Math.max(vw / effW, vh / effH)
                     : Math.min(vw / effW, vh / effH);
 
                 drawW = Math.max(1, Math.round(effW * scale));
                 drawH = Math.max(1, Math.round(effH * scale));
             }
 
-            canvas.style.left = '50%';
-            canvas.style.top = '50%';
-            canvas.style.transform = 'translate(-50%, -50%)';
-            canvas.style.width = `${drawW}px`;
-            canvas.style.height = `${drawH}px`;
-            
+            // Standard 2D mode: size native <video> directly (supports all aspect ratios) and keep WebGL canvas off
+            if (matrix3DIn === 'none') {
+                canvas.style.display = 'none';
+                video.style.opacity = '1';
+                video.style.zIndex = '2';
+                video.style.inset = 'auto';
+                video.style.left = '50%';
+                video.style.top = '50%';
+                video.style.transform = 'translate(-50%, -50%)';
+                video.style.width = `${drawW}px`;
+                video.style.height = `${drawH}px`;
+                video.style.objectFit = 'fill';
+            } else {
+                canvas.style.display = 'block';
+                video.style.opacity = '0.01';
+                video.style.zIndex = '1';
+                canvas.style.left = '50%';
+                canvas.style.top = '50%';
+                canvas.style.transform = 'translate(-50%, -50%)';
+                canvas.style.width = `${drawW}px`;
+                canvas.style.height = `${drawH}px`;
+            }
+
             // Re-sync subtitle position instantly when phone rotates or screen resizes
             if (typeof applySubtitleStyle === 'function') {
                 applySubtitleStyle();
@@ -8731,12 +8668,18 @@
         }
 
         function renderWebGLFrame() {
+            // 🟢 FAST RETURN: Skip WebGL GPU loop completely for normal 2D videos!
+            if (matrix3DIn === 'none') {
+                requestAnimationFrame(renderWebGLFrame);
+                return;
+            }
+
             const video = document.getElementById('hidden-video');
             const canvas = document.getElementById('webgl-canvas');
-            
+
             // 🟢 FIX: Stop GPU loop if video is paused, ended, or buffering!
             if (gl && glProgram && glTexture && video && video.readyState >= video.HAVE_CURRENT_DATA && !video.paused && !video.ended) {
-                
+
                 // Do not crash WebGL on Audio-only files
                 if (video.videoWidth === 0 || video.videoHeight === 0) {
                     requestAnimationFrame(renderWebGLFrame);
@@ -14041,9 +13984,15 @@
                 else if (w.state === 'degraded') { dotCls = 'off'; stateTxt = 'Degraded'; }
 
                 const isStateless = w.mode === 'mtproto-stateless';
+                const isMtprotoDo = w.mode === 'mtproto-do';
                 const parTag = w.parallel_bots > 1 ? ` • ${w.parallel_bots}x parallel` : '';
+                const winTag = (w.max_window_mb === 0) ? 'Unlimited' : `${w.max_window_mb || 16}MB`;
                 const proxyTag = w.has_portal_proxy ? ` <span class="srv-chip ok">🌐 HTTPS Proxy</span>` : '';
-                const mtprotoChip = (isStateless
+                const mtprotoChip = (isMtprotoDo
+                    ? (w.has_mtproto
+                        ? `<span class="srv-chip ok">⚡ MTProto DO v${w.version || 6} (${winTag} • ${w.bot_slots || 1} slot${(w.bot_slots || 1) > 1 ? 's' : ''})</span>`
+                        : `<span class="srv-chip warn">⚠️ Set Portal URL &amp; Sync</span>`)
+                    : isStateless
                     ? (w.has_mtproto
                         ? `<span class="srv-chip ok">⚡ Stateless v${w.version || 5} (0 DO • ${w.max_window_mb || 4}MB)</span>`
                         : `<span class="srv-chip warn">⚠️ Set PORTAL_URL Secret</span>`)
