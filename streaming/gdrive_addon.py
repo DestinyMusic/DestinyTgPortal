@@ -1450,12 +1450,13 @@ async def gdrive_build_stream_entries(
             except Exception:
                 cf_vmap = None
             if cf_vmap:
+                v_entry_url = f"{fallback_url}?cf=1" if fallback_url else cf_vmap
                 v_desc = f"⚡ Google Drive CF Unwrapped ({acc_lbl}) • 0 Server BW\n{loc_line}{desc}"
                 return [{
                     "name": f"⚡📀 {s_name}",
                     "title": v_desc,
                     "description": v_desc,
-                    "url": cf_vmap,
+                    "url": v_entry_url,
                     "behaviorHints": {
                         "bingeGroup": f"gdrive-cf-unwrap-{base_id}-{res}",
                         "filename": fname,
@@ -1482,9 +1483,11 @@ async def gdrive_build_stream_entries(
 
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
     out = []
+    acc_proxy = acc.get("proxied_playback")
+    want_cf = bool(gd_cfg.get("proxied_playback", True)) if acc_proxy is None else bool(acc_proxy)
 
     # 1. Worker Pool ON -> CF Edge stream (0% VPS BW; verified worker availability via cf_probe)
-    if wp is not None:
+    if wp is not None and want_cf:
         cf_probe = None
         try:
             cf_probe = wp.build_http_stream_url(
@@ -1554,12 +1557,13 @@ async def gdrive_handle_video_redirect(item: dict, request):
     sz = int(item.get("sizeBytes") or 0)
 
     if request.method == "HEAD" and sz > 0 and not request.headers.get("Range"):
+        is_ldef = (int(item.get("zip_method") or 0) == 8 or int(item.get("zip_outer_method") or 0) == 8) and sz > 8 * 1024 * 1024
         return web.Response(
             status=200,
             headers=_v_cors_headers({
                 "Content-Type": mime,
                 "Content-Length": str(sz),
-                "Accept-Ranges": "bytes",
+                "Accept-Ranges": "none" if is_ldef else "bytes",
                 "Cache-Control": "no-store",
             }),
         )
@@ -1582,6 +1586,38 @@ async def gdrive_handle_video_redirect(item: dict, request):
     has_virtual = bool(gd_parts or zip_offset or iso_slices or is_deflate)
 
     if has_virtual and sz > 0:
+        # Offload contiguous GDrive .001 splits, .iso, and STORED .zip to CF Worker /vmap (0% VPS BW)
+        no_worker = (request.query.get("no_worker") == "1")
+        if not no_worker and not is_deflate and not iso_slices and request.method != "HEAD":
+            wp_v = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
+            if wp_v is not None:
+                raw_tot_v = int(item.get("gdrive_raw_size") or (zip_offset + sz))
+                raw_parts_v = gd_parts or [{"file_id": item["gdrive_file_id"], "size": raw_tot_v}]
+                vparts_v = [
+                    {
+                        "u": GDRIVE_STREAM_URL.format(file_id=p["file_id"]),
+                        "l": int(p.get("size") or 0),
+                        "h": {"Authorization": f"Bearer {access_token}"},
+                    }
+                    for p in raw_parts_v
+                ]
+                try:
+                    cf_vmap_u = wp_v.build_virtual_stream_url(
+                        parts=vparts_v,
+                        total_size=sz,
+                        inner_offset=zip_offset,
+                        filename=fname,
+                        mime=mime,
+                        compression_method=0,
+                        feature="stremio",
+                        ttl=3300,
+                        count_dispatch=(not request.headers.get("Range") or request.headers.get("Range", "").startswith("bytes=0-")),
+                    )
+                    if cf_vmap_u:
+                        return web.Response(status=302, headers=_v_cors_headers({"Location": cf_vmap_u, "Cache-Control": "no-store"}))
+                except Exception as exc:
+                    logger.debug(f"[GDrive] CF /vmap redirect fallback: {exc}")
+
         is_large_deflate = is_deflate and sz > 8 * 1024 * 1024
         range_hdr = request.headers.get("Range", "")
         start, end, is_range = 0, sz - 1, False
@@ -1713,6 +1749,19 @@ async def gdrive_handle_video_redirect(item: dict, request):
                                     if ob and rem > 0:
                                         w = ob[:rem]; await resp.write(w); rem -= len(w)
                             s1 = await asyncio.to_thread(o_dec.decompress, o_dec.unconsumed_tail, 512 * 1024) if (o_dec.unconsumed_tail and rem > 0) else b""
+                    if rem > 0:
+                        tail1 = await asyncio.to_thread(o_dec.flush)
+                        if tail1 and h_skip > 0:
+                            tail1 = tail1[h_skip:]
+                        if i_dec is None:
+                            ob = tail1
+                        else:
+                            ob = await asyncio.to_thread(i_dec.decompress, tail1) if tail1 else b""
+                            ob += await asyncio.to_thread(i_dec.flush)
+                        if to_skip > 0:
+                            ob = ob[to_skip:]
+                        if ob:
+                            await resp.write(ob[:rem])
                 else:
                     dec = zlib.decompressobj(-zlib.MAX_WBITS)
                     async for c_ch in _gd_stream_parts(zip_offset, zip_comp_size):
