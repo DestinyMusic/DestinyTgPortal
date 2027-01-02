@@ -462,8 +462,11 @@ export class TgBotDO extends DurableObject<Env> {
 
     let pendingFirst: Uint8Array | null = firstChunk;
     let rawSent = 0;
+    let streamClosed = false;
 
     const finishGracefully = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (streamClosed) return;
+      streamClosed = true;
       const finishingGen = gen;
       gen = null;
       cleaned = true;
@@ -472,15 +475,17 @@ export class TgBotDO extends DurableObject<Env> {
         streamCounted = false;
         this.activeStreams = Math.max(0, this.activeStreams - 1);
       }
-      controller.close();
+      try {
+        controller.close();
+      } catch {}
       if (finishingGen) {
-        // Advance past final yield without aborting so sockets return cleanly to warmPool
         this.ctx.waitUntil(finishingGen.next().catch(() => {}));
       }
     };
 
     const rawStream = new ReadableStream<Uint8Array>({
       pull: async (controller) => {
+        if (streamClosed || cleaned) return;
         try {
           if (pendingFirst) {
             const c = pendingFirst;
@@ -492,11 +497,11 @@ export class TgBotDO extends DurableObject<Env> {
             return;
           }
           if (!gen) {
-            cleanupStream();
-            controller.close();
+            finishGracefully(controller);
             return;
           }
           const { done, value } = await gen.next();
+          if (streamClosed || cleaned) return;
           if (done || !value) {
             finishGracefully(controller);
             return;
@@ -506,13 +511,19 @@ export class TgBotDO extends DurableObject<Env> {
           controller.enqueue(value);
           if (rawSent >= physLen) finishGracefully(controller);
         } catch (err: any) {
+          const wasClosed = streamClosed || cleaned;
+          streamClosed = true;
           cleanupStream();
+          if (wasClosed) return;
           this.totalErrors += 1;
           this.lastError = { message: String(err?.message || err), at: Date.now() };
-          controller.error(err);
+          try {
+            controller.error(err);
+          } catch {}
         }
       },
       cancel: () => {
+        streamClosed = true;
         cleanupStream();
       },
     });
