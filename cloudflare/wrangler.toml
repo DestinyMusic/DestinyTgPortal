@@ -1,7 +1,10 @@
 name = "destinytgportal"
 main = "src/index.ts"
-compatibility_date = "2026-12-01"
+compatibility_date = "2026-12-25"
 compatibility_flags = ["nodejs_compat"]
+
+[cache]
+enabled = true
 
 [[durable_objects.bindings]]
 name = "TG_BOT_DO"
@@ -22,7 +25,6 @@ new_sqlite_classes = ["TgBotDO"]
 [vars]
 MAX_WINDOW_MB = "0"
 TG_CHUNK_KB = "1024"
-DO_LOCATION_HINT = "apac"
 
 [observability]
 enabled = true
