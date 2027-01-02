@@ -333,8 +333,13 @@ async def _web_auth_middleware(request, handler):
     if not request.path.startswith("/api/") or request.path in PUBLIC_AUTH_PATHS:
         return await handler(request)
 
-    # 🟢 FIX: Only bypass auth for internal FFprobe/FFmpeg stream requests without a browser cookie
-    is_loopback = request.remote in {"127.0.0.1", "::1"} or request.headers.get("X-Internal-Loopback") == "true"
+    # 🟢 FIX: Only bypass auth for genuine local FFprobe/FFmpeg loopback (never behind reverse proxies or spoofed headers)
+    has_proxy_hdr = bool(
+        request.headers.get("CF-Connecting-IP")
+        or request.headers.get("X-Forwarded-For")
+        or request.headers.get("X-Forwarded-Host")
+    )
+    is_loopback = (request.remote in {"127.0.0.1", "::1"}) and not has_proxy_hdr
     if is_loopback and request.path in STREAM_AUTH_PATHS and not request.cookies.get(WEB_AUTH_COOKIE):
         request["authenticated_user_id"] = int(request.query.get("user_id", 0))
         request["web_auth_token"] = "loopback"
@@ -4251,10 +4256,11 @@ async def _stream_activity_middleware(request, handler):
     succeeded = False
     try:
         response = await handler(request)
-        if response is not None and response.status in (200, 206):
+        if response is not None and response.status in (200, 206, 302):
             succeeded = True
             sess["requests"] = int(sess.get("requests", 0)) + 1
-            sess["bytes_sent"] = int(sess.get("bytes_sent", 0)) + _live_estimate_bytes(request, response)
+            if response.status in (200, 206):
+                sess["bytes_sent"] = int(sess.get("bytes_sent", 0)) + _live_estimate_bytes(request, response)
         return response
     except (asyncio.CancelledError, ConnectionResetError):
         succeeded = True
@@ -6658,30 +6664,102 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
     app_web.router.add_post("/api/admin/workers/refresh", _api_admin_workers_refresh)
     app_web.router.add_post("/api/admin/workers/select", _api_admin_workers_select)
     _CF_DC_KEY_LOCKS = defaultdict(asyncio.Lock)
+    _CF_ISOLATED_DC_KEYS = {}  # (id(client), dc_id) -> base64 isolated 256-byte auth_key (never held open on VPS)
 
-    async def _cf_get_dc_auth_key_b64(client, dc_id: int) -> str:
+    async def _cf_get_dc_auth_key_b64(client, dc_id: int, force: bool = False) -> str:
         import base64
+        from pyrogram.session import Auth, Session
 
         dc_id = int(dc_id)
-        main_dc = int(await client.storage.dc_id())
-        if dc_id == main_dc:
-            return base64.b64encode(await client.storage.auth_key()).decode("ascii")
+        me_obj = getattr(client, "me", None)
+        client_tag = str(getattr(me_obj, "id", None) or id(client))
+        cache_key = (client_tag, dc_id)
+        if force:
+            _CF_ISOLATED_DC_KEYS.pop(cache_key, None)
+        else:
+            cached = _CF_ISOLATED_DC_KEYS.get(cache_key)
+            if cached:
+                return cached
 
-        def _extract_ak(s_val):
-            items = s_val if isinstance(s_val, (list, tuple, set)) else ([s_val] if s_val is not None else [])
-            for item in items:
-                ak_b = getattr(item, "auth_key", None)
-                if ak_b and _is_media_session_alive(item):
-                    return ak_b
-            return None
+        async with _CF_DC_KEY_LOCKS[cache_key]:
+            if not force:
+                cached = _CF_ISOLATED_DC_KEYS.get(cache_key)
+                if cached:
+                    return cached
 
-        media_sessions = getattr(client, "media_sessions", None)
-        if isinstance(media_sessions, dict):
-            ak = _extract_ak(media_sessions.get(dc_id))
-            if ak:
-                return base64.b64encode(ak).decode("ascii")
+            main_dc = int(await client.storage.dc_id())
+            test_mode = await client.storage.test_mode()
+            bot_token = getattr(client, "bot_token", None)
 
-        async with _CF_DC_KEY_LOCKS[(id(client), dc_id)]:
+            # Mint a dedicated Cloudflare-only auth_key and immediately close the VPS socket
+            # so Cloudflare Edge and the VPS never share an auth_key (eliminates AUTH_KEY_DUPLICATED / -404).
+            if bot_token or dc_id != main_dc:
+                temp_sess = None
+                try:
+                    auth_key = await asyncio.wait_for(Auth(client, dc_id, test_mode).create(), timeout=15.0)
+                    temp_sess = Session(client, dc_id, auth_key, test_mode, is_media=True)
+                    temp_sess.no_updates = True
+                    temp_sess.timeout = 20
+                    temp_sess.sleep_threshold = 0
+                    await asyncio.wait_for(temp_sess.start(), timeout=15.0)
+                    rpc_fn = getattr(temp_sess, "invoke", None) or temp_sess.send
+
+                    if dc_id == main_dc and bot_token:
+                        await asyncio.wait_for(
+                            rpc_fn(
+                                raw.functions.auth.ImportBotAuthorization(
+                                    flags=0,
+                                    api_id=int(API_ID),
+                                    api_hash=str(API_HASH),
+                                    bot_auth_token=str(bot_token),
+                                )
+                            ),
+                            timeout=12.0,
+                        )
+                    else:
+                        for _imp_try in range(3):
+                            try:
+                                exported = await asyncio.wait_for(
+                                    client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id)),
+                                    timeout=12.0,
+                                )
+                                await asyncio.wait_for(
+                                    rpc_fn(
+                                        raw.functions.auth.ImportAuthorization(
+                                            id=exported.id,
+                                            bytes=exported.bytes,
+                                        )
+                                    ),
+                                    timeout=12.0,
+                                )
+                                break
+                            except Exception as imp_exc:
+                                if "AUTH_BYTES_INVALID" in str(imp_exc).upper() and _imp_try < 2:
+                                    await asyncio.sleep(0.5)
+                                    continue
+                                raise
+
+                    ak_b64 = base64.b64encode(auth_key).decode("ascii")
+                    _CF_ISOLATED_DC_KEYS[cache_key] = ak_b64
+                    return ak_b64
+                except Exception as mint_err:
+                    logger.warning(f"[CFResolve] Isolated auth_key mint fallback on DC {dc_id}: {mint_err}")
+                finally:
+                    if temp_sess is not None:
+                        await _safe_stop_session(temp_sess)
+
+            # Fallback (userbot on main_dc or transient mint failure)
+            if dc_id == main_dc:
+                return base64.b64encode(await client.storage.auth_key()).decode("ascii")
+
+            def _extract_ak(s_val):
+                items = s_val if isinstance(s_val, (list, tuple, set)) else ([s_val] if s_val is not None else [])
+                for item in items:
+                    ak_b = getattr(item, "auth_key", None)
+                    if ak_b and _is_media_session_alive(item):
+                        return ak_b
+                return None
+
             media_sessions = getattr(client, "media_sessions", None)
             ak = _extract_ak(media_sessions.get(dc_id)) if isinstance(media_sessions, dict) else None
             if not ak:
@@ -6700,7 +6778,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
             return base64.b64encode(ak).decode("ascii")
 
     async def _api_cf_worker_resolve(request):
-        """HMAC-verified stateless resolver: returns per-DC auth_key + InputDocumentFileLocation (0 media egress)."""
+        """HMAC-verified resolver: returns isolated per-DC auth_key + InputDocumentFileLocation (0 media egress)."""
         import base64
         from pyrogram.file_id import FileId
 
@@ -6720,11 +6798,11 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
             return web.json_response({"ok": False, "error": "Missing cid or mids"}, status=400)
 
         chat_id = int(raw_cid) if raw_cid.lstrip("-").isdigit() else raw_cid
-        mids = [int(x) for x in raw_mids.split(",") if x.strip().isdigit()][:40]
+        mids = [int(x) for x in raw_mids.split(",") if x.strip().isdigit()][:100]
         if not mids:
             return web.json_response({"ok": False, "error": "Invalid mids"}, status=400)
 
-        # Build candidate client pool (prefer worker stream bots, fallback to main bot + user sessions)
+        # Build candidate client pool (stream bots first, then music bots, main bot, user sessions)
         candidates = []
         seen_c = set()
         def _add_client(c):
@@ -6751,20 +6829,36 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
             if bot_id in excluded and len(candidates) > len(excluded):
                 continue
             try:
+                if force:
+                    for mid in mids:
+                        CLIENT_MSG_CACHE.pop((id(client), chat_id, int(mid)), None)
+
+                # Batch-fetch multi-part split messages in 1 Telegram RPC call instead of N sequential calls
+                msg_by_id = {}
+                if len(mids) > 1:
+                    try:
+                        fetched = await asyncio.wait_for(client.get_messages(chat_id, mids), timeout=15.0)
+                        if not isinstance(fetched, list):
+                            fetched = [fetched]
+                        for fm in fetched:
+                            if fm is not None and not getattr(fm, "empty", False) and getattr(fm, "id", None):
+                                msg_by_id[int(fm.id)] = fm
+                    except Exception:
+                        pass
+
                 parts_out = {}
                 dc_keys = {}
                 for mid in mids:
-                    if force:
-                        CLIENT_MSG_CACHE.pop((id(client), chat_id, int(mid)), None)
-                    msg = await get_client_msg(client, chat_id, mid)
+                    msg = msg_by_id.get(mid)
+                    if msg is None:
+                        msg = await get_client_msg(client, chat_id, mid)
                     media = msg.document or msg.video or msg.audio or msg.voice or msg.animation
                     if not media or not getattr(media, "file_id", None):
                         raise ValueError(f"Message {mid} has no document/video/audio media")
                     decoded = FileId.decode(media.file_id)
                     dc = int(decoded.dc_id)
-                    mark_hot_dc("stream", dc)
                     if str(dc) not in dc_keys:
-                        dc_keys[str(dc)] = await _cf_get_dc_auth_key_b64(client, dc)
+                        dc_keys[str(dc)] = await _cf_get_dc_auth_key_b64(client, dc, force=force)
                     parts_out[str(mid)] = {
                         "mid": int(mid),
                         "dc": dc,
