@@ -25,11 +25,20 @@ def _load_env_files():
 
 _load_env_files()
 
+
+def _safe_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    try:
+        return int(raw) if raw else default
+    except ValueError:
+        return default
+
+
 # --------------------------------------------------------------------------
 # 🔴 COMPULSORY (Core Bot Credentials & Database)
 # --------------------------------------------------------------------------
-# The "or 0" and "or ''" prevent crashes if a variable is accidentally left blank
-API_ID = int(os.environ.get("API_ID") or 0)
+# _safe_int prevents crashes if a variable is blank or non-numeric
+API_ID = _safe_int("API_ID", 0)
 API_HASH = (os.environ.get("API_HASH") or "").strip()
 BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
 
@@ -61,11 +70,11 @@ else:
 # --------------------------------------------------------------------------
 # ⚙️ OPTIONAL: SETTINGS
 # --------------------------------------------------------------------------
-PORT = int(os.environ.get("PORT") or 8080)
+PORT = _safe_int("PORT", 8080)
 PORTAL_URL = (os.environ.get("PORTAL_URL") or "").strip().rstrip("/")
 LOGIN_SYSTEM = str(os.environ.get("LOGIN_SYSTEM", "True")).strip().lower() == "true"
 ERROR_MESSAGE = str(os.environ.get("ERROR_MESSAGE", "True")).strip().lower() == "true"
-WAITING_TIME = int(os.environ.get("WAITING_TIME") or 3)
+WAITING_TIME = _safe_int("WAITING_TIME", 3)
 CLEANUP_TAGS = tuple(
   tag.strip()
   for tag in os.environ.get("CLEANUP_TAGS", "").split(",")
@@ -126,8 +135,7 @@ _total_ram_gb = _detect_container_ram_gb()
 _cpu_cores = _detect_container_cpus()
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
-    raw = os.environ.get(name, "").strip()
-    return max(minimum, int(raw)) if raw.isdigit() else max(minimum, default)
+    return max(minimum, _safe_int(name, default))
 
 DYNAMIC_CHUNK_SIZE = _env_int("DYNAMIC_CHUNK_SIZE_MB", 5) * 1024 * 1024
 DYNAMIC_GLOBAL_UPLOADS = _env_int("DYNAMIC_GLOBAL_UPLOADS", 200)
