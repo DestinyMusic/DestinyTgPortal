@@ -1190,7 +1190,7 @@ async def _api_tg_stream_handler(request):
                             # 🟢 CRITICAL SPEED FIX: Narrow scope to specific track bytes
                             zip_comp_size = int(entry.get("comp_size") or 0)
                             zip_uncomp_size = int(entry.get("size") or zip_comp_size)
-                            virtual_size = zip_uncomp_size if zip_method == 8 else zip_comp_size
+                            virtual_size = zip_uncomp_size if zip_uncomp_size > 0 else zip_comp_size
                             virtual_data_offset = entry["data_offset"]
                             mime_type = mimetypes.guess_type(entry["name"])[0] or "application/octet-stream"
                             
@@ -1265,27 +1265,40 @@ async def _api_tg_stream_handler(request):
             return web.Response(status=206 if range_header else 200, headers=headers)
 
         # Offload external player / browser TG streams (single, .001 splits, fake-ZIP splits, STORED & DEFLATE ZIPs)
-        is_loopback = (
-            request.remote in {"127.0.0.1", "::1"}
-            or request.headers.get("X-Internal-Loopback") == "true"
+        has_proxy_hdr = bool(
+            request.headers.get("CF-Connecting-IP")
+            or request.headers.get("X-Forwarded-For")
+            or request.headers.get("X-Forwarded-Host")
         )
-        if not is_loopback and request.query.get("no_worker") != "1":
+        is_loopback = (
+            request.headers.get("X-Internal-Loopback") == "true"
+            or (request.remote in {"127.0.0.1", "::1"} and not has_proxy_hdr)
+        )
+        allow_worker_fn = globals().get("_tenant_allows_shared_workers")
+        tenant_ok = allow_worker_fn(user_id) if (callable(allow_worker_fn) and user_id) else True
+        if not is_loopback and tenant_ok and request.query.get("no_worker") != "1":
             wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
             if wp is not None:
                 try:
-                    worker_url = wp.build_tg_stream_url(
-                        chat_id=chat_id,
-                        message_id=msg_id,
-                        file_size=virtual_size,
-                        filename=filename or f"tg_{msg_id}",
-                        mime=mime_type,
-                        feature="stremio",
-                        count_dispatch=(not range_header or start_byte == 0),
-                        parts=parts_map if len(parts_map) > 1 else None,
-                        inner_offset=virtual_data_offset,
-                        compression_method=zip_method,
-                        comp_size=zip_comp_size,
-                    )
+                    anchor_mid = int(parts_map[0]["msg_id"]) if parts_map else int(msg_id)
+                    feat_order = ("music", "stremio") if str(mime_type or "").startswith("audio/") else ("stremio", "direct_stream")
+                    worker_url = None
+                    for feat in feat_order:
+                        worker_url = wp.build_tg_stream_url(
+                            chat_id=chat_id,
+                            message_id=anchor_mid,
+                            file_size=virtual_size,
+                            filename=filename or f"tg_{anchor_mid}",
+                            mime=mime_type,
+                            feature=feat,
+                            count_dispatch=(not range_header or start_byte == 0),
+                            parts=parts_map if len(parts_map) > 1 else None,
+                            inner_offset=virtual_data_offset,
+                            compression_method=zip_method,
+                            comp_size=zip_comp_size,
+                        )
+                        if worker_url:
+                            break
                     if worker_url:
                         return web.Response(
                             status=302,
