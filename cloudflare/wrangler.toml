@@ -22,6 +22,7 @@ new_sqlite_classes = ["TgBotDO"]
 [vars]
 MAX_WINDOW_MB = "0"
 TG_CHUNK_KB = "1024"
+DO_LOCATION_HINT = "apac"
 
 [observability]
 enabled = true
