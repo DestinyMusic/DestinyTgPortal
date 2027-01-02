@@ -1102,7 +1102,9 @@ class Database:
             await self.db.video_items.replace_one({"id": str(clean["id"])}, clean, upsert=True)
         eff_uid = self._effective_uid(user_id)
         if sync_sqlite and eff_uid and "sqlite_cache" in globals():
-            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_items, [clean])
+            sm_fn = globals().get("_video_source_maps")
+            smaps = sm_fn() if callable(sm_fn) else None
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_items, [clean], smaps)
 
     async def bulk_upsert_video_items(self, items: list, user_id=None, sync_sqlite: bool = True):
         if not items:
@@ -1123,7 +1125,9 @@ class Database:
                     await asyncio.sleep(0)
         eff_uid = self._effective_uid(user_id)
         if sync_sqlite and eff_uid and "sqlite_cache" in globals():
-            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_items, items)
+            sm_fn = globals().get("_video_source_maps")
+            smaps = sm_fn() if callable(sm_fn) else None
+            await asyncio.to_thread(sqlite_cache.get(eff_uid).upsert_video_items, items, smaps)
 
     async def ensure_video_indexes(self, user_id=None):
         pool = await self._resolve_pool(user_id, "stremio", for_write=False)
