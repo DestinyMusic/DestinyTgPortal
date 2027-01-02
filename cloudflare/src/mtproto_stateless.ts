@@ -16,15 +16,41 @@ export interface ResolvedMediaBundle {
   apiId: number;
   dcKeys: Record<string, string>; // dc_id -> base64 256-byte auth_key
   parts: Record<string, ResolvedPart>; // msg_id -> ResolvedPart
+  dcIps?: Record<string, string[]>; // optional live help.getConfig IPv4 list per DC
 }
 
-const DC_IPS: Record<number, string[]> = {
+const STATIC_DC_IPS: Record<number, string[]> = {
   1: ["149.154.175.53", "149.154.175.50"],
   2: ["149.154.167.51", "149.154.167.50"],
   3: ["149.154.175.100", "149.154.175.101"],
   4: ["149.154.167.91", "149.154.167.92"],
   5: ["91.108.56.130", "91.108.56.149", "91.108.56.100"],
 };
+
+const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const _liveDcIps = new Map<number, string[]>();
+
+export function updateLiveDcIps(raw?: Record<string, string[]>): void {
+  if (!raw || typeof raw !== "object") return;
+  for (const [k, list] of Object.entries(raw)) {
+    const dc = Number(k);
+    if (!Number.isInteger(dc) || dc < 1 || dc > 5 || !Array.isArray(list)) continue;
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    for (const ip of [...list, ...(STATIC_DC_IPS[dc] || [])]) {
+      const clean = String(ip || "").trim();
+      if (IPV4_RE.test(clean) && !seen.has(clean)) {
+        seen.add(clean);
+        merged.push(clean);
+      }
+    }
+    if (merged.length > 0) _liveDcIps.set(dc, merged);
+  }
+}
+
+function getDcIps(dc: number): string[] {
+  return _liveDcIps.get(dc) || STATIC_DC_IPS[dc] || [];
+}
 
 const TL_LAYER = 233;
 const INTERMEDIATE_INIT = new Uint8Array([0xee, 0xee, 0xee, 0xee]);
@@ -398,7 +424,7 @@ export class DcSession {
   }
 
   async open(port = 443, ipIdx = 0): Promise<void> {
-    const ips = DC_IPS[this.dc];
+    const ips = getDcIps(this.dc);
     if (!ips || ips.length === 0) throw new Error(`Unsupported Telegram DC: ${this.dc}`);
     const host = ips[ipIdx % ips.length];
     this.authKeyId = await getAuthKeyId(this.saltKey, this.authKey);
@@ -688,6 +714,7 @@ export async function* streamTelegramStateless(
   warmPool?: WarmSocketPool,
   maxSockets = 4
 ): AsyncGenerator<Uint8Array> {
+  if (bundle.dcIps) updateLiveDcIps(bundle.dcIps);
   const physEndExcl = physStart + physLen;
 
   const sleepAbortable = (ms: number, localSignal: AbortSignal) =>
