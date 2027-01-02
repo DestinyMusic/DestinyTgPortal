@@ -6652,11 +6652,13 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         worker = WORKER_POOL.verify_worker_callback(request.method, request.path, body, ts, sig)
         if not worker:
             return web.json_response({"error": "Invalid signature"}, status=401)
-        bots = await WORKER_POOL.resolve_worker_bots(worker)
+        bots, stream_bots, music_bots = await WORKER_POOL.resolve_worker_bot_pools(worker)
         return web.json_response({
             "api_id": int(API_ID),
             "api_hash": str(API_HASH),
             "bots": bots,
+            "stream_bot_count": max(1, len(stream_bots)),
+            "music_bot_count": max(1, len(music_bots)),
             "portal_url": WORKER_POOL.get_portal_url(),
         })
 
@@ -6791,6 +6793,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
 
         raw_cid = (request.query.get("cid") or "").strip()
         raw_mids = (request.query.get("mids") or "").strip()
+        raw_pool = (request.query.get("pool") or "stream").strip().lower()
         raw_slot = (request.query.get("slot") or "").strip()
         force = request.query.get("force") == "1"
         excluded = {x.strip() for x in (request.query.get("exclude") or "").split(",") if x.strip()}
@@ -6803,25 +6806,32 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
         if not mids:
             return web.json_response({"ok": False, "error": "Invalid mids"}, status=400)
 
-        # Build candidate client pool (stream bots first, then music bots, main bot, user sessions)
-        candidates = []
+        # Strictly isolate Stream vs Music bot pools (NEVER expose USER_CLIENTS to Cloudflare DOs)
+        primary_cands = []
+        fallback_cands = []
         seen_c = set()
-        def _add_client(c):
+
+        def _add_to(bucket, c):
             if c is not None and getattr(c, "is_connected", False) and id(c) not in seen_c:
                 seen_c.add(id(c))
-                candidates.append(c)
+                bucket.append(c)
 
-        for bots in list(USER_STREAM_BOTS.values()) + list(USER_MUSIC_BOTS.values()):
+        primary_map = USER_MUSIC_BOTS if raw_pool == "music" else USER_STREAM_BOTS
+
+        for bots in list(primary_map.values()):
             for b in (bots or []):
-                _add_client(b)
-        _add_client(app)
-        for uc in list(USER_CLIENTS.values()):
-            _add_client(uc)
+                _add_to(primary_cands, b)
+        _add_to(fallback_cands, app)
 
-        # Bind each Cloudflare DO slot to its own distinct bot token for parallel 1DM+/Stremio pulls
-        if len(candidates) > 1:
-            rot = (int(raw_slot) if raw_slot.isdigit() else mids[0]) % len(candidates)
-            candidates = candidates[rot:] + candidates[:rot]
+        # Pin 1 unique bot per DO slot inside the requested pool so sibling DOs never collide on auth_key
+        if len(primary_cands) > 1:
+            rot = (int(raw_slot) if raw_slot.isdigit() else mids[0]) % len(primary_cands)
+            primary_cands = primary_cands[rot:] + primary_cands[:rot]
+        elif not primary_cands and len(fallback_cands) > 1:
+            rot = (int(raw_slot) if raw_slot.isdigit() else mids[0]) % len(fallback_cands)
+            fallback_cands = fallback_cands[rot:] + fallback_cands[:rot]
+
+        candidates = primary_cands + fallback_cands
 
         last_err = "No connected Telegram clients available"
         for client in candidates:
