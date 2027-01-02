@@ -41,7 +41,7 @@ interface StreamPayload {
 const RESOLVE_CACHE_TTL_MS = 25 * 60 * 1000;
 const RESOLVE_CACHE_MAX = 250;
 const WARM_SOCKET_TTL_MS = 30_000;
-const WARM_SOCKETS_MAX_PER_KEY = 5;
+const WARM_SOCKETS_MAX_PER_KEY = 6;
 const TEXT_DECODER = new TextDecoder();
 
 function b64ToText(b64: string): string {
@@ -92,7 +92,7 @@ export class TgBotDO extends DurableObject<Env> {
 
   private createWarmPool(): WarmSocketPool {
     return {
-      borrow: async (dc: number, botId: string, apiId: number, authKey: Uint8Array): Promise<DcSession> => {
+      borrow: async (dc: number, botId: string, apiId: number, authKey: Uint8Array, ipIdx = 0): Promise<DcSession> => {
         const now = Date.now();
         this.pruneWarmSockets(now);
         const key = `${botId}:${dc}`;
@@ -106,11 +106,11 @@ export class TgBotDO extends DurableObject<Env> {
         }
         const sess = new DcSession(dc, botId, apiId, authKey);
         try {
-          await sess.open(443, 0);
+          await sess.open(443, ipIdx);
           return sess;
         } catch (err: any) {
           sess.close();
-          throw new Error(`[open:${dc}:443:0] ${err?.message || err}`);
+          throw new Error(`[open:${dc}:443:${ipIdx}] ${err?.message || err}`);
         }
       },
       release: (sess: DcSession): void => {
@@ -394,7 +394,7 @@ export class TgBotDO extends DurableObject<Env> {
 
     const warmPool = this.createWarmPool();
     const conc = this.activeStreams + 1;
-    const maxSockets = conc <= 1 ? 5 : conc <= 2 ? 3 : conc <= 4 ? 2 : 1;
+    const maxSockets = conc <= 1 ? 6 : conc <= 2 ? 3 : conc <= 4 ? 2 : 1;
     let firstChunk!: Uint8Array;
 
     for (let attempt = 0; attempt < 3; attempt++) {
