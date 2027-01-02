@@ -1795,7 +1795,7 @@ async def gdrive_handle_video_redirect(item: dict, request):
     drive_url = GDRIVE_STREAM_URL.format(file_id=item["gdrive_file_id"])
     no_worker = (request.query.get("no_worker") == "1")
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
-    if not no_worker and wp is not None:
+    if not no_worker and wp is not None and request.method != "HEAD":
         try:
             cf_url = wp.build_http_stream_url(
                 target_url=drive_url,
@@ -1805,7 +1805,7 @@ async def gdrive_handle_video_redirect(item: dict, request):
                 file_size=sz,
                 feature="stremio",
                 ttl=3300,
-                count_dispatch=True,
+                count_dispatch=(not request.headers.get("Range") or request.headers.get("Range", "").startswith("bytes=0-")),
             )
             if cf_url:
                 return web.Response(status=302, headers=_v_cors_headers({"Location": cf_url, "Cache-Control": "no-store"}))
