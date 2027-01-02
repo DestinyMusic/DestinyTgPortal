@@ -388,7 +388,7 @@ export class TgBotDO extends DurableObject<Env> {
 
     const warmPool = this.createWarmPool();
     const conc = this.activeStreams + 1;
-    const maxSockets = conc <= 1 ? 4 : conc <= 3 ? 2 : 1;
+    const maxSockets = conc <= 1 ? 5 : conc <= 2 ? 3 : conc <= 4 ? 2 : 1;
     let firstChunk!: Uint8Array;
 
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -455,14 +455,34 @@ export class TgBotDO extends DurableObject<Env> {
     streamCounted = true;
 
     let pendingFirst: Uint8Array | null = firstChunk;
+    let rawSent = 0;
+
+    const finishGracefully = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      const finishingGen = gen;
+      gen = null;
+      cleaned = true;
+      request.signal.removeEventListener("abort", onReqAbort);
+      if (streamCounted) {
+        streamCounted = false;
+        this.activeStreams = Math.max(0, this.activeStreams - 1);
+      }
+      controller.close();
+      if (finishingGen) {
+        // Advance past final yield without aborting so sockets return cleanly to warmPool
+        this.ctx.waitUntil(finishingGen.next().catch(() => {}));
+      }
+    };
+
     const rawStream = new ReadableStream<Uint8Array>({
       pull: async (controller) => {
         try {
           if (pendingFirst) {
             const c = pendingFirst;
             pendingFirst = null;
+            rawSent += c.byteLength;
             this.totalBytes += c.byteLength;
             controller.enqueue(c);
+            if (rawSent >= physLen) finishGracefully(controller);
             return;
           }
           if (!gen) {
@@ -472,12 +492,13 @@ export class TgBotDO extends DurableObject<Env> {
           }
           const { done, value } = await gen.next();
           if (done || !value) {
-            cleanupStream();
-            controller.close();
+            finishGracefully(controller);
             return;
           }
+          rawSent += value.byteLength;
           this.totalBytes += value.byteLength;
           controller.enqueue(value);
+          if (rawSent >= physLen) finishGracefully(controller);
         } catch (err: any) {
           cleanupStream();
           this.totalErrors += 1;
