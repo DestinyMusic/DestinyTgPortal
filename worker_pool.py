@@ -320,7 +320,7 @@ class WorkerPoolManager:
                             if isinstance(body.get("parallel_bots"), int):
                                 rt["parallel_bots"] = max(1, int(body["parallel_bots"]))
                             if isinstance(body.get("max_window_mb"), int):
-                                rt["max_window_mb"] = max(1, int(body["max_window_mb"]))
+                                rt["max_window_mb"] = max(0, int(body["max_window_mb"]))
                             if "has_portal_proxy" in body:
                                 rt["has_portal_proxy"] = bool(body["has_portal_proxy"])
                             if body.get("has_secret") is False:
@@ -427,9 +427,8 @@ class WorkerPoolManager:
                         to_sync.append(w["id"])
                     continue
                 expected_bots = await self.resolve_worker_bots(w)
-                if expected_bots and (
-                    int(rt.get("bot_slots") or 0) != len(expected_bots)
-                    or not rt.get("has_mtproto")
+                if not rt.get("has_mtproto") or (
+                    expected_bots and int(rt.get("bot_slots") or 0) != len(expected_bots)
                 ):
                     to_sync.append(w["id"])
             for wid in to_sync:
@@ -615,9 +614,14 @@ class WorkerPoolManager:
         if count_dispatch:
             rt = self._get_rt(chosen["id"])
             rt["local_dispatches_today"] = int(rt.get("local_dispatches_today") or 0) + 1
-            win_bytes = max(1, int(self._cfg.get("chunk_window_mb") or 16)) * 1024 * 1024
-            est_reqs = max(1, math.ceil(est_bytes / win_bytes)) if est_bytes > 0 else 1
-            rt["local_est_requests_today"] = int(rt.get("local_est_requests_today") or 0) + min(est_reqs, 5000)
+            is_unclamped_do = (rt.get("mode") == "mtproto-do") or (rt.get("max_window_mb") == 0)
+            if is_unclamped_do:
+                # Unclamped Durable Object streams use ~1-20 Range requests per movie regardless of size
+                est_reqs = min(20, max(1, math.ceil(est_bytes / (2 * 1024 * 1024 * 1024)))) if est_bytes > 0 else 1
+            else:
+                win_bytes = max(1, int(self._cfg.get("chunk_window_mb") or 16)) * 1024 * 1024
+                est_reqs = min(5000, max(1, math.ceil(est_bytes / win_bytes))) if est_bytes > 0 else 1
+            rt["local_est_requests_today"] = int(rt.get("local_est_requests_today") or 0) + est_reqs
 
         return chosen
 
@@ -710,7 +714,7 @@ class WorkerPoolManager:
             return None
         if filename and _UNSUPPORTED_ARCHIVE_RX.search(filename):
             return None
-        if not isinstance(parts, list) or not parts or len(parts) > 40:
+        if not isinstance(parts, list) or not parts or len(parts) > 100:
             return None
         if len(parts) > 1 and not self._cfg.get("allow_split_stitch", True):
             return None
@@ -820,8 +824,10 @@ class WorkerPoolManager:
         )
         if not w:
             return None
-        if comp_m == 8 and self._get_rt(w["id"]).get("mode") == "mtproto-stateless":
+        w_rt = self._get_rt(w["id"])
+        if comp_m == 8 and w_rt.get("mode") == "mtproto-stateless":
             return None
+        is_unclamped_do = (w_rt.get("mode") == "mtproto-do") or (w_rt.get("max_window_mb") == 0)
 
         payload = {
             "v": 3 if (clean_parts or off_i > 0 or comp_m != 0) else 2,
@@ -829,7 +835,7 @@ class WorkerPoolManager:
             "cid": chat_id,
             "mid": int(message_id),
             "s": int(file_size),
-            "w": self._chunk_window_bytes(),
+            "w": 0 if is_unclamped_do else self._chunk_window_bytes(),
             "exp": int(time.time()) + int(ttl),
         }
         if off_i > 0:
@@ -1089,7 +1095,7 @@ class WorkerPoolManager:
                 "has_mtproto": rt.get("has_mtproto"),
                 "bot_slots": int(rt.get("bot_slots") or 0),
                 "parallel_bots": int(rt.get("parallel_bots") or 1),
-                "max_window_mb": int(rt.get("max_window_mb") or 16),
+                "max_window_mb": int(rt["max_window_mb"]) if rt.get("max_window_mb") is not None else 16,
                 "has_portal_proxy": bool(rt.get("has_portal_proxy")),
                 "bot_tokens_count": len(w.get("bot_tokens") or []),
                 "priority": int(w.get("priority") or 1),
