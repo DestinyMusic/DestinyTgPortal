@@ -29,6 +29,7 @@ interface StreamPayload {
   end: number;
   chunkSize: number;
   portalUrl: string;
+  slot?: number;
 }
 
 const RESOLVE_CACHE_TTL_MS = 25 * 60 * 1000;
@@ -73,10 +74,11 @@ export class TgBotDO extends DurableObject<Env> {
     chatId: string | number,
     msgIds: number[],
     forceRefresh = false,
-    extraExclude: string[] = []
+    extraExclude: string[] = [],
+    slot = 0
   ): Promise<ResolvedMediaBundle> {
     const uniqueMids = Array.from(new Set(msgIds)).sort((a, b) => a - b);
-    const cacheKey = `${chatId}:${uniqueMids.join(",")}`;
+    const cacheKey = `${slot}:${chatId}:${uniqueMids.join(",")}`;
     const now = Date.now();
     const excluded = new Set([...this.activeExcludedBots(), ...extraExclude]);
 
@@ -90,6 +92,7 @@ export class TgBotDO extends DurableObject<Env> {
     const qs = new URLSearchParams({
       cid: String(chatId),
       mids: uniqueMids.join(","),
+      slot: String(slot),
     });
     if (forceRefresh) qs.set("force", "1");
     if (excluded.size > 0) qs.set("exclude", Array.from(excluded).join(","));
@@ -269,9 +272,10 @@ export class TgBotDO extends DurableObject<Env> {
     };
 
     // Prime first chunk before sending headers so FILE_REFERENCE_EXPIRED / FLOOD_WAIT retry cleanly
+    const slotIdx = Math.max(0, Math.floor(Number(p.slot || 0)));
     let bundle: ResolvedMediaBundle;
     try {
-      bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, false);
+      bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, false, [], slotIdx);
     } catch (err: any) {
       return failResponse(err);
     }
@@ -299,7 +303,7 @@ export class TgBotDO extends DurableObject<Env> {
             msg.includes("TRANSPORT_ERROR_-404"))
         ) {
           try {
-            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots);
+            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots, slotIdx);
             continue;
           } catch (reErr: any) {
             return failResponse(reErr);
@@ -311,7 +315,7 @@ export class TgBotDO extends DurableObject<Env> {
           this.botFloodUntil.set(bundle.botId, Date.now() + waitSec * 1000);
           excludeBots.push(bundle.botId);
           try {
-            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots);
+            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots, slotIdx);
             continue;
           } catch (reErr: any) {
             return failResponse(reErr);
