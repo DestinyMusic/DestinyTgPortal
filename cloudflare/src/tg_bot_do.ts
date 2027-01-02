@@ -2,15 +2,19 @@ import { DurableObject } from "cloudflare:workers";
 import type { Env } from "./index";
 import { signPortalHeaders } from "./index";
 import {
+  DcSession,
   MtprotoRpcError,
   PhysicalSegment,
   ResolvedMediaBundle,
+  WarmSocketPool,
   streamTelegramStateless,
 } from "./mtproto_stateless";
 
 interface PersistedConfig {
   portal_url: string;
   bot_count: number;
+  stream_bot_count?: number;
+  music_bot_count?: number;
   api_id?: number;
   api_hash?: string;
   bots?: string[];
@@ -29,11 +33,14 @@ interface StreamPayload {
   end: number;
   chunkSize: number;
   portalUrl: string;
+  pool?: "stream" | "music";
   slot?: number;
 }
 
 const RESOLVE_CACHE_TTL_MS = 25 * 60 * 1000;
 const RESOLVE_CACHE_MAX = 250;
+const WARM_SOCKET_TTL_MS = 30_000;
+const WARM_SOCKETS_MAX_PER_KEY = 5;
 const TEXT_DECODER = new TextDecoder();
 
 function b64ToText(b64: string): string {
@@ -46,6 +53,7 @@ function b64ToText(b64: string): string {
 export class TgBotDO extends DurableObject<Env> {
   private resolveCache = new Map<string, { bundle: ResolvedMediaBundle; expiresAt: number }>();
   private botFloodUntil = new Map<string, number>();
+  private warmSockets = new Map<string, Array<{ sess: DcSession; idleAt: number }>>();
 
   // In-memory runtime metrics (0 SQLite writes during streaming; resets cleanly on DO sleep)
   private startedAt = Date.now();
@@ -57,6 +65,68 @@ export class TgBotDO extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+  }
+
+  private pruneWarmSockets(now = Date.now()): void {
+    for (const [k, list] of this.warmSockets.entries()) {
+      const kept: Array<{ sess: DcSession; idleAt: number }> = [];
+      for (const entry of list) {
+        if (now - entry.idleAt <= WARM_SOCKET_TTL_MS && entry.sess.isReusable()) {
+          kept.push(entry);
+        } else {
+          entry.sess.close();
+        }
+      }
+      if (kept.length > 0) this.warmSockets.set(k, kept);
+      else this.warmSockets.delete(k);
+    }
+  }
+
+  private clearAllWarmSockets(): void {
+    for (const list of this.warmSockets.values()) {
+      for (const entry of list) entry.sess.close();
+    }
+    this.warmSockets.clear();
+  }
+
+  private createWarmPool(): WarmSocketPool {
+    return {
+      borrow: async (dc: number, botId: string, apiId: number, authKey: Uint8Array): Promise<DcSession> => {
+        const now = Date.now();
+        this.pruneWarmSockets(now);
+        const key = `${botId}:${dc}`;
+        const list = this.warmSockets.get(key);
+        while (list && list.length > 0) {
+          const entry = list.pop()!;
+          if (now - entry.idleAt <= WARM_SOCKET_TTL_MS && entry.sess.isReusable()) {
+            return entry.sess;
+          }
+          entry.sess.close();
+        }
+        const sess = new DcSession(dc, botId, apiId, authKey);
+        await sess.open();
+        return sess;
+      },
+      release: (sess: DcSession): void => {
+        if (!sess.isReusable()) {
+          sess.close();
+          return;
+        }
+        const now = Date.now();
+        this.pruneWarmSockets(now);
+        const key = sess.saltKey;
+        let list = this.warmSockets.get(key);
+        if (!list) {
+          list = [];
+          this.warmSockets.set(key, list);
+        }
+        if (list.length >= WARM_SOCKETS_MAX_PER_KEY) {
+          const oldest = list.shift();
+          oldest?.sess.close();
+        }
+        list.push({ sess, idleAt: now });
+      },
+    };
   }
 
   private activeExcludedBots(): string[] {
@@ -75,10 +145,11 @@ export class TgBotDO extends DurableObject<Env> {
     msgIds: number[],
     forceRefresh = false,
     extraExclude: string[] = [],
+    pool: "stream" | "music" = "stream",
     slot = 0
   ): Promise<ResolvedMediaBundle> {
     const uniqueMids = Array.from(new Set(msgIds)).sort((a, b) => a - b);
-    const cacheKey = `${slot}:${chatId}:${uniqueMids.join(",")}`;
+    const cacheKey = `${pool}:${slot}:${chatId}:${uniqueMids.join(",")}`;
     const now = Date.now();
     const excluded = new Set([...this.activeExcludedBots(), ...extraExclude]);
 
@@ -92,6 +163,7 @@ export class TgBotDO extends DurableObject<Env> {
     const qs = new URLSearchParams({
       cid: String(chatId),
       mids: uniqueMids.join(","),
+      pool,
       slot: String(slot),
     });
     if (forceRefresh) qs.set("force", "1");
@@ -135,9 +207,12 @@ export class TgBotDO extends DurableObject<Env> {
         portal_url: "",
         bot_count: 1,
       };
+      const total = Math.max(1, Number(cfg.bot_count || 1));
       return Response.json({
         portal_url: cfg.portal_url || "",
-        bot_count: Math.max(1, Number(cfg.bot_count || 1)),
+        bot_count: total,
+        stream_bot_count: Math.max(1, Number(cfg.stream_bot_count || total)),
+        music_bot_count: Math.max(1, Number(cfg.music_bot_count || total)),
         api_id: Number(cfg.api_id || 0),
         updated_at: cfg.updated_at || 0,
       });
@@ -151,9 +226,12 @@ export class TgBotDO extends DurableObject<Env> {
         portal_url: "",
         bot_count: 1,
       };
+      const botCount = Math.max(1, Number(body.bot_count || prev.bot_count || 1));
       const next: PersistedConfig = {
         portal_url: body.portal_url ? String(body.portal_url).trim().replace(/\/+$/, "") : prev.portal_url,
-        bot_count: Math.max(1, Number(body.bot_count || prev.bot_count || 1)),
+        bot_count: botCount,
+        stream_bot_count: Math.max(1, Number(body.stream_bot_count || prev.stream_bot_count || botCount)),
+        music_bot_count: Math.max(1, Number(body.music_bot_count || prev.music_bot_count || botCount)),
         api_id: Number(body.api_id || prev.api_id || 0),
         api_hash: body.api_hash !== undefined ? String(body.api_hash) : prev.api_hash,
         bots: Array.isArray(body.bots) ? body.bots : prev.bots,
@@ -163,14 +241,24 @@ export class TgBotDO extends DurableObject<Env> {
       if (body.clear_caches) {
         this.resolveCache.clear();
         this.botFloodUntil.clear();
+        this.clearAllWarmSockets();
       }
-      return Response.json({ ok: true, bot_count: next.bot_count, portal_url: next.portal_url });
+      return Response.json({
+        ok: true,
+        bot_count: next.bot_count,
+        stream_bot_count: next.stream_bot_count,
+        music_bot_count: next.music_bot_count,
+        portal_url: next.portal_url,
+      });
     }
 
     return new Response("Method not allowed", { status: 405 });
   }
 
   private handleStats(): Response {
+    this.pruneWarmSockets();
+    let warmCount = 0;
+    for (const list of this.warmSockets.values()) warmCount += list.length;
     return Response.json({
       active_streams: this.activeStreams,
       requests: this.totalRequests,
@@ -178,6 +266,7 @@ export class TgBotDO extends DurableObject<Env> {
       errors: this.totalErrors,
       last_error: this.lastError,
       cached_resolutions: this.resolveCache.size,
+      warm_sockets: warmCount,
       awake_ms: Date.now() - this.startedAt,
     });
   }
@@ -244,24 +333,37 @@ export class TgBotDO extends DurableObject<Env> {
     this.totalRequests += 1;
     const excludeBots: string[] = [];
 
-    // Local AbortController tears down Telegram TCP sockets in 0ms on cancel, seek, or DEFLATE finish
-    const streamAbort = new AbortController();
-    const onReqAbort = () => streamAbort.abort();
-    if (request.signal.aborted) streamAbort.abort();
-    else request.signal.addEventListener("abort", onReqAbort, { once: true });
+    const poolName: "stream" | "music" = p.pool === "music" ? "music" : "stream";
+    const slotIdx = Math.max(0, Math.floor(Number(p.slot || 0)));
 
+    const streamAbort = new AbortController();
     let cleaned = false;
     let streamCounted = false;
+    let gen: AsyncGenerator<Uint8Array> | null = null;
+
+    function onReqAbort() {
+      cleanupStream();
+    }
+
     const cleanupStream = () => {
       if (cleaned) return;
       cleaned = true;
       request.signal.removeEventListener("abort", onReqAbort);
       streamAbort.abort();
+      if (gen) {
+        gen.return(undefined).catch(() => {});
+        gen = null;
+      }
       if (streamCounted) {
         streamCounted = false;
         this.activeStreams = Math.max(0, this.activeStreams - 1);
       }
     };
+
+    if (request.signal.aborted) {
+      return new Response("Client aborted.", { status: 499 });
+    }
+    request.signal.addEventListener("abort", onReqAbort, { once: true });
 
     const failResponse = (err: any): Response => {
       cleanupStream();
@@ -272,19 +374,18 @@ export class TgBotDO extends DurableObject<Env> {
     };
 
     // Prime first chunk before sending headers so FILE_REFERENCE_EXPIRED / FLOOD_WAIT retry cleanly
-    const slotIdx = Math.max(0, Math.floor(Number(p.slot || 0)));
     let bundle: ResolvedMediaBundle;
     try {
-      bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, false, [], slotIdx);
+      bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, false, [], poolName, slotIdx);
     } catch (err: any) {
       return failResponse(err);
     }
 
-    let gen!: AsyncGenerator<Uint8Array>;
+    const warmPool = this.createWarmPool();
     let firstChunk!: Uint8Array;
 
     for (let attempt = 0; attempt < 3; attempt++) {
-      gen = streamTelegramStateless(bundle, segments, physStart, physLen, chunkSize, streamAbort.signal);
+      gen = streamTelegramStateless(bundle, segments, physStart, physLen, chunkSize, streamAbort.signal, warmPool);
       try {
         const first = await gen.next();
         if (first.done || !first.value) {
@@ -294,6 +395,7 @@ export class TgBotDO extends DurableObject<Env> {
         break;
       } catch (err: any) {
         gen.return(undefined).catch(() => {});
+        gen = null;
         const msg = String(err?.rpcMessage || err?.message || "").toUpperCase();
         if (
           attempt < 2 &&
@@ -303,7 +405,7 @@ export class TgBotDO extends DurableObject<Env> {
             msg.includes("TRANSPORT_ERROR_-404"))
         ) {
           try {
-            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots, slotIdx);
+            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots, poolName, slotIdx);
             continue;
           } catch (reErr: any) {
             return failResponse(reErr);
@@ -315,7 +417,7 @@ export class TgBotDO extends DurableObject<Env> {
           this.botFloodUntil.set(bundle.botId, Date.now() + waitSec * 1000);
           excludeBots.push(bundle.botId);
           try {
-            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots, slotIdx);
+            bundle = await this.resolveViaPortal(p.portalUrl, p.cid, neededMids, true, excludeBots, poolName, slotIdx);
             continue;
           } catch (reErr: any) {
             return failResponse(reErr);
@@ -323,6 +425,12 @@ export class TgBotDO extends DurableObject<Env> {
         }
         return failResponse(err);
       }
+    }
+
+    const resolvedDc = Number(bundle.parts[String(neededMids[0])]?.dc || 0);
+    const outHeaders: Record<string, string> = {};
+    if (resolvedDc >= 1 && resolvedDc <= 5) {
+      outHeaders["X-Destiny-DC"] = String(resolvedDc);
     }
 
     this.activeStreams += 1;
@@ -337,6 +445,11 @@ export class TgBotDO extends DurableObject<Env> {
             pendingFirst = null;
             this.totalBytes += c.byteLength;
             controller.enqueue(c);
+            return;
+          }
+          if (!gen) {
+            cleanupStream();
+            controller.close();
             return;
           }
           const { done, value } = await gen.next();
@@ -356,13 +469,12 @@ export class TgBotDO extends DurableObject<Env> {
       },
       cancel: () => {
         cleanupStream();
-        gen.return(undefined).catch(() => {});
       },
     });
 
     // Standard raw / split / STORED ZIP stream
     if (!isDeflate) {
-      return new Response(rawStream, { status: 200 });
+      return new Response(rawStream, { status: 200, headers: outHeaders });
     }
 
     // DEFLATE (method 8) ZIP streaming with native edge DecompressionStream("deflate-raw")
@@ -415,7 +527,7 @@ export class TgBotDO extends DurableObject<Env> {
       },
     });
 
-    return new Response(slicedInflated, { status: 200 });
+    return new Response(slicedInflated, { status: 200, headers: outHeaders });
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -424,6 +536,7 @@ export class TgBotDO extends DurableObject<Env> {
     if (path === "/clear") {
       this.resolveCache.clear();
       this.botFloodUntil.clear();
+      this.clearAllWarmSockets();
       return Response.json({ ok: true });
     }
     if (path === "/stats") return this.handleStats();
