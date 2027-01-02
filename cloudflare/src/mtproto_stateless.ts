@@ -239,9 +239,8 @@ function wrapInitConnection(apiId: number, query: Uint8Array): Uint8Array<ArrayB
 async function gunzip(data: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
   const ds = new DecompressionStream("gzip");
   const writer = ds.writable.getWriter();
-  writer.write(data as BufferSource);
-  writer.close();
-  const ab = await new Response(ds.readable).arrayBuffer();
+  const writeDone = writer.write(data as BufferSource).then(() => writer.close());
+  const [ab] = await Promise.all([new Response(ds.readable).arrayBuffer(), writeDone]);
   return new Uint8Array(ab);
 }
 
@@ -256,9 +255,23 @@ class FramedTcpReader {
     this.reader = readable.getReader();
   }
 
+  private async readWithTimeout(ms = 20_000): Promise<ReadableStreamReadResult<Uint8Array>> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.reader.read(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Telegram TCP read timeout.")), ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   private async readExact(n: number): Promise<Uint8Array<ArrayBuffer>> {
     while (this.buffered < n) {
-      const { done, value } = await this.reader.read();
+      const { done, value } = await this.readWithTimeout(20_000);
       if (done || !value) throw new Error("Telegram TCP connection closed.");
       if (value.byteLength > 0) {
         this.chunks.push(value);
@@ -321,12 +334,13 @@ class EphemeralDcSession {
   private seqCounter = 0;
   private lastMsgId = 0n;
   private initialized = false;
+  private hasValidResponse = false;
 
   private socket: ReturnType<typeof connect> | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private reader: FramedTcpReader | null = null;
   private pendingResults = new Map<bigint, Uint8Array | MtprotoRpcError>();
-  private saltRejected = new Set<bigint>();
+  private rejectedMsgIds = new Set<bigint>();
   private pendingAcks: bigint[] = [];
 
   hasSalt(): boolean {
@@ -459,45 +473,50 @@ class EphemeralDcSession {
       return res;
     }
 
-    if (cid === CID_BAD_SERVER_SALT) {
+    if (cid === CID_BAD_SERVER_SALT && body.byteLength >= 28) {
       const badMsgId = dv.getBigInt64(4, true);
       const newSalt = dv.getBigInt64(20, true);
       this.salt = newSalt;
+      if (_saltCache.size >= 128) _saltCache.clear();
       _saltCache.set(this.saltKey, newSalt);
-      this.saltRejected.add(badMsgId);
+      this.rejectedMsgIds.add(badMsgId);
       return { retrySalt: badMsgId };
     }
 
-    if (cid === CID_BAD_MSG_NOTIF) {
+    if (cid === CID_BAD_MSG_NOTIF && body.byteLength >= 20) {
+      const badMsgId = dv.getBigInt64(4, true);
       const errCode = dv.getInt32(16, true);
       if (errCode === 16 || errCode === 17) {
         const srvSec = Number(serverMsgId >> 32n);
         _clockOffsetSec = srvSec - Math.floor(Date.now() / 1000);
         this.lastMsgId = 0n;
+        this.rejectedMsgIds.add(badMsgId);
         return { retryTime: true };
       }
       throw new Error(`MTProto bad_msg_notification code=${errCode}`);
     }
 
-    if (cid === CID_NEW_SESSION) {
+    if (cid === CID_NEW_SESSION && body.byteLength >= 28) {
       const srvSalt = dv.getBigInt64(20, true);
       this.salt = srvSalt;
+      if (_saltCache.size >= 128) _saltCache.clear();
       _saltCache.set(this.saltKey, srvSalt);
       return {};
     }
 
-    if (cid === CID_RPC_RESULT) {
+    if (cid === CID_RPC_RESULT && body.byteLength >= 16) {
+      this.hasValidResponse = true;
       const reqMsgId = dv.getBigInt64(4, true);
       let resBody = body.subarray(12);
-      if (resBody.byteLength >= 4) {
-        const resCid = new DataView(resBody.buffer, resBody.byteOffset, 4).getUint32(0, true);
-        if (resCid === CID_GZIP_PACKED) {
-          const { bytes } = decodeTlBytes(resBody, 4);
-          resBody = await gunzip(bytes);
-        }
+      if (resBody.byteLength < 4) return {};
+      const resCid = new DataView(resBody.buffer, resBody.byteOffset, 4).getUint32(0, true);
+      if (resCid === CID_GZIP_PACKED) {
+        const { bytes } = decodeTlBytes(resBody, 4);
+        resBody = await gunzip(bytes);
       }
+      if (resBody.byteLength < 4) return {};
       const finalCid = new DataView(resBody.buffer, resBody.byteOffset, 4).getUint32(0, true);
-      if (finalCid === CID_RPC_ERROR) {
+      if (finalCid === CID_RPC_ERROR && resBody.byteLength >= 9) {
         const errDv = new DataView(resBody.buffer, resBody.byteOffset, resBody.byteLength);
         const code = errDv.getInt32(4, true);
         const { bytes: msgBytes } = decodeTlBytes(resBody, 8);
@@ -561,24 +580,22 @@ class EphemeralDcSession {
         if (hit instanceof MtprotoRpcError) throw hit;
         return hit;
       }
-      if (this.saltRejected.delete(targetId) && resendFn && retries < 3) {
+      if (this.rejectedMsgIds.delete(targetId) && resendFn && retries < 3) {
         retries += 1;
-        this.initialized = false;
+        if (!this.hasValidResponse) this.initialized = false;
         targetId = await resendFn();
         continue;
       }
 
-      const ev = await this.readOneEnvelope();
-      if (ev.retryTime && resendFn && retries < 3) {
-        retries += 1;
-        this.initialized = false;
-        targetId = await resendFn();
-      }
+      await this.readOneEnvelope();
     }
   }
 }
 
 function parseUploadFileBytes(resBody: Uint8Array): Uint8Array {
+  if (resBody.byteLength < 13) {
+    throw new Error(`Truncated upload.getFile response (${resBody.byteLength} bytes)`);
+  }
   const cid = new DataView(resBody.buffer, resBody.byteOffset, 4).getUint32(0, true);
   if (cid === CID_UPLOAD_FILE_CDN) {
     throw new MtprotoRpcError(502, "CDN_REDIRECT_UNSUPPORTED");
@@ -611,6 +628,20 @@ export async function* streamTelegramStateless(
 ): AsyncGenerator<Uint8Array> {
   const physEndExcl = physStart + physLen;
   const openSessions = new Map<number, EphemeralDcSession>();
+
+  const onAbort = () => {
+    for (const s of openSessions.values()) {
+      try { s.close(); } catch {}
+    }
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const sleepAbortable = (ms: number) =>
+    new Promise<void>((resolve) => {
+      if (signal?.aborted) return resolve();
+      const t = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+    });
 
   const getSession = async (dc: number): Promise<EphemeralDcSession> => {
     let sess = openSessions.get(dc);
@@ -682,8 +713,21 @@ export async function* streamTelegramStateless(
         try {
           body = await sess.awaitResult(cur.msgId, () => sendChunk(cur.idx));
         } catch (err: any) {
+          if (signal?.aborted) break;
+          if (err instanceof MtprotoRpcError && err.code === 420) {
+            const m = /FLOOD_WAIT_(\d+)/i.exec(err.rpcMessage);
+            const waitSec = m ? Number(m[1]) : 0;
+            if (waitSec > 0 && waitSec <= 15 && tcpRetries < 3) {
+              tcpRetries += 1;
+              await sleepAbortable((waitSec + 1) * 1000);
+              if (signal?.aborted) break;
+              const retryMid = await sendChunk(cur.idx);
+              inflight.unshift({ idx: cur.idx, msgId: retryMid });
+              continue;
+            }
+          }
           const isRpc = err instanceof MtprotoRpcError;
-          if (!isRpc && tcpRetries < 3 && !signal?.aborted) {
+          if (!isRpc && tcpRetries < 3) {
             tcpRetries += 1;
             inflight.length = 0;
             nextToSend = cur.idx;
@@ -711,6 +755,7 @@ export async function* streamTelegramStateless(
       }
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     for (const s of openSessions.values()) {
       s.close();
     }
