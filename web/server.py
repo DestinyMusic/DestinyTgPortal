@@ -6708,7 +6708,7 @@ async def start_koyeb_health_check(host: str = "0.0.0.0"):
                         arr.append(ip)
                 merged = {}
                 for dc_s in ("1", "2", "3", "4", "5"):
-                    combined = list(dict.fromkeys(std_by_dc.get(dc_s, []) + media_by_dc.get(dc_s, [])))[:4]
+                    combined = list(dict.fromkeys(media_by_dc.get(dc_s, []) + std_by_dc.get(dc_s, [])))[:4]
                     if combined:
                         merged[dc_s] = combined
                 if merged:
