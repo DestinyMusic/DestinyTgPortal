@@ -786,7 +786,7 @@ export async function* streamTelegramStateless(
     }
 
     const workerCount = Math.max(1, Math.min(maxSockets, jobs.length));
-    const MAX_AHEAD = Math.max(6, Math.min(20, workerCount * 4));
+    const MAX_AHEAD = Math.max(4, Math.min(8, workerCount * 2));
 
     const segAbort = new AbortController();
     const activeSockets = new Set<DcSession>();
@@ -886,7 +886,7 @@ export async function* streamTelegramStateless(
             }
           }
 
-          const pipeCap = sess.hasSalt() ? 4 : 1;
+          const pipeCap = sess.hasSalt() ? 2 : 1;
           let sendFailed = false;
           while (localInflight.length < pipeCap && !fatalErr && !segAbort.signal.aborted) {
             const jobIdx = takeJob();
