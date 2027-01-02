@@ -8,6 +8,7 @@ import {
   ResolvedMediaBundle,
   WarmSocketPool,
   streamTelegramStateless,
+  updateLiveDcIps,
 } from "./mtproto_stateless";
 
 interface PersistedConfig {
@@ -191,11 +192,16 @@ export class TgBotDO extends DurableObject<Env> {
       throw { status: 502, msg: `Invalid resolve payload: ${data?.error || "empty"}` };
     }
 
+    if (data.dc_ips && typeof data.dc_ips === "object") {
+      updateLiveDcIps(data.dc_ips);
+    }
+
     const bundle: ResolvedMediaBundle = {
       botId: String(data.bot_id || "0"),
       apiId: Number(data.api_id || 0),
       dcKeys: data.dc_keys,
       parts: data.parts,
+      dcIps: data.dc_ips && typeof data.dc_ips === "object" ? data.dc_ips : undefined,
     };
 
     if (this.resolveCache.size >= RESOLVE_CACHE_MAX) {
