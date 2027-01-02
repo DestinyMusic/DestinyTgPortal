@@ -314,6 +314,7 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
 
   try {
     const parsed = JSON.parse(bodyStr || "{}");
+    const prevSlots = Math.max(1, _syncedBotCount);
     const rawPortal = String(parsed.portal_url ?? parsed.portalUrl ?? "").trim().replace(/\/+$/, "");
     if (rawPortal) _syncedPortalUrl = normalizePortalOrigin(rawPortal);
     const botCount = Array.isArray(parsed.bots) ? parsed.bots.length : _syncedBotCount;
@@ -325,19 +326,28 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
     const cleanBots = Array.isArray(parsed.bots)
       ? parsed.bots.map((b: any) => String(b || "").trim()).filter(Boolean)
       : [];
+    const newSlots = Math.max(1, cleanBots.length || _syncedBotCount);
     const cfgStub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName("config"));
     await cfgStub.fetch("https://do.internal/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         portal_url: portal,
-        bot_count: Math.max(1, cleanBots.length || _syncedBotCount),
+        bot_count: newSlots,
         api_id: Number(parsed.api_id || 0),
         api_hash: String(parsed.api_hash || ""),
         bots: cleanBots,
         clear_caches: true,
       }),
     });
+
+    // Clear stale resolve/flood caches on all active streaming slot DOs too
+    const clearSlots = Math.max(prevSlots, newSlots);
+    await Promise.allSettled(
+      Array.from({ length: clearSlots }, (_, i) =>
+        env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`slot:${i}`)).fetch("https://do.internal/clear", { method: "POST" })
+      )
+    );
 
     return new Response(
       JSON.stringify({
@@ -425,9 +435,10 @@ async function handleTgViaDO(
     cacheKey = new Request(keyUrl, { method: "GET" });
     const hit = await cache.match(cacheKey);
     if (hit) {
-      const h = new Headers(hit.headers);
-      h.set("X-Destiny-Cache", "HIT");
-      return new Response(hit.body, { status, headers: h });
+      return new Response(hit.body, {
+        status,
+        headers: corsHeaders({ ...baseHeaders, "X-Destiny-Cache": "HIT" }),
+      });
     }
   }
 
@@ -868,6 +879,7 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
               _proxyRedirectCache.set(redirectKey, { kind, payload, expiresAt });
             }
           }
+          up.body?.cancel().catch(() => {});
           if (kind === "tg") return await handleTgViaDO(request, payload, env, ctx);
           if (kind === "http") return await handleHttp(request, payload, env);
           if (kind === "vmap") return await handleVmap(request, payload, env);
