@@ -4035,7 +4035,7 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                             _top_fn, top_info, top_cont, top_merged = m2ts_meta[0]
                             best_contig = max(
                                 (
-                                    (info, mrg[0][0], mrg[0][1])
+                                    (info, mrg[0][0], mrg[0][1], _fn)
                                     for _fn, info, cont, mrg in m2ts_meta
                                     if not cont and len(mrg) == 1
                                 ),
@@ -4043,9 +4043,21 @@ async def _v_extract_iso_main_feature(iso_read, iso_size: int):
                             )
                             # Refuse to unwrap a small extra if the largest .M2TS is fragmented/3D-interleaved
                             if best_contig and best_contig[2] >= int(top_info * 0.75):
-                                return {"offset": best_contig[1], "size": best_contig[2], "ext": "m2ts"}
+                                return {
+                                    "offset": best_contig[1],
+                                    "size": best_contig[2],
+                                    "ext": "m2ts",
+                                    "slices": None,
+                                    "label": f"BDMV {best_contig[3]}",
+                                }
                             if not top_cont and len(top_merged) == 1:
-                                return {"offset": top_merged[0][0], "size": top_merged[0][1], "ext": "m2ts"}
+                                return {
+                                    "offset": top_merged[0][0],
+                                    "size": top_merged[0][1],
+                                    "ext": "m2ts",
+                                    "slices": None,
+                                    "label": f"BDMV {_top_fn}",
+                                }
                             return None
         return _pick_disc_feature(udf_files)
     except Exception:
@@ -7168,16 +7180,20 @@ async def _v_fetch_public_text(sess, url: str, params: dict = None, timeout_sec:
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
     if wp is not None:
         try:
-            cf_u = wp.build_http_stream_url(
-                target_url=full_url,
-                headers=_V_BROWSER_HDRS,
-                filename="page.html",
-                mime="text/html",
-                file_size=0,
-                feature="direct_stream",
-                ttl=180,
-                count_dispatch=False,
-            )
+            cf_u = None
+            for _feat in ("direct_stream", "stremio"):
+                cf_u = wp.build_http_stream_url(
+                    target_url=full_url,
+                    headers=_V_BROWSER_HDRS,
+                    filename="page.html",
+                    mime="text/html",
+                    file_size=0,
+                    feature=_feat,
+                    ttl=180,
+                    count_dispatch=False,
+                )
+                if cf_u:
+                    break
             if cf_u:
                 async with sess.get(
                     cf_u,
@@ -7202,8 +7218,11 @@ async def _v_fetch_multi_ratings(
     cache_id = imdb_id or (f"tmdb_{'m' if is_movie else 's'}_{tmdb_id}" if tmdb_id else "")
     r_path = os.path.join(_V_POSTER_RATING_DIR, f"{_v_poster_safe_key(cache_id)}.json") if cache_id else ""
     if r_path and os.path.isfile(r_path) and (time.time() - os.path.getmtime(r_path)) < _V_POSTER_TTL_SEC:
+        def _read_r(p=r_path):
+            with open(p, "r", encoding="utf-8") as fh:
+                return json.load(fh)
         try:
-            return await asyncio.to_thread(lambda p=r_path: json.load(open(p, "r", encoding="utf-8")))
+            return await asyncio.to_thread(_read_r)
         except Exception:
             pass
 
@@ -7534,9 +7553,14 @@ async def _v_fetch_multi_ratings(
                 scores.setdefault(k, v)
 
     if r_path and scores:
+        def _write_r(p=r_path, s=scores):
+            tmp = f"{p}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(s, fh)
+            os.replace(tmp, p)
         try:
             os.makedirs(_V_POSTER_RATING_DIR, exist_ok=True)
-            await asyncio.to_thread(lambda p=r_path, s=scores: json.dump(s, open(p, "w", encoding="utf-8")))
+            await asyncio.to_thread(_write_r)
         except Exception:
             pass
     return scores
@@ -8081,9 +8105,17 @@ async def _v_meta_handler(request):
 
 
 def _v_direct_worker_url(item: dict, count_dispatch: bool = False, ttl: int = 172800):
-    if not item or int(item.get("sizeBytes") or 0) <= 0 or not _tenant_allows_shared_workers():
+    if not item or item.get("provider") == "gdrive" or int(item.get("sizeBytes") or 0) <= 0 or not _tenant_allows_shared_workers():
         return None
     if int(item.get("zip_outer_method") or 0) == 8 or item.get("iso_slices"):
+        return None
+    chat_id = int(item.get("chat_id") or 0)
+    parts = item.get("zip_parts")
+    raw_mid = int(item.get("msg_id") or 0)
+    if raw_mid <= 0 and isinstance(parts, list) and parts:
+        p0 = parts[0]
+        raw_mid = int(p0.get("msg_id") or p0.get("mid") or 0) if isinstance(p0, dict) else int(p0[0])
+    if not chat_id or raw_mid <= 0:
         return None
     wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
     if wp is None:
@@ -8092,20 +8124,21 @@ def _v_direct_worker_url(item: dict, count_dispatch: bool = False, ttl: int = 17
         iid = str(item["id"])
         comp_m = int(item.get("zip_method") or 0)
         return wp.build_tg_stream_url(
-            chat_id=int(item["chat_id"]),
-            message_id=int(item["msg_id"]),
+            chat_id=chat_id,
+            message_id=raw_mid,
             file_size=int(item["sizeBytes"]),
             filename=item.get("fileName") or f"{iid}.mkv",
             mime=item.get("mimeType") or "video/x-matroska",
             feature="stremio",
             ttl=ttl,
             count_dispatch=count_dispatch,
-            parts=item.get("zip_parts"),
+            parts=parts,
             inner_offset=int(item.get("zip_data_offset") or 0),
             compression_method=comp_m,
             comp_size=int(item.get("zip_comp_size") or 0) if comp_m == 8 else 0,
         )
-    except Exception:
+    except Exception as exc:
+        logger.debug(f"[VideoAddon] CF Worker URL skipped for {item.get('id')}: {exc}")
         return None
 
 async def _v_stream_handler(request):
@@ -8170,6 +8203,11 @@ async def _v_stream_handler(request):
     addon_name = (cfg.get("addon_name") or "Destiny TG").strip()
     preset = (cfg.get("stream_formatter") or "gdrive").lower()
 
+    wp_pool = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
+    worker_only_mode = bool(
+        wp_pool is not None
+        and getattr(wp_pool, "get_stream_mode", lambda: getattr(wp_pool, "_cfg", {}).get("stream_mode", "both"))() == "worker_only"
+    )
     streams = []
     for c in candidates:
         res = c.get("resolution") or "HD"
@@ -8277,11 +8315,6 @@ async def _v_stream_handler(request):
                 streams.extend(gd_streams)
             continue
 
-        wp = globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)
-        worker_only_mode = bool(
-            wp is not None
-            and getattr(wp, "get_stream_mode", lambda: getattr(wp, "_cfg", {}).get("stream_mode", "both"))() == "worker_only"
-        )
         direct_worker_url = _v_direct_worker_url(c, count_dispatch=False)
 
         if direct_worker_url:
@@ -8510,7 +8543,17 @@ async def _v_stream_video(item_id: str, request):
     if request.method == "HEAD":
         return web.Response(status=206 if is_range else 200, headers=resp_headers)
 
-    # 1. Instant RAM hits FIRST for player header probes, MP4 moov / MKV Cues tail probes, and Fast-Start
+    # 1. Offload Telegram video (single, .001 splits, STORED & DEFLATE .zip/.zip.001) to Cloudflare MTProto DO first (0 VPS BW)
+    if request.query.get("no_worker") != "1":
+        is_bulk_start = (not is_range) or (start == 0 and bytes_needed > VIDEO_HEAD_SLICE_BYTES)
+        worker_url = _v_direct_worker_url(item, count_dispatch=is_bulk_start)
+        if worker_url:
+            return web.Response(
+                status=302,
+                headers=_v_cors_headers({"Location": worker_url, "Cache-Control": "no-store"}),
+            )
+
+    # 2. Instant RAM hits for VPS fallback (header probes, MP4 moov / MKV Cues tail probes, Fast-Start)
     head_buf = VIDEO_HEAD_CACHE.get(iid)
     if head_buf and start + bytes_needed <= len(head_buf):
         return web.Response(status=206 if is_range else 200, body=head_buf[start:start + bytes_needed], headers=resp_headers)
@@ -8525,15 +8568,6 @@ async def _v_stream_video(item_id: str, request):
     preamble = VIDEO_FAST_START_CACHE.get(iid)
     if preamble and start < len(preamble) and (start + bytes_needed) <= len(preamble):
         return web.Response(status=206 if is_range else 200, body=preamble[start:start + bytes_needed], headers=resp_headers)
-
-    # 2. Offload Telegram video (single, .001 splits, single/split STORED .zip/.zip.001) to Cloudflare MTProto
-    if request.query.get("no_worker") != "1":
-        worker_url = _v_direct_worker_url(item, count_dispatch=(not is_range or start == 0))
-        if worker_url:
-            return web.Response(
-                status=302,
-                headers=_v_cors_headers({"Location": worker_url, "Cache-Control": "no-store"}),
-            )
 
     if request.transport is None or request.transport.is_closing():
         return web.Response(status=499)
