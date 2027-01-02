@@ -3,6 +3,10 @@ main = "src/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
 
+[[durable_objects.bindings]]
+name = "TG_BOT_DO"
+class_name = "TgBotDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["TgStreamDO"]
@@ -11,8 +15,12 @@ new_sqlite_classes = ["TgStreamDO"]
 tag = "v2"
 deleted_classes = ["TgStreamDO"]
 
+[[migrations]]
+tag = "v3"
+new_sqlite_classes = ["TgBotDO"]
+
 [vars]
-MAX_WINDOW_MB = "8"
+MAX_WINDOW_MB = "0"
 TG_CHUNK_KB = "1024"
 
 [observability]
