@@ -489,7 +489,8 @@ class MultiMongoPool:
                 else:
                     await target.db[col_name].update_one({id_field: doc_key}, {"$set": clean}, upsert=True)
                 target.writes_since_check += 1
-                self._id_map[(col_name, doc_key)] = target.shard_id
+                if len(self.shards) > 1 and len(self._id_map) < 25000:
+                    self._id_map[(col_name, doc_key)] = target.shard_id
                 return
             except Exception as exc:
                 if _is_quota_error(exc):
@@ -557,8 +558,11 @@ class MultiMongoPool:
                 try:
                     await target.db[col_name].bulk_write(_make_ops(chunk), ordered=False)
                     target.writes_since_check += len(chunk)
-                    for d in chunk:
-                        self._id_map[(col_name, str(d[id_field]))] = target.shard_id
+                    if len(self.shards) > 1:
+                        for d in chunk:
+                            if len(self._id_map) >= 25000:
+                                break
+                            self._id_map[(col_name, str(d[id_field]))] = target.shard_id
                     written = True
                     break
                 except Exception as exc:
@@ -647,6 +651,7 @@ class UserStorageManager:
     def __init__(self, core_db):
         self.core_db = core_db
         self._pools: Dict[Tuple[int, str], MultiMongoPool] = {}
+        self._cfg_cache: Dict[int, Tuple[float, Dict[str, Any]]] = {}
         self._lock = asyncio.Lock()
 
     async def _on_shard_state_change(self, user_id: int, pool_type: str, shard_id: str, updates: dict):
@@ -654,9 +659,19 @@ class UserStorageManager:
 
     async def get_pool(self, user_id: int, pool_type: str) -> Optional[MultiMongoPool]:
         user_id = int(user_id)
-        cfg = await self.core_db.get_user_storage_config(user_id)
+        now = time.monotonic()
+        cached = self._cfg_cache.get(user_id)
+        if cached is not None and (now - cached[0]) < 120.0:
+            cfg = cached[1]
+        else:
+            cfg = await self.core_db.get_user_storage_config(user_id)
+            self._cfg_cache[user_id] = (now, cfg)
         eff_type = "shared" if cfg.get("shared_mode") and (cfg.get("pools") or {}).get("shared") else pool_type
         key = (user_id, eff_type)
+
+        existing = self._pools.get(key)
+        if existing is not None:
+            return existing
 
         async with self._lock:
             existing = self._pools.get(key)
@@ -677,6 +692,7 @@ class UserStorageManager:
     async def invalidate_user(self, user_id: int, pool_type: Optional[str] = None):
         user_id = int(user_id)
         async with self._lock:
+            self._cfg_cache.pop(user_id, None)
             for k in list(self._pools.keys()):
                 if k[0] == user_id and (pool_type is None or k[1] == pool_type):
                     pool = self._pools.pop(k)
