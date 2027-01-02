@@ -323,9 +323,15 @@ class FramedTcpReader {
   }
 }
 
-class EphemeralDcSession {
-  private dc: number;
-  private saltKey: string;
+export interface WarmSocketPool {
+  borrow(dc: number, botId: string, apiId: number, authKey: Uint8Array): Promise<DcSession>;
+  release(sess: DcSession): void;
+}
+
+export class DcSession {
+  readonly dc: number;
+  readonly botId: string;
+  readonly saltKey: string;
   private apiId: number;
   private authKey: Uint8Array;
   private authKeyId!: Uint8Array<ArrayBuffer>;
@@ -335,6 +341,8 @@ class EphemeralDcSession {
   private lastMsgId = 0n;
   private initialized = false;
   private hasValidResponse = false;
+  private broken = false;
+  private inflightCount = 0;
 
   private socket: ReturnType<typeof connect> | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -347,8 +355,20 @@ class EphemeralDcSession {
     return this.salt !== 0n;
   }
 
+  isReusable(): boolean {
+    return (
+      !this.broken &&
+      this.socket !== null &&
+      this.writer !== null &&
+      this.reader !== null &&
+      this.inflightCount === 0 &&
+      this.pendingResults.size === 0
+    );
+  }
+
   constructor(dc: number, botId: string, apiId: number, authKey: Uint8Array) {
     this.dc = dc;
+    this.botId = botId;
     this.saltKey = `${botId}:${dc}`;
     this.apiId = apiId;
     this.authKey = authKey;
@@ -388,12 +408,17 @@ class EphemeralDcSession {
   }
 
   close(): void {
+    this.broken = true;
     this.reader?.close();
     this.writer?.close().catch(() => {});
     this.socket?.close().catch(() => {});
     this.reader = null;
     this.writer = null;
     this.socket = null;
+    this.pendingResults.clear();
+    this.rejectedMsgIds.clear();
+    this.pendingAcks.length = 0;
+    this.inflightCount = 0;
   }
 
   private async sendEncrypted(body: Uint8Array, contentRelated = true): Promise<bigint> {
@@ -433,8 +458,8 @@ class EphemeralDcSession {
     return msgId;
   }
 
-  private async flushAcks(force = false): Promise<void> {
-    if (!this.writer) return;
+  async flushAcks(force = false): Promise<void> {
+    if (!this.writer || this.broken) return;
     if (!force && this.pendingAcks.length < 16) return;
     if (this.pendingAcks.length === 0) return;
     const ids = this.pendingAcks.splice(0, this.pendingAcks.length);
@@ -493,6 +518,17 @@ class EphemeralDcSession {
         this.rejectedMsgIds.add(badMsgId);
         return { retryTime: true };
       }
+      if (errCode === 48) {
+        this.salt = 0n;
+        _saltCache.delete(this.saltKey);
+        this.broken = true;
+        throw new Error("MTProto bad_msg_notification code=48 (bad salt)");
+      }
+      if (errCode === 32 || errCode === 33) {
+        this.broken = true;
+        throw new Error(`MTProto bad_msg_notification code=${errCode} (seqno desync)`);
+      }
+      this.broken = true;
       throw new Error(`MTProto bad_msg_notification code=${errCode}`);
     }
 
@@ -534,9 +570,11 @@ class EphemeralDcSession {
     const pkt = await this.reader.readPacket();
     if (pkt.byteLength === 4) {
       const code = new DataView(pkt.buffer, pkt.byteOffset, 4).getInt32(0, true);
+      this.broken = true;
       throw new MtprotoRpcError(Math.abs(code), `TRANSPORT_ERROR_${code}`);
     }
     if (pkt.byteLength < 40) {
+      this.broken = true;
       throw new Error(`Short MTProto packet (${pkt.byteLength} bytes)`);
     }
     const msgKey = pkt.subarray(8, 24);
@@ -548,6 +586,7 @@ class EphemeralDcSession {
     const serverSeqNo = dv.getInt32(24, true);
     const msgLen = dv.getInt32(28, true);
     if (msgLen < 0 || 32 + msgLen > plain.byteLength) {
+      this.broken = true;
       throw new Error(`Corrupt MTProto inner length (${msgLen})`);
     }
     if ((serverSeqNo & 1) === 1) this.pendingAcks.push(serverMsgId);
@@ -563,7 +602,14 @@ class EphemeralDcSession {
       tl = wrapInitConnection(this.apiId, tl);
       this.initialized = true;
     }
-    return await this.sendEncrypted(tl);
+    this.inflightCount += 1;
+    try {
+      return await this.sendEncrypted(tl);
+    } catch (err) {
+      this.inflightCount = Math.max(0, this.inflightCount - 1);
+      this.broken = true;
+      throw err;
+    }
   }
 
   async awaitResult(
@@ -573,21 +619,31 @@ class EphemeralDcSession {
     let targetId = reqMsgId;
     let retries = 0;
 
-    while (true) {
-      const hit = this.pendingResults.get(targetId);
-      if (hit !== undefined) {
-        this.pendingResults.delete(targetId);
-        if (hit instanceof MtprotoRpcError) throw hit;
-        return hit;
-      }
-      if (this.rejectedMsgIds.delete(targetId) && resendFn && retries < 3) {
-        retries += 1;
-        if (!this.hasValidResponse) this.initialized = false;
-        targetId = await resendFn();
-        continue;
-      }
+    try {
+      while (true) {
+        const hit = this.pendingResults.get(targetId);
+        if (hit !== undefined) {
+          this.pendingResults.delete(targetId);
+          if (hit instanceof MtprotoRpcError) throw hit;
+          return hit;
+        }
+        if (this.rejectedMsgIds.delete(targetId) && resendFn && retries < 3) {
+          retries += 1;
+          if (!this.hasValidResponse) this.initialized = false;
+          this.inflightCount = Math.max(0, this.inflightCount - 1);
+          targetId = await resendFn();
+          continue;
+        }
 
-      await this.readOneEnvelope();
+        await this.readOneEnvelope();
+      }
+    } catch (err) {
+      if (!(err instanceof MtprotoRpcError)) {
+        this.broken = true;
+      }
+      throw err;
+    } finally {
+      this.inflightCount = Math.max(0, this.inflightCount - 1);
     }
   }
 }
@@ -624,165 +680,249 @@ export async function* streamTelegramStateless(
   physStart: number,
   physLen: number,
   chunkSize: number,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  warmPool?: WarmSocketPool
 ): AsyncGenerator<Uint8Array> {
   const physEndExcl = physStart + physLen;
-  const openPools = new Map<number, EphemeralDcSession[]>();
 
-  const onAbort = () => {
-    for (const pool of openPools.values()) {
-      for (const s of pool) {
-        try { s.close(); } catch {}
-      }
-    }
-  };
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  const sleepAbortable = (ms: number) =>
+  const sleepAbortable = (ms: number, localSignal: AbortSignal) =>
     new Promise<void>((resolve) => {
-      if (signal?.aborted) return resolve();
+      if (localSignal.aborted) return resolve();
       const t = setTimeout(resolve, ms);
-      signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+      localSignal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
     });
 
-  const openOneSession = async (dc: number): Promise<EphemeralDcSession> => {
+  const openFreshSession = async (dc: number): Promise<DcSession> => {
     const keyB64 = bundle.dcKeys[String(dc)];
     if (!keyB64) throw new Error(`Missing MTProto auth_key for DC ${dc}`);
-    const sess = new EphemeralDcSession(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
+    const sess = new DcSession(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
     await sess.open();
     return sess;
   };
 
-  const getPool = async (dc: number, wantCount: number): Promise<EphemeralDcSession[]> => {
-    let pool = openPools.get(dc);
-    if (!pool) {
-      pool = [];
-      openPools.set(dc, pool);
+  const acquireSession = async (dc: number): Promise<DcSession> => {
+    const keyB64 = bundle.dcKeys[String(dc)];
+    if (!keyB64) throw new Error(`Missing MTProto auth_key for DC ${dc}`);
+    if (warmPool) {
+      return await warmPool.borrow(dc, bundle.botId, bundle.apiId, getDecodedKey(keyB64));
     }
-    const missing = wantCount - pool.length;
-    if (missing > 0) {
-      const opened = await Promise.allSettled(
-        Array.from({ length: missing }, () => openOneSession(dc))
-      );
-      let firstErr: any = null;
-      for (const res of opened) {
-        if (res.status === "fulfilled") pool.push(res.value);
-        else if (!firstErr) firstErr = res.reason;
-      }
-      if (pool.length === 0 && firstErr) throw firstErr;
-    }
-    return pool;
+    return await openFreshSession(dc);
   };
 
-  try {
-    for (const seg of segments) {
-      if (signal?.aborted) break;
-      if (seg.end <= physStart || seg.start >= physEndExcl) continue;
+  for (const seg of segments) {
+    if (signal?.aborted) break;
+    if (seg.end <= physStart || seg.start >= physEndExcl) continue;
 
-      const part = bundle.parts[String(seg.msgId)];
-      if (!part) throw new Error(`Missing resolved metadata for msg ${seg.msgId}`);
+    const part = bundle.parts[String(seg.msgId)];
+    if (!part) throw new Error(`Missing resolved metadata for msg ${seg.msgId}`);
 
-      const partStart = Math.max(physStart, seg.start) - seg.start;
-      const partEndExcl = Math.min(physEndExcl, seg.end) - seg.start;
-      let remaining = partEndExcl - partStart;
-      if (remaining <= 0) continue;
+    const partStart = Math.max(physStart, seg.start) - seg.start;
+    const partEndExcl = Math.min(physEndExcl, seg.end) - seg.start;
+    let remaining = partEndExcl - partStart;
+    if (remaining <= 0) continue;
 
-      // Use smaller Telegram blocks for header/tail probes so a 64KB probe never decrypts 1MB
-      let effChunkSize = chunkSize;
-      if (remaining <= 65536 && Math.floor(partStart / 65536) === Math.floor((partEndExcl - 1) / 65536)) {
-        effChunkSize = 65536;
-      } else if (remaining <= 262144 && Math.floor(partStart / 262144) === Math.floor((partEndExcl - 1) / 262144)) {
-        effChunkSize = 262144;
-      } else if (remaining <= 524288 && Math.floor(partStart / 524288) === Math.floor((partEndExcl - 1) / 524288)) {
-        effChunkSize = 524288;
+    let effChunkSize = chunkSize;
+    if (remaining <= 65536 && Math.floor(partStart / 65536) === Math.floor((partEndExcl - 1) / 65536)) {
+      effChunkSize = 65536;
+    } else if (remaining <= 262144 && Math.floor(partStart / 262144) === Math.floor((partEndExcl - 1) / 262144)) {
+      effChunkSize = 262144;
+    } else if (remaining <= 524288 && Math.floor(partStart / 524288) === Math.floor((partEndExcl - 1) / 524288)) {
+      effChunkSize = 524288;
+    }
+
+    const alignedStart = Math.floor(partStart / effChunkSize) * effChunkSize;
+    let toSkip = partStart - alignedStart;
+    const totalToRead = toSkip + remaining;
+
+    // Prime bulk 1MB streams with two 512KB halves for fast TTFB, then 1MB chunks
+    const jobs: Array<{ offset: number; limit: number }> = [];
+    if (effChunkSize === 1048576 && totalToRead > 524288 && toSkip < 524288) {
+      jobs.push({ offset: alignedStart, limit: 524288 });
+      jobs.push({ offset: alignedStart + 524288, limit: 524288 });
+      for (let off = alignedStart + 1048576; off < alignedStart + totalToRead; off += 1048576) {
+        jobs.push({ offset: off, limit: 1048576 });
       }
+    } else {
+      for (let off = alignedStart; off < alignedStart + totalToRead; off += effChunkSize) {
+        jobs.push({ offset: off, limit: effChunkSize });
+      }
+    }
 
-      const alignedStart = Math.floor(partStart / effChunkSize) * effChunkSize;
-      let toSkip = partStart - alignedStart;
-      const totalToRead = toSkip + remaining;
-      const numChunks = Math.ceil(totalToRead / effChunkSize);
+    const workerCount = Math.min(5, jobs.length);
+    const MAX_AHEAD = Math.max(8, workerCount * 2);
 
-      // Stripe large ranges across 4 parallel Telegram TCP sockets (bypasses ~1.1 MB/s per-socket throttle)
-      const wantSocks = numChunks >= 4 ? 4 : numChunks >= 2 ? 2 : 1;
-      const pool = await getPool(part.dc, wantSocks);
-      const sockCount = Math.min(wantSocks, pool.length);
-      const activePool = pool.slice(0, sockCount);
-      const PER_SOCK_PIPE = 2;
+    const segAbort = new AbortController();
+    const activeSockets = new Set<DcSession>();
+    const waiters: Array<() => void> = [];
 
-      const sendChunkOn = (sockIdx: number, idx: number) =>
-        activePool[sockIdx].sendGetFile(part, alignedStart + idx * effChunkSize, effChunkSize);
+    function wakeAll() {
+      while (waiters.length > 0) {
+        const fn = waiters.pop();
+        if (fn) fn();
+      }
+    }
 
-      const inflight: Array<{ idx: number; sockIdx: number; msgId: bigint }> = [];
-      const perSockInflight = new Array<number>(sockCount).fill(0);
-      let nextToSend = 0;
+    const onOuterAbort = () => {
+      segAbort.abort();
+      for (const s of activeSockets) {
+        try { s.close(); } catch {}
+      }
+      wakeAll();
+    };
+    if (signal?.aborted) {
+      segAbort.abort();
+      break;
+    }
+    signal?.addEventListener("abort", onOuterAbort, { once: true });
+
+    let nextJob = 0;
+    let nextYield = 0;
+    let eofIdx = jobs.length;
+    let fatalErr: any = null;
+    let workersDone = 0;
+    const ready = new Map<number, Uint8Array>();
+
+    const waitSignal = () =>
+      new Promise<void>((resolve) => {
+        if (segAbort.signal.aborted) return resolve();
+        waiters.push(resolve);
+      });
+
+    const runWorker = async () => {
+      let sess: DcSession | null = null;
+      const localInflight: Array<{ jobIdx: number; offset: number; limit: number; msgId: bigint }> = [];
       let tcpRetries = 0;
 
-      const fillPipeline = async () => {
-        while (nextToSend < numChunks && !signal?.aborted) {
-          const sockIdx = nextToSend % sockCount;
-          const cap = activePool[sockIdx].hasSalt() ? PER_SOCK_PIPE : 1;
-          if (perSockInflight[sockIdx] >= cap) break;
-          const idx = nextToSend++;
-          const mid = await sendChunkOn(sockIdx, idx);
-          perSockInflight[sockIdx] += 1;
-          inflight.push({ idx, sockIdx, msgId: mid });
-        }
-      };
+      try {
+        sess = await acquireSession(part.dc);
+        if (segAbort.signal.aborted || fatalErr) return;
+        activeSockets.add(sess);
 
-      const reconnectSocket = async (sockIdx: number) => {
-        try { activePool[sockIdx].close(); } catch {}
-        const fresh = await openOneSession(part.dc);
-        activePool[sockIdx] = fresh;
-        pool[sockIdx] = fresh;
-      };
-
-      await fillPipeline();
-
-      while (inflight.length > 0 && remaining > 0 && !signal?.aborted) {
-        const cur = inflight.shift()!;
-        perSockInflight[cur.sockIdx] = Math.max(0, perSockInflight[cur.sockIdx] - 1);
-
-        let body: Uint8Array;
-        try {
-          body = await activePool[cur.sockIdx].awaitResult(cur.msgId, () =>
-            sendChunkOn(cur.sockIdx, cur.idx)
-          );
-        } catch (err: any) {
-          if (signal?.aborted) break;
-          if (err instanceof MtprotoRpcError && err.code === 420) {
-            const m = /FLOOD_WAIT_(\d+)/i.exec(err.rpcMessage);
-            const waitSec = m ? Number(m[1]) : 0;
-            if (waitSec > 0 && waitSec <= 15 && tcpRetries < 3) {
-              tcpRetries += 1;
-              await sleepAbortable((waitSec + 1) * 1000);
-              if (signal?.aborted) break;
-              const retryMid = await sendChunkOn(cur.sockIdx, cur.idx);
-              perSockInflight[cur.sockIdx] += 1;
-              inflight.unshift({ idx: cur.idx, sockIdx: cur.sockIdx, msgId: retryMid });
-              continue;
-            }
+        while (!fatalErr && !segAbort.signal.aborted) {
+          const pipeCap = sess.hasSalt() ? 2 : 1;
+          while (
+            localInflight.length < pipeCap &&
+            nextJob < eofIdx &&
+            nextJob < nextYield + MAX_AHEAD &&
+            !fatalErr &&
+            !segAbort.signal.aborted
+          ) {
+            const jobIdx = nextJob++;
+            const { offset, limit } = jobs[jobIdx];
+            const mid = await sess.sendGetFile(part, offset, limit);
+            localInflight.push({ jobIdx, offset, limit, msgId: mid });
           }
-          const isRpc = err instanceof MtprotoRpcError;
-          if (!isRpc && tcpRetries < 3) {
-            tcpRetries += 1;
-            await reconnectSocket(cur.sockIdx);
-            const retryMid = await sendChunkOn(cur.sockIdx, cur.idx);
-            perSockInflight[cur.sockIdx] += 1;
-            inflight.unshift({ idx: cur.idx, sockIdx: cur.sockIdx, msgId: retryMid });
-            for (let i = 1; i < inflight.length; i++) {
-              if (inflight[i].sockIdx === cur.sockIdx) {
-                inflight[i].msgId = await sendChunkOn(cur.sockIdx, inflight[i].idx);
-              }
-            }
+
+          if (localInflight.length === 0) {
+            if (nextJob >= eofIdx) break;
+            await waitSignal();
             continue;
           }
-          throw err;
-        }
 
-        tcpRetries = 0;
-        await fillPipeline();
-        let bytes = parseUploadFileBytes(body);
-        if (bytes.byteLength === 0) break;
+          const cur = localInflight.shift()!;
+          let body: Uint8Array;
+          try {
+            body = await sess.awaitResult(cur.msgId, () =>
+              sess!.sendGetFile(part, cur.offset, cur.limit)
+            );
+          } catch (err: any) {
+            if (segAbort.signal.aborted || fatalErr) break;
+
+            if (err instanceof MtprotoRpcError && err.code === 420) {
+              const m = /FLOOD_WAIT_(\d+)/i.exec(err.rpcMessage);
+              const waitSec = m ? Number(m[1]) : 0;
+              if (waitSec > 0 && waitSec <= 15 && tcpRetries < 3) {
+                tcpRetries += 1;
+                await sleepAbortable((waitSec + 1) * 1000, segAbort.signal);
+                if (segAbort.signal.aborted || fatalErr) break;
+                const retryMid = await sess.sendGetFile(part, cur.offset, cur.limit);
+                localInflight.unshift({ ...cur, msgId: retryMid });
+                continue;
+              }
+            }
+
+            const isRpc = err instanceof MtprotoRpcError;
+            if (!isRpc && tcpRetries < 3) {
+              tcpRetries += 1;
+              activeSockets.delete(sess);
+              sess.close();
+              sess = await openFreshSession(part.dc);
+              if (segAbort.signal.aborted || fatalErr) break;
+              activeSockets.add(sess);
+
+              const retryMid = await sess.sendGetFile(part, cur.offset, cur.limit);
+              localInflight.unshift({ ...cur, msgId: retryMid });
+              for (let i = 1; i < localInflight.length; i++) {
+                const pending = localInflight[i];
+                pending.msgId = await sess.sendGetFile(part, pending.offset, pending.limit);
+              }
+              continue;
+            }
+
+            fatalErr = err;
+            segAbort.abort();
+            wakeAll();
+            break;
+          }
+
+          tcpRetries = 0;
+          const bytes = parseUploadFileBytes(body);
+          if (bytes.byteLength === 0) {
+            eofIdx = Math.min(eofIdx, cur.jobIdx);
+            ready.set(cur.jobIdx, new Uint8Array(0));
+          } else {
+            ready.set(cur.jobIdx, bytes);
+          }
+          wakeAll();
+        }
+      } catch (err: any) {
+        if (!segAbort.signal.aborted && !fatalErr) {
+          fatalErr = err;
+          segAbort.abort();
+          wakeAll();
+        }
+      } finally {
+        if (sess) {
+          activeSockets.delete(sess);
+          if (
+            warmPool &&
+            !fatalErr &&
+            !segAbort.signal.aborted &&
+            localInflight.length === 0 &&
+            sess.isReusable()
+          ) {
+            await sess.flushAcks(true).catch(() => {});
+            if (sess.isReusable()) warmPool.release(sess);
+            else sess.close();
+          } else {
+            sess.close();
+          }
+        }
+        workersDone += 1;
+        wakeAll();
+      }
+    };
+
+    const workerPromises = Array.from({ length: workerCount }, () => runWorker());
+
+    try {
+      while (nextYield < eofIdx && remaining > 0 && !signal?.aborted) {
+        if (fatalErr) throw fatalErr;
+        const chunk = ready.get(nextYield);
+        if (chunk === undefined) {
+          if (workersDone >= workerCount) {
+            if (fatalErr) throw fatalErr;
+            break;
+          }
+          await waitSignal();
+          continue;
+        }
+        ready.delete(nextYield);
+        nextYield += 1;
+        wakeAll();
+
+        if (chunk.byteLength === 0) break;
+        let bytes = chunk;
         if (toSkip > 0) {
           if (bytes.byteLength <= toSkip) {
             toSkip -= bytes.byteLength;
@@ -795,14 +935,17 @@ export async function* streamTelegramStateless(
         remaining -= take;
         yield bytes.subarray(0, take);
       }
-    }
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-    for (const pool of openPools.values()) {
-      for (const s of pool) {
-        s.close();
+    } finally {
+      signal?.removeEventListener("abort", onOuterAbort);
+      if (signal?.aborted || fatalErr || nextYield < eofIdx) {
+        segAbort.abort();
+        for (const s of activeSockets) {
+          try { s.close(); } catch {}
+        }
       }
+      wakeAll();
+      await Promise.allSettled(workerPromises);
+      ready.clear();
     }
-    openPools.clear();
   }
 }
