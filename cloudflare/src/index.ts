@@ -506,37 +506,122 @@ async function handleTgViaDO(
   const fileKey = `${chatId}:${messageId}`;
   const knownDc = Number(payload.dc || 0) || _fileDcCache.get(fileKey) || 5;
   const poolCap = Math.max(1, poolKind === "music" ? musicBots : streamBots);
-  const slotIdx = (_slotCursors[poolKind]++) % poolCap;
-  const stub = getSlotStub(env, poolKind, knownDc, slotIdx);
+  const startSlot = (_slotCursors[poolKind]++) % poolCap;
 
-  const doPayload = {
-    cid: chatId,
-    mid: messageId,
-    s: totalSize,
-    o: innerOffset,
-    z: compMethod,
-    cs: Number(payload.cs || 0),
-    p: parts,
-    start,
-    end,
-    chunkSize,
-    portalUrl,
-    pool: poolKind,
-    slot: slotIdx,
+  const fetchDoRange = (rStart: number, rEnd: number, slot: number, sig: AbortSignal): Promise<Response> => {
+    const stub = getSlotStub(env, poolKind, knownDc, slot);
+    const doPayload = {
+      cid: chatId,
+      mid: messageId,
+      s: totalSize,
+      o: innerOffset,
+      z: compMethod,
+      cs: Number(payload.cs || 0),
+      p: parts,
+      start: rStart,
+      end: rEnd,
+      chunkSize,
+      portalUrl,
+      pool: poolKind,
+      slot,
+    };
+    const doHeaders = new Headers({
+      "X-Destiny-Payload-B64": bytesToB64(TEXT_ENCODER.encode(JSON.stringify(doPayload))),
+    });
+    return stub.fetch(new Request("https://do.internal/stream", { method: "GET", headers: doHeaders, signal: sig }));
   };
 
-  const doHeaders = new Headers({
-    "X-Destiny-Payload-B64": bytesToB64(TEXT_ENCODER.encode(JSON.stringify(doPayload))),
-  });
+  const recordDc = (resp: Response) => {
+    const respDc = Number(resp.headers.get("X-Destiny-DC") || 0);
+    if (respDc >= 1 && respDc <= 5) {
+      if (_fileDcCache.size >= FILE_DC_CACHE_MAX) {
+        const oldest = _fileDcCache.keys().next().value;
+        if (oldest) _fileDcCache.delete(oldest);
+      }
+      _fileDcCache.set(fileKey, respDc);
+      baseHeaders["X-Destiny-DC"] = String(respDc);
+    }
+  };
 
-  const doResp = await stub.fetch(
-    new Request("https://do.internal/stream", {
-      method: "GET",
-      headers: doHeaders,
-      signal: request.signal,
-    })
-  );
+  // Multi-bot striping for large single-connection GETs (e.g. Music WebDAV / Stremio)
+  if (compMethod === 0 && poolCap >= 2 && expectedLen > 12 * 1024 * 1024) {
+    const maxStripes = Math.max(8, Math.min(400, Number((env as any).MAX_STRIPES || 40)));
+    const rawStripe = Math.ceil(expectedLen / maxStripes);
+    const stripeBytes = Math.max(8 * 1024 * 1024, Math.ceil(rawStripe / 1048576) * 1048576);
+    const stripes: Array<{ s: number; e: number; slot: number }> = [];
+    for (let cur = start, idx = 0; cur <= end; cur += stripeBytes, idx++) {
+      stripes.push({ s: cur, e: Math.min(end, cur + stripeBytes - 1), slot: (startSlot + idx) % poolCap });
+    }
 
+    if (stripes.length >= 2) {
+      const stripeConc = Math.min(poolCap, stripes.length, 3);
+      const abortCtrl = new AbortController();
+      const onReqAbort = () => abortCtrl.abort();
+      request.signal.addEventListener("abort", onReqAbort, { once: true });
+
+      const inFlight = new Map<number, Promise<Response>>();
+      for (let i = 0; i < stripeConc; i++) {
+        inFlight.set(i, fetchDoRange(stripes[i].s, stripes[i].e, stripes[i].slot, abortCtrl.signal));
+      }
+
+      const firstResp = await inFlight.get(0)!;
+      inFlight.delete(0);
+      if (!firstResp.ok || !firstResp.body) {
+        abortCtrl.abort();
+        request.signal.removeEventListener("abort", onReqAbort);
+        for (const p of inFlight.values()) {
+          p.then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+        }
+        const errTxt = await firstResp.text().catch(() => "Durable Object stream error.");
+        return new Response(errTxt, {
+          status: firstResp.status || 502,
+          headers: corsHeaders({ "Cache-Control": "private, no-store" }),
+        });
+      }
+
+      recordDc(firstResp);
+      const fls = new FixedLengthStream(expectedLen);
+
+      const pump = (async () => {
+        try {
+          for (let i = 0; i < stripes.length; i++) {
+            if (abortCtrl.signal.aborted) break;
+            const nextIdx = i + stripeConc;
+            if (nextIdx < stripes.length) {
+              inFlight.set(
+                nextIdx,
+                fetchDoRange(stripes[nextIdx].s, stripes[nextIdx].e, stripes[nextIdx].slot, abortCtrl.signal)
+              );
+            }
+            const resp = i === 0 ? firstResp : await inFlight.get(i)!;
+            inFlight.delete(i);
+            if (!resp.ok || !resp.body) {
+              throw new Error(`Stripe ${i} failed (HTTP ${resp.status})`);
+            }
+            await resp.body.pipeTo(fls.writable, { preventClose: true, signal: abortCtrl.signal });
+          }
+          if (!abortCtrl.signal.aborted) {
+            await fls.writable.close().catch(() => {});
+          }
+        } catch (err) {
+          abortCtrl.abort();
+          await fls.writable.abort(err).catch(() => {});
+        } finally {
+          request.signal.removeEventListener("abort", onReqAbort);
+          for (const p of inFlight.values()) {
+            p.then((r) => r.body?.cancel().catch(() => {})).catch(() => {});
+          }
+          inFlight.clear();
+        }
+      })();
+
+      ctx.waitUntil(pump.catch(() => {}));
+      return new Response(fls.readable, { status, headers: corsHeaders(baseHeaders) });
+    }
+  }
+
+  // Standard single-DO path (small files, DEFLATE ZIPs, or 1-bot pool)
+  const doResp = await fetchDoRange(start, end, startSlot, request.signal);
   if (!doResp.ok || !doResp.body) {
     const errTxt = await doResp.text().catch(() => "Durable Object stream error.");
     return new Response(errTxt, {
@@ -545,17 +630,7 @@ async function handleTgViaDO(
     });
   }
 
-  const respDc = Number(doResp.headers.get("X-Destiny-DC") || 0);
-  if (respDc >= 1 && respDc <= 5) {
-    if (_fileDcCache.size >= FILE_DC_CACHE_MAX) {
-      const oldest = _fileDcCache.keys().next().value;
-      if (oldest) _fileDcCache.delete(oldest);
-    }
-    _fileDcCache.set(fileKey, respDc);
-    baseHeaders["X-Destiny-DC"] = String(respDc);
-  }
-
-  // FixedLengthStream preserves exact Content-Length instead of chunked transfer encoding
+  recordDc(doResp);
   const fls = new FixedLengthStream(expectedLen);
   ctx.waitUntil(doResp.body.pipeTo(fls.writable).catch(() => {}));
   return new Response(fls.readable, { status, headers: corsHeaders(baseHeaders) });
