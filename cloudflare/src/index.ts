@@ -7,6 +7,7 @@ export interface Env {
   PORTAL_URL?: string;
   MAX_WINDOW_MB?: string;
   TG_CHUNK_KB?: string;
+  DO_LOCATION_HINT?: string;
   TG_BOT_DO: DurableObjectNamespace;
 }
 
@@ -271,13 +272,40 @@ function parseTgParts(rawParts: any): TgPartTuple[] | undefined {
   return out;
 }
 
+const DO_LOCATION_HINTS = ["wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me"] as const;
+type DoLocationHint = (typeof DO_LOCATION_HINTS)[number];
+let _tgSlotCursor = 0;
+
+function getDoLocationHint(env: Env): DoLocationHint {
+  const raw = String(env.DO_LOCATION_HINT || "apac").trim().toLowerCase();
+  return (DO_LOCATION_HINTS as readonly string[]).includes(raw) ? (raw as DoLocationHint) : "apac";
+}
+
+function getConfigStub(env: Env) {
+  const hint = getDoLocationHint(env);
+  return env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`${hint}:config`), { locationHint: hint });
+}
+
+function getSlotStub(env: Env, slotIdx: number) {
+  const hint = getDoLocationHint(env);
+  return env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`${hint}:slot:${slotIdx}`), { locationHint: hint });
+}
+
+function resolveRouteKind(path: string): string | undefined {
+  if (path === "/tg" || path.startsWith("/tg/")) return "tg";
+  if (path === "/http" || path.startsWith("/http/")) return "http";
+  if (path === "/vmap" || path.startsWith("/vmap/")) return "vmap";
+  if (path === "/img" || path.startsWith("/img/")) return "img";
+  return undefined;
+}
+
 async function loadPersistedConfig(env: Env): Promise<{ portalUrl: string; botCount: number }> {
   const localPortal = getPortalOrigin(env);
   if (localPortal && _syncedBotCount > 0) {
     return { portalUrl: localPortal, botCount: _syncedBotCount };
   }
   try {
-    const cfgStub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName("config"));
+    const cfgStub = getConfigStub(env);
     const resp = await cfgStub.fetch("https://do.internal/config", { method: "GET" });
     if (resp.ok) {
       const data = (await resp.json()) as any;
@@ -327,7 +355,7 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
       ? parsed.bots.map((b: any) => String(b || "").trim()).filter(Boolean)
       : [];
     const newSlots = Math.max(1, cleanBots.length || _syncedBotCount);
-    const cfgStub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName("config"));
+    const cfgStub = getConfigStub(env);
     await cfgStub.fetch("https://do.internal/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -345,7 +373,7 @@ async function handleApiSync(request: Request, env: Env): Promise<Response> {
     const clearSlots = Math.max(prevSlots, newSlots);
     await Promise.allSettled(
       Array.from({ length: clearSlots }, (_, i) =>
-        env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`slot:${i}`)).fetch("https://do.internal/clear", { method: "POST" })
+        getSlotStub(env, i).fetch("https://do.internal/clear", { method: "POST" })
       )
     );
 
@@ -451,10 +479,9 @@ async function handleTgViaDO(
     });
   }
 
-  // 3. Deterministic DO slot by messageId: same file hits same warm DO (salt + resolve cache),
-  //    different files spread across parallel bot slots
-  const slotIdx = Math.abs(messageId) % Math.max(1, botCount);
-  const stub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`slot:${slotIdx}`));
+  // 3. Spread parallel Range connections (1DM+ / Stremio) across all regional bot slot DOs
+  const slotIdx = (_tgSlotCursor++) % Math.max(1, botCount);
+  const stub = getSlotStub(env, slotIdx);
 
   const doPayload = {
     cid: chatId,
@@ -468,6 +495,7 @@ async function handleTgViaDO(
     end,
     chunkSize,
     portalUrl,
+    slot: slotIdx,
   };
 
   const doHeaders = new Headers({
@@ -816,6 +844,21 @@ async function handleVmap(request: Request, payload: any, env: Env): Promise<Res
   return new Response(stream, { status, headers: outHeaders });
 }
 
+function isEdgeCacheableAddonAsset(pathname: string, searchParams: URLSearchParams): boolean {
+  if (searchParams.get("regen") === "1" || searchParams.get("no_worker") === "1") return false;
+  const p = pathname.toLowerCase();
+  return (
+    p.includes("/poster/") ||
+    p.includes("/art/") ||
+    p.includes("/sub/") ||
+    p.includes("/artwork/") ||
+    p.endsWith("/logo.png") ||
+    p.endsWith("/icon.png") ||
+    p.endsWith("/cover.jpg") ||
+    p.includes("/rest/getcoverart")
+  );
+}
+
 async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContext, portalUrl: string): Promise<Response> {
   const cleanOrigin = normalizePortalOrigin(portalUrl);
   if (!cleanOrigin) {
@@ -825,6 +868,23 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
   const isRead = request.method === "GET" || request.method === "HEAD";
   const authSig = request.headers.get("Authorization") || "";
   const redirectKey = isRead ? `${inUrl.pathname}${inUrl.search}|${authSig}` : "";
+
+  // 0. Edge Cache for posters, Nuvio art, album covers, icons & subtitles (0 VPS BW on HIT)
+  const cache = (caches as any).default as Cache | undefined;
+  const canEdgeCache = isRead && isEdgeCacheableAddonAsset(inUrl.pathname, inUrl.searchParams);
+  let assetCacheKey: Request | null = null;
+  if (canEdgeCache && cache) {
+    const authTag = authSig ? bytesToHex(await crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(authSig))).slice(0, 16) : "pub";
+    const keyUrl = `https://edge-cache.destiny.internal/addon-v1/${authTag}${inUrl.pathname}${inUrl.search}`;
+    assetCacheKey = new Request(keyUrl, { method: "GET" });
+    const hit = await cache.match(assetCacheKey);
+    if (hit) {
+      const h = new Headers(hit.headers);
+      h.set("Access-Control-Allow-Origin", "*");
+      h.set("X-Destiny-Cache", "HIT");
+      return new Response(request.method === "HEAD" ? null : hit.body, { status: hit.status, headers: h });
+    }
+  }
 
   // Fast path: skip VPS completely for windows #2..#N on already-resolved stream URLs
   if (redirectKey) {
@@ -862,8 +922,7 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
       try {
         const locUrl = new URL(loc, inUrl.origin);
         const locPath = locUrl.pathname.replace(/\/+$/, "") || "/";
-        const kindMap: Record<string, string> = { "/tg": "tg", "/http": "http", "/vmap": "vmap", "/img": "img" };
-        const kind = kindMap[locPath];
+        const kind = resolveRouteKind(locPath);
         if (locUrl.origin === inUrl.origin && kind) {
           const token = locUrl.searchParams.get("t") || "";
           const payload = await verifyToken(token, String(env.STREAM_SECRET || ""), kind);
@@ -891,6 +950,16 @@ async function proxyPortalAddon(request: Request, env: Env, ctx: ExecutionContex
 
   const outHeaders = new Headers(up.headers);
   outHeaders.set("Access-Control-Allow-Origin", "*");
+
+  if (canEdgeCache && cache && assetCacheKey && up.status === 200 && request.method === "GET" && up.body) {
+    const [forClient, forCache] = up.body.tee();
+    const cacheHdrs = new Headers(outHeaders);
+    cacheHdrs.set("Cache-Control", "public, max-age=604800");
+    ctx.waitUntil(cache.put(assetCacheKey, new Response(forCache, { status: 200, headers: cacheHdrs })));
+    outHeaders.set("X-Destiny-Cache", "MISS");
+    return new Response(forClient, { status: 200, headers: outHeaders });
+  }
+
   return new Response(request.method === "HEAD" ? null : up.body, { status: up.status, headers: outHeaders });
 }
 
@@ -962,20 +1031,19 @@ export default {
       const { portalUrl, botCount } = await loadPersistedConfig(env);
       const slots = await Promise.all(
         Array.from({ length: Math.max(1, botCount) }, async (_, i) => {
-          const stub = env.TG_BOT_DO.get(env.TG_BOT_DO.idFromName(`slot:${i}`));
+          const stub = getSlotStub(env, i);
           const r = await stub.fetch("https://do.internal/stats");
           return await r.json().catch(() => ({ slot: i, error: "unreachable" }));
         })
       );
       return new Response(
-        JSON.stringify({ ok: true, mode: "mtproto-do", portal_url: portalUrl, slots }, null, 2),
+        JSON.stringify({ ok: true, mode: "mtproto-do", location_hint: getDoLocationHint(env), portal_url: portalUrl, slots }, null, 2),
         { status: 200, headers: corsHeaders({ "Content-Type": "application/json" }) }
       );
     }
 
     bumpCounter();
-    const kindMap: Record<string, string> = { "/img": "img", "/http": "http", "/vmap": "vmap", "/tg": "tg" };
-    const kind = kindMap[path];
+    const kind = resolveRouteKind(path);
     if (!kind) return new Response("Not found.", { status: 404, headers: corsHeaders() });
 
     try {
