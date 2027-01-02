@@ -55,6 +55,7 @@ _HI_GDI_JSON_SOURCES = TenantSetProxy(set, group="stremio")
 _HI_STREAM_CACHE = TenantLRUProxy(lambda: _VideoLRU(80 if _V_LOW_RAM else 200), group="stremio")
 _HI_CAT_META_CACHE = TenantLRUProxy(lambda: _VideoLRU(250 if _V_LOW_RAM else 800), group="stremio")
 _HI_DAV_FILE_CACHE = TenantLRUProxy(lambda: _VideoLRU(400 if _V_LOW_RAM else 1200), group="stremio")
+_HI_PROBE_CACHE = TenantLRUProxy(lambda: _VideoLRU(8 if _V_LOW_RAM else 24), group="stremio")
 _HI_SRC_COOLDOWN = TenantDictProxy(dict, group="stremio")  # source_id -> unlock_ts
 _HI_CACHE_VER = [0]
 
@@ -210,36 +211,7 @@ async def _hi_fetch_html(url: str, timeout_sec: int = 25, extra_headers: dict = 
             raise RuntimeError(f"Host requires interactive browser verification (HTTP {resp.status}) for {url}")
         last_status = resp.status
 
-    if last_status == 403 and not has_auth:
-        wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
-        if wp is not None:
-            cf_u = wp.build_http_stream_url(
-                target_url=url,
-                filename="index.html",
-                mime="text/html",
-                file_size=0,
-                feature="direct_stream",
-                ttl=300,
-                count_dispatch=False,
-            )
-            if cf_u:
-                async with sess.get(
-                    cf_u,
-                    headers={"User-Agent": "DestinyTG-HttpIndex/1.0"},
-                    allow_redirects=True,
-                    timeout=aiohttp.ClientTimeout(total=timeout_sec, connect=10),
-                ) as cresp:
-                    cbody = await _read_capped_text(cresp)
-                    if cresp.status == 200 and ("data-entry" in cbody or "<a " in cbody):
-                        return cbody, url
-                    cf_mit = str(cresp.headers.get("cf-mitigated") or "").lower()
-                    clow = cbody[:900].lower()
-                    if cf_mit == "challenge" or "just a moment..." in clow or "performing security verification" in clow:
-                        raise RuntimeError(f"Host requires interactive browser verification (HTTP {cresp.status}) for {url}")
-                    last_status = cresp.status
-
     raise RuntimeError(f"HTTP {last_status} for {url}")
-
 
 def _hi_decode_gdi(raw_text: str):
     """Decodes Worker Drive Index plain JSON or obfuscated reversed-Base64 payloads."""
@@ -879,18 +851,23 @@ async def _hi_read_zip_cd_fast(_h_read, raw_size: int):
                     lhoff = _u64(ex, o); o += 8
                 break
             ep += 4 + esz
-        if fn.endswith("/"):
+        if fn.endswith(("/", "\\")) or "__MACOSX/" in fn:
             continue
         base_f = fn.split("/")[-1].split("\\")[-1]
-        if not base_f or base_f.startswith("._") or "." not in base_f:
+        if not base_f or base_f.startswith("._"):
             continue
-        ext = base_f.rsplit(".", 1)[-1].lower()
+        ext = _v_safe_ext(base_f) if "_v_safe_ext" in globals() else (base_f.rsplit(".", 1)[-1].lower() if "." in base_f else "")
         if ext == "zip":
             return None, True  # Nested archive -> fall back to _v_resolve_zip64_entries
-        if ext not in VIDEO_FILE_EXTS and ext != "iso":
-            continue
         if m not in (0, 8) or us <= 0:
             continue
+        if ext not in VIDEO_FILE_EXTS and ext != "iso":
+            non_vid_exts = globals().get("_V_NON_VIDEO_EXTS") or set()
+            if us >= 50 * 1024 * 1024 and ext not in VIDEO_AUDIO_ONLY_EXTS and ext not in non_vid_exts:
+                ext = "mkv"
+                base_f = f"{base_f}.mkv"
+            else:
+                continue
         rows.append({
             "name": fn,
             "base": base_f,
@@ -1867,8 +1844,8 @@ async def http_index_lookup_streams(
                 logger.warning(f"🌐 [HttpIndex] Source '{s.get('name')}' failed for {base_id}: {type(exc).__name__}: {exc}")
                 return []
 
-        # Harvest every fast source within 4.0s (safely under video_addon's 5.0s outer cap) and cool down stragglers
-        budget_s = max(2.0, min(4.0, float(os.environ.get("HTTP_INDEX_STREAM_TIMEOUT", "5.0") or 5.0) - 0.8))
+        # Harvest every fast source within 2.8s (safely under video_addon's 3.5s outer cap) and cool down stragglers
+        budget_s = max(1.5, min(3.0, float(os.environ.get("HTTP_INDEX_STREAM_TIMEOUT", "3.5") or 3.5) - 0.7))
         task_to_src = {asyncio.create_task(_safe_src(s)): s for s in active_sources}
         done, pending = await asyncio.wait(task_to_src.keys(), timeout=budget_s)
         for pt in pending:
@@ -2405,8 +2382,20 @@ async def _hi_serve_unwrap_spec(request, spec: dict):
             if cf_redir:
                 return web.Response(status=302, headers=_v_cors_headers({"Location": cf_redir, "Cache-Control": "no-store"}))
 
+    # Fast RAM head/tail probe cache for VPS proxy playback (eliminates repeated upstream probe RTTs)
+    probe_key = None
+    if not is_deflate and not slices and parts_map:
+        is_head_probe = (start == 0 and bytes_needed <= 256 * 1024)
+        is_tail_probe = (start >= max(0, sz - 512 * 1024) and bytes_needed <= 512 * 1024)
+        if is_head_probe or is_tail_probe:
+            probe_key = f"{parts_map[0]['url']}|{z_off}|{start}|{bytes_needed}"
+            hit_bytes = _HI_PROBE_CACHE.get(probe_key)
+            if hit_bytes is not None:
+                return web.Response(status=206 if is_range else 200, body=hit_bytes, headers=_v_cors_headers(out_hdrs))
+
     async def _stream_parts(p_off: int, p_len: int):
-        sess = await _video_http()
+        stream_sess_fn = globals().get("_video_stream_http") or _video_http
+        sess = await stream_sess_fn()
         t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
         p_end = p_off + p_len
         for p in parts_map:
@@ -2523,11 +2512,16 @@ async def _hi_serve_unwrap_spec(request, spec: dict):
                     if tail:
                         await resp.write(tail[:rem])
         else:
+            probe_acc = bytearray() if probe_key else None
             async with aclosing(_stream_parts(z_off + start, bytes_needed)) as strm:
                 async for ch in strm:
                     if request.transport is None or request.transport.is_closing():
                         break
+                    if probe_acc is not None:
+                        probe_acc.extend(ch)
                     await resp.write(ch)
+            if probe_key and probe_acc is not None and len(probe_acc) == bytes_needed:
+                _HI_PROBE_CACHE.set(probe_key, bytes(probe_acc))
         if request.transport is not None and not request.transport.is_closing():
             await resp.write_eof()
     except (ConnectionError, asyncio.CancelledError, aiohttp.ClientError):
@@ -2958,16 +2952,20 @@ async def http_index_dav_handle_file(segs_lower: list, request):
 
     wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
     if (use_proxy or auth_hdrs) and wp is not None:
-        cf_u = wp.build_http_stream_url(
-            target_url=rec["url"],
-            headers=_hi_http_headers(rec["url"], source=src),
-            filename=rec["filename"],
-            mime=mime,
-            file_size=sz,
-            feature="direct_stream",
-            ttl=43200,
-            count_dispatch=True,
-        )
+        cf_u = None
+        for _feat in ("stremio", "direct_stream"):
+            cf_u = wp.build_http_stream_url(
+                target_url=rec["url"],
+                headers=_hi_http_headers(rec["url"], source=src),
+                filename=rec["filename"],
+                mime=mime,
+                file_size=sz,
+                feature=_feat,
+                ttl=43200,
+                count_dispatch=True,
+            )
+            if cf_u:
+                break
         if cf_u:
             return web.Response(status=302, headers=_v_cors_headers({"Location": cf_u, "Cache-Control": "no-store"}))
 
