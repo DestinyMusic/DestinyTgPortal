@@ -1603,17 +1603,21 @@ def _hi_format_stream_card(entry: dict, req_type: str, base_id: str, addon_name:
                     }
                     for p in (spec.get("parts") or [])
                 ]
-                cf_vmap = wp.build_virtual_stream_url(
-                    parts=vparts,
-                    total_size=int(spec.get("size") or sz_bytes),
-                    inner_offset=int(spec.get("offset") or 0),
-                    filename=fname,
-                    mime=spec.get("mime") or "video/x-matroska",
-                    compression_method=0,
-                    feature="direct_stream",
-                    ttl=43200,
-                    count_dispatch=False,
-                )
+                cf_vmap = None
+                for _feat in ("stremio", "direct_stream"):
+                    cf_vmap = wp.build_virtual_stream_url(
+                        parts=vparts,
+                        total_size=int(spec.get("size") or sz_bytes),
+                        inner_offset=int(spec.get("offset") or 0),
+                        filename=fname,
+                        mime=spec.get("mime") or "video/x-matroska",
+                        compression_method=0,
+                        feature=_feat,
+                        ttl=43200,
+                        count_dispatch=False,
+                    )
+                    if cf_vmap:
+                        break
                 if cf_vmap:
                     card_desc = f"⚡ {src_name} CF Edge Unwrapped • 0 Server BW\n{loc_line}{desc}"
                     return {
@@ -2344,6 +2348,55 @@ async def _hi_serve_unwrap_spec(request, spec: dict):
     if request.method == "HEAD":
         return web.Response(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
 
+    # Offload contiguous unwrap / auth specs to CF Worker (/vmap or /http) for 0% VPS bandwidth
+    if not is_deflate and not slices and request.query.get("no_worker") != "1":
+        wp = (globals().get("WORKER_POOL") or getattr(__import__("builtins"), "WORKER_POOL", None)) if _tenant_allows_shared_workers() else None
+        if wp is not None:
+            fname_u = unquote(str(request.match_info.get("fname") or spec.get("filename") or "video.mkv"))
+            cf_redir = None
+            try:
+                if len(parts_map) == 1 and z_off == 0:
+                    for _feat in ("stremio", "direct_stream"):
+                        cf_redir = wp.build_http_stream_url(
+                            target_url=parts_map[0]["url"],
+                            headers=_hi_http_headers(parts_map[0]["url"], source=src),
+                            filename=fname_u,
+                            mime=mime,
+                            file_size=sz,
+                            feature=_feat,
+                            ttl=43200,
+                            count_dispatch=(not is_range or start == 0),
+                        )
+                        if cf_redir:
+                            break
+                else:
+                    vparts_u = [
+                        {
+                            "u": p["url"],
+                            "l": int(p.get("size") or 0),
+                            "h": _hi_http_headers(p["url"], source=src),
+                        }
+                        for p in parts_map
+                    ]
+                    for _feat in ("stremio", "direct_stream"):
+                        cf_redir = wp.build_virtual_stream_url(
+                            parts=vparts_u,
+                            total_size=sz,
+                            inner_offset=z_off,
+                            filename=fname_u,
+                            mime=mime,
+                            compression_method=0,
+                            feature=_feat,
+                            ttl=43200,
+                            count_dispatch=(not is_range or start == 0),
+                        )
+                        if cf_redir:
+                            break
+            except Exception:
+                cf_redir = None
+            if cf_redir:
+                return web.Response(status=302, headers=_v_cors_headers({"Location": cf_redir, "Cache-Control": "no-store"}))
+
     async def _stream_parts(p_off: int, p_len: int):
         sess = await _video_http()
         t_out = aiohttp.ClientTimeout(total=None, sock_connect=15, sock_read=60)
@@ -2354,16 +2407,24 @@ async def _hi_serve_unwrap_spec(request, spec: dict):
                 continue
             sub_s = max(p_off, ps) - ps
             sub_e = min(p_end, pe) - ps - 1
+            want = sub_e - sub_s + 1
             async with sess.get(
                 p["url"],
                 headers=_hi_http_headers(p["url"], {"Range": f"bytes={sub_s}-{sub_e}"}, source=src),
                 allow_redirects=True,
                 timeout=t_out,
             ) as up:
-                if up.status >= 400:
+                if up.status >= 400 or (up.status == 200 and sub_s > 0):
                     raise RuntimeError(f"HTTP {up.status}")
                 async for ch in up.content.iter_chunked(512 * 1024):
+                    if not ch:
+                        continue
+                    if len(ch) > want:
+                        ch = ch[:want]
                     yield ch
+                    want -= len(ch)
+                    if want <= 0:
+                        break
 
     resp = web.StreamResponse(status=206 if is_range else 200, headers=_v_cors_headers(out_hdrs))
     try:
@@ -2908,6 +2969,7 @@ async def http_index_dav_handle_file(segs_lower: list, request):
     # Auth required + CF Worker OFF: stream through VPS with auth header (already WebDAV-authenticated)
     spec = {
         "source_id": rec.get("source_id"),
+        "filename": rec.get("filename") or "video.mkv",
         "parts": [{"url": rec["url"], "start": 0, "end": sz, "size": sz}],
         "size": sz,
         "mime": mime,
